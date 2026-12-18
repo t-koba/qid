@@ -9,7 +9,6 @@ use p256::{
 
 use qid_core::error::{QidError, QidResult};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 pub(crate) fn generate_es256_signing_key() -> anyhow::Result<SigningKey> {
     SigningKey::try_generate_from_rng(&mut getrandom::SysRng).map_err(Into::into)
@@ -204,31 +203,12 @@ pub fn eddsa_jwk_from_pem(kid: impl Into<String>, pem: &str) -> anyhow::Result<J
 
 /// Compute the JWK Thumbprint per RFC 7638 using SHA-256.
 pub fn jwk_thumbprint(jwk: &Jwk) -> QidResult<String> {
-    let mut canonical = serde_json::Map::new();
-    if let Some(ref crv) = jwk.crv {
-        canonical.insert("crv".to_string(), serde_json::Value::String(crv.clone()));
-    }
-    canonical.insert(
-        "kty".to_string(),
-        serde_json::Value::String(jwk.kty.clone()),
-    );
-    if let Some(ref x) = jwk.x {
-        canonical.insert("x".to_string(), serde_json::Value::String(x.clone()));
-    }
-    if let Some(ref y) = jwk.y {
-        canonical.insert("y".to_string(), serde_json::Value::String(y.clone()));
-    }
-    if let Some(ref e) = jwk.e {
-        canonical.insert("e".to_string(), serde_json::Value::String(e.clone()));
-    }
-    if let Some(ref n) = jwk.n {
-        canonical.insert("n".to_string(), serde_json::Value::String(n.clone()));
-    }
-    let json = serde_json::to_string(&canonical).map_err(|e| QidError::Internal {
-        message: format!("JWK thumbprint serialization failed: {e}"),
+    let value = serde_json::to_value(jwk).map_err(|err| QidError::Internal {
+        message: format!("JWK thumbprint serialization failed: {err}"),
     })?;
-    let hash = Sha256::digest(json.as_bytes());
-    Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(hash))
+    qid_core::jwk::thumbprint(&value).ok_or_else(|| QidError::Crypto {
+        message: "JWK has no RFC 7638 thumbprint".to_string(),
+    })
 }
 
 /// Decode one base64url (no padding) JWK coordinate without describing it.
@@ -400,8 +380,8 @@ pub fn verify_es256_signature(
 /// any depth) runs first so storage-level legacy semantics stay untouched:
 /// this strictness applies only to the admin enrollment surface.
 ///
-/// Returns the RFC 7638 thumbprint computed by the single shared
-/// implementation (`qid_core::aauth::jwk_thumbprint`) so the stored
+/// Returns the RFC 7638 thumbprint computed by the shared implementation
+/// (`qid_core::jwk::thumbprint`) after the enrollment gate, so the stored
 /// thumbprint matches the verifier lookup. Key material never appears in
 /// errors.
 pub fn validate_aauth_agent_public_jwk(jwk: &serde_json::Value) -> QidResult<String> {

@@ -38,7 +38,7 @@ use request_object::{
     merge_request_object, realm_requires_pushed_authorization_request,
     realm_requires_signed_request_object,
 };
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::{bad_request, discovery::escape_html_attr, not_found, unauthorized};
@@ -1195,7 +1195,7 @@ fn dpop_apv_for_request(client: &Client, dpop_header: Option<&str>) -> Option<St
         && let Some(keys) = jwks.get("keys").and_then(|v| v.as_array())
     {
         for key in keys {
-            if let Some(thumbprint) = jwk_thumbprint(key) {
+            if let Some(thumbprint) = qid_core::jwk::thumbprint(key) {
                 return Some(thumbprint);
             }
         }
@@ -1206,46 +1206,6 @@ fn dpop_apv_for_request(client: &Client, dpop_header: Option<&str>) -> Option<St
 fn extract_dpop_jkt_from_proof(proof: &str) -> Option<String> {
     use qid_oauth::dpop::dpop_jkt_from_proof;
     dpop_jkt_from_proof(proof).ok()
-}
-
-fn jwk_thumbprint(key: &serde_json::Value) -> Option<String> {
-    use sha2::{Digest, Sha256};
-    let kty = key.get("kty")?.as_str()?;
-    let mut members: BTreeMap<&str, String> = BTreeMap::new();
-    members.insert("kty", kty.to_string());
-    match kty {
-        "EC" => {
-            for member in ["crv", "x", "y"] {
-                if let Some(v) = key.get(member).and_then(|v| v.as_str()) {
-                    members.insert(member, v.to_string());
-                } else {
-                    return None;
-                }
-            }
-        }
-        "RSA" => {
-            for member in ["e", "n"] {
-                if let Some(v) = key.get(member).and_then(|v| v.as_str()) {
-                    members.insert(member, v.to_string());
-                } else {
-                    return None;
-                }
-            }
-        }
-        "OKP" => {
-            for member in ["crv", "x"] {
-                if let Some(v) = key.get(member).and_then(|v| v.as_str()) {
-                    members.insert(member, v.to_string());
-                } else {
-                    return None;
-                }
-            }
-        }
-        _ => return None,
-    }
-    let canonical = serde_json::to_string(&members).ok()?;
-    let digest = Sha256::digest(canonical.as_bytes());
-    Some(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest))
 }
 
 #[cfg(test)]

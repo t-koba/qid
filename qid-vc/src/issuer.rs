@@ -1519,43 +1519,12 @@ fn decode_credential_proof(jwt: &str) -> QidResult<(CredentialProofHeader, Crede
 }
 
 pub(crate) fn jwk_thumbprint(jwk: &Jwk) -> QidResult<String> {
-    let mut members = BTreeMap::new();
-    match jwk.kty.as_str() {
-        "EC" => {
-            members.insert("crv", required_jwk_member(jwk.crv.as_deref(), "crv")?);
-            members.insert("kty", jwk.kty.clone());
-            members.insert("x", required_jwk_member(jwk.x.as_deref(), "x")?);
-            members.insert("y", required_jwk_member(jwk.y.as_deref(), "y")?);
-        }
-        "OKP" => {
-            members.insert("crv", required_jwk_member(jwk.crv.as_deref(), "crv")?);
-            members.insert("kty", jwk.kty.clone());
-            members.insert("x", required_jwk_member(jwk.x.as_deref(), "x")?);
-        }
-        "RSA" => {
-            members.insert("e", required_jwk_member(jwk.e.as_deref(), "e")?);
-            members.insert("kty", jwk.kty.clone());
-            members.insert("n", required_jwk_member(jwk.n.as_deref(), "n")?);
-        }
-        _ => {
-            return Err(QidError::BadRequest {
-                message: "Holder JWK kty is not supported".to_string(),
-            });
-        }
-    }
-    let json = serde_json::to_string(&members).map_err(|err| QidError::BadRequest {
+    let value = serde_json::to_value(jwk).map_err(|err| QidError::BadRequest {
         message: format!("Failed to serialize holder JWK thumbprint input: {err}"),
     })?;
-    Ok(qid_core::util::sha256_base64url(json))
-}
-
-pub(crate) fn required_jwk_member(value: Option<&str>, name: &str) -> QidResult<String> {
-    value
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
-        .ok_or_else(|| QidError::BadRequest {
-            message: format!("Holder JWK must include {name}"),
-        })
+    qid_core::jwk::thumbprint(&value).ok_or_else(|| QidError::BadRequest {
+        message: "Holder JWK is not a valid public key".to_string(),
+    })
 }
 
 pub(crate) async fn credential_issuer_metadata<R: Repository>(

@@ -27,7 +27,7 @@
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use hmac::{Hmac, Mac};
-use sha2::{Digest, Sha256};
+use sha2::Sha256;
 
 /// Domain-separation label for AAuth Person Server pairwise subjects.
 pub const AAUTH_PS_SUBJECT_LABEL: &[u8] = b"aauth-ps-subject-v1";
@@ -359,50 +359,21 @@ pub fn is_enrollment_public_key_jwk(value: &serde_json::Value) -> bool {
     !jwk_has_private_material(value)
 }
 
-/// Required JWK Thumbprint members (RFC 7638 section 3) per key type, in
-/// lexicographic order so serialization is the canonical form.
-fn thumbprint_required_members(kty: &str) -> Option<&'static [&'static str]> {
-    match kty {
-        "RSA" => Some(&["e", "kty", "n"]),
-        "EC" => Some(&["crv", "kty", "x", "y"]),
-        "OKP" => Some(&["crv", "kty", "x"]),
-        "oct" => Some(&["k", "kty"]),
-        _ => None,
-    }
-}
-
 /// Compute the JWK Thumbprint (RFC 7638, SHA-256, base64url without padding)
 /// of an enrollment public key.
 ///
 /// Returns `None` for any JWK that enrollment rejects as a public key
-/// (non-object, blank `kty`, oversized, or private material at any depth) or
-/// that lacks the RFC 7638 required string members for its `kty` (including
-/// unknown key types). Extra members (`alg`, `kid`, `use`, `x5c`, ...) and
-/// member order never affect the output. Symmetric (`oct`) keys always yield
-/// `None` because enrollment rejects the `k` parameter as private material.
+/// (non-object, blank `kty`, oversized, or private material at any depth).
+/// The digest itself is computed by [`crate::jwk::thumbprint`], so the
+/// required members, their canonical order and the ignored extra members
+/// (`alg`, `kid`, `use`, `x5c`, ...) are the same everywhere. Symmetric
+/// (`oct`) keys always yield `None` because enrollment rejects the `k`
+/// parameter as private material.
 pub fn jwk_thumbprint(jwk: &serde_json::Value) -> Option<String> {
     if !is_enrollment_public_key_jwk(jwk) {
         return None;
     }
-    let object = jwk.as_object()?;
-    let kty = object.get("kty")?.as_str()?;
-    let members = thumbprint_required_members(kty.trim())?;
-    // The member lists above are alphabetical and `serde_json::Map` iterates
-    // in lexicographic order, so this serialization is the RFC 7638
-    // canonical form regardless of the input member order.
-    let mut canonical = serde_json::Map::new();
-    for name in members {
-        let value = object.get(*name)?.as_str()?;
-        if value.is_empty() {
-            return None;
-        }
-        canonical.insert(
-            (*name).to_string(),
-            serde_json::Value::String(value.to_owned()),
-        );
-    }
-    let json = serde_json::to_string(&canonical).ok()?;
-    Some(URL_SAFE_NO_PAD.encode(Sha256::digest(json.as_bytes())))
+    crate::jwk::thumbprint(jwk)
 }
 
 fn invalid_agent_enrollment(message: impl Into<String>) -> crate::error::QidError {

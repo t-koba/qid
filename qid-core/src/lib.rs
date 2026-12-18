@@ -7,6 +7,7 @@ pub mod dpop;
 pub mod error;
 pub mod event;
 pub mod identity_assurance;
+pub mod jwk;
 pub mod jwt;
 pub mod models;
 pub mod notification;

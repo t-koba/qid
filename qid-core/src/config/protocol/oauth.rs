@@ -124,15 +124,9 @@ impl OAuthProtocolConfig {
         let boundary = self.cimd_boundary.as_ref()?;
         let url = crate::oauth::cimd::identifier(client_id)?;
         let host = url.domain()?;
-        if host.parse::<std::net::IpAddr>().is_ok() {
-            return None;
-        }
-        let host_lower = host.to_ascii_lowercase();
-        let matched = boundary
-            .allowed_host_suffixes
-            .iter()
-            .any(|suffix| host_lower == *suffix || host_lower.ends_with(&format!(".{suffix}")));
-        matched.then_some(CimdAdmission::Boundary(boundary))
+        boundary
+            .matches_host(host)
+            .then_some(CimdAdmission::Boundary(boundary))
     }
 }
 
@@ -381,6 +375,9 @@ impl CimdBoundaryConfig {
     /// IP literals never match; lookalikes without a dot boundary do not match.
     pub fn matches_host(&self, host: &str) -> bool {
         let host_lower = host.to_ascii_lowercase();
+        if host_lower.parse::<std::net::IpAddr>().is_ok() {
+            return false;
+        }
         self.allowed_host_suffixes
             .iter()
             .any(|suffix| host_lower == *suffix || host_lower.ends_with(&format!(".{suffix}")))

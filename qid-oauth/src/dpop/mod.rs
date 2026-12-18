@@ -5,7 +5,6 @@
 use base64::Engine;
 use qid_core::error::{QidError, QidResult};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
 
 mod private_key_jwt;
 mod validate;
@@ -183,31 +182,14 @@ pub fn dpop_jkt_from_proof(dpop_proof: &str) -> QidResult<String> {
         .ok_or_else(|| QidError::BadRequest {
             message: "DPoP proof jwk missing kty".to_string(),
         })?;
-    let required_members: &[&str] = match kty {
-        "EC" => &["crv", "kty", "x", "y"],
-        "RSA" => &["e", "kty", "n"],
-        "OKP" => &["crv", "kty", "x"],
-        other => {
-            return Err(QidError::BadRequest {
-                message: format!("unsupported DPoP jwk kty: {other}"),
-            });
-        }
-    };
-    let mut canonical = BTreeMap::new();
-    for member in required_members {
-        let value = object
-            .get(*member)
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| QidError::BadRequest {
-                message: format!("DPoP proof jwk missing required member {member}"),
-            })?;
-        canonical.insert(*member, value);
+    if !matches!(kty, "EC" | "RSA" | "OKP") {
+        return Err(QidError::BadRequest {
+            message: format!("unsupported DPoP jwk kty: {kty}"),
+        });
     }
-    let canonical_json = serde_json::to_string(&canonical).map_err(|e| QidError::BadRequest {
-        message: format!("failed to canonicalize DPoP jwk: {e}"),
-    })?;
-    let digest = Sha256::digest(canonical_json.as_bytes());
-    Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest))
+    qid_core::jwk::thumbprint(jwk).ok_or_else(|| QidError::BadRequest {
+        message: "DPoP proof jwk is not a valid public key".to_string(),
+    })
 }
 
 /// Extract the optional `nonce` claim from a DPoP proof.

@@ -210,6 +210,62 @@ pub fn reject_sender_constrained_bearer_token(claims: &JwtClaims) -> QidResult<(
     Ok(())
 }
 
+/// Resolve the client-certificate thumbprint bound in a PEP mTLS adapter
+/// assertion. A registration matches when the assertion subject names it
+/// and the audience verifies; a `realm_id` claim restricts matching to that
+/// realm. Matches must agree on one realm and one thumbprint, otherwise the
+/// assertion is ambiguous and fails closed.
+pub fn pep_mtls_adapter_thumbprint(
+    token: &str,
+    signer: &dyn crate::jwt::Signer,
+    realms: &[RealmConfig],
+) -> QidResult<Option<String>> {
+    let mut bound: Option<(String, String)> = None;
+    for realm in realms {
+        for adapter in realm.pep_registrations.served() {
+            let Some(audience) = adapter.audience.as_deref() else {
+                continue;
+            };
+            let Ok(decoded) = signer.decode_with_aud(token, audience) else {
+                continue;
+            };
+            if decoded.claims.sub.as_deref() != Some(adapter.name.as_str()) {
+                continue;
+            }
+            if let Some(claim_realm) = decoded
+                .claims
+                .extra
+                .get("realm_id")
+                .and_then(serde_json::Value::as_str)
+                && claim_realm != realm.id
+            {
+                continue;
+            }
+            let Some(thumbprint) = decoded
+                .claims
+                .extra
+                .get("x5t#S256")
+                .or_else(|| decoded.claims.extra.get("x5t_s256"))
+                .and_then(serde_json::Value::as_str)
+            else {
+                continue;
+            };
+            match &bound {
+                None => bound = Some((realm.id.clone(), thumbprint.to_string())),
+                Some((bound_realm, bound_thumbprint))
+                    if bound_realm == &realm.id && bound_thumbprint == thumbprint => {}
+                Some(_) => {
+                    return Err(QidError::Config {
+                        message: "PEP mTLS adapter assertion is ambiguous across realms"
+                            .to_string(),
+                    });
+                }
+            }
+        }
+    }
+    Ok(bound.map(|(_, thumbprint)| thumbprint))
+}
+
 pub fn resolve_token_audience(
     realm: &RealmConfig,
     requested_audiences: &[String],

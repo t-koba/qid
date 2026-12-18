@@ -65,29 +65,11 @@ pub fn extract_mtls_x5t_s256<R: Repository>(
             message: "OAuth mTLS requires native peer certificate binding or authenticated PEP mTLS metadata"
                 .to_string(),
         })?;
-    let mut authenticated_thumbprint = None;
-    for adapter in state
-        .config
-        .realms
-        .iter()
-        .flat_map(|realm| realm.pep_registrations.served().iter())
-    {
-        let Some(audience) = adapter.audience.as_deref() else {
-            continue;
-        };
-        if let Ok(decoded) = state.signer.decode_with_aud(token, audience)
-            && decoded.claims.sub.as_deref() == Some(adapter.name.as_str())
-        {
-            authenticated_thumbprint = decoded
-                .claims
-                .extra
-                .get("x5t#S256")
-                .or_else(|| decoded.claims.extra.get("x5t_s256"))
-                .and_then(serde_json::Value::as_str)
-                .map(ToString::to_string);
-            break;
-        }
-    }
+    let authenticated_thumbprint = qid_core::oauth::pep_mtls_adapter_thumbprint(
+        token,
+        state.signer.as_ref(),
+        &state.config.realms,
+    )?;
     let Some(bound_thumbprint) = authenticated_thumbprint else {
         return Err(QidError::Unauthorized {
             message: "invalid or unbound PEP mTLS metadata adapter authentication".to_string(),

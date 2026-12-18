@@ -104,19 +104,11 @@ pub(crate) async fn list_pep_decisions_handler<R: Repository>(
     Query(query): Query<PepDecisionQuery>,
 ) -> impl IntoResponse {
     let (_admin, _elevation) = admin_read!(state, &headers, Perm::AuditRead, Some(&realm));
-    let decisions = match PEP_DECISIONS.lock() {
-        Ok(decisions) => decisions,
-        Err(_) => {
-            return qid_http::error_response(QidError::Internal {
-                message: "PEP decision store lock poisoned".to_string(),
-            });
-        }
-    };
+    let decisions = qid_core::event::pep_decisions(&realm);
     let limit = query.limit.unwrap_or(50).min(200);
     let offset = query.offset.unwrap_or(0);
     let views: Vec<PepDecisionView> = decisions
         .iter()
-        .filter(|d| d.realm == realm)
         .skip(offset)
         .take(limit)
         .map(|d| PepDecisionView {

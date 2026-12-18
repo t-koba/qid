@@ -108,8 +108,8 @@ use saas::*;
 mod authz;
 mod elevation;
 
+pub use authz::admin_routes;
 use authz::*;
-pub use authz::{PepDecisionRecord, admin_routes, record_pep_decision};
 
 mod audit;
 

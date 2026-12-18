@@ -1393,6 +1393,14 @@ async fn check_routes_only_authenticated_opt_in_system_failures_to_fail_open() {
         let first: PepDecisionResponse = serde_json::from_slice(&body).unwrap();
         assert_eq!(first.decision, "deny");
         assert_ne!(first.decision_id, "fail-open");
+        let recorded = qid_core::event::pep_decisions("test");
+        let record = recorded
+            .iter()
+            .find(|record| record.decision_id == first.decision_id)
+            .expect("successful PEP decision is recorded for admin viewing");
+        assert_eq!(record.realm, "test");
+        assert_eq!(record.decision, "deny");
+        assert_eq!(record.policy_id.as_deref(), Some(first.policy_id.as_str()));
         let audit_realm = qid_core::tenant::RealmId::from("test".to_string());
         assert!(
             state

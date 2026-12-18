@@ -732,31 +732,3 @@ pub(crate) fn admin_session_metadata(
         "elevation_expires_at": elevation.elevation_expires_at,
     })
 }
-
-// --- PEP decision storage ---
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PepDecisionRecord {
-    pub decision_id: String,
-    pub realm: String,
-    pub decision: String,
-    pub policy_id: Option<String>,
-    pub policy_tags: Vec<String>,
-    pub request_id: Option<String>,
-    pub created_at: u64,
-}
-
-pub(crate) static PEP_DECISIONS: std::sync::LazyLock<std::sync::Mutex<Vec<PepDecisionRecord>>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(Vec::new()));
-
-/// Record a PEP decision for later viewing. Called by pep_decision.
-pub fn record_pep_decision(record: PepDecisionRecord) {
-    let Ok(mut decisions) = PEP_DECISIONS.lock() else {
-        return;
-    };
-    // Keep only the last 1000 decisions
-    if decisions.len() >= 1000 {
-        decisions.remove(0);
-    }
-    decisions.push(record);
-}

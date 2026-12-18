@@ -568,7 +568,18 @@ async fn check<R: Repository>(
     req.adapter_realm_id = Some(auth.realm_id.clone());
     req.adapter_tenant_id = auth.tenant_id;
     match do_check(&state, &req).await {
-        Ok(resp) => Json(resp).into_response(),
+        Ok(resp) => {
+            qid_core::event::record_pep_decision(qid_core::event::PepDecisionRecord {
+                decision_id: resp.decision_id.clone(),
+                realm: auth.realm_id.clone(),
+                decision: resp.decision.clone(),
+                policy_id: Some(resp.policy_id.clone()),
+                policy_tags: resp.audit.policy_tags.clone(),
+                request_id: req.request_id.clone(),
+                created_at: qid_core::util::now_seconds(),
+            });
+            Json(resp).into_response()
+        }
         Err(e) => {
             // Only authenticated, opted-in system failures may fail open.
             if let Some(resp) = pep_decision_fail_open(&state, &req, &auth.realm_id, &e) {

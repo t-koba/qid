@@ -98,6 +98,49 @@ impl EventBus for MemoryEventBus {
 /// Global event bus instance for in-process pub/sub.
 pub static GLOBAL_EVENT_BUS: LazyLock<MemoryEventBus> = LazyLock::new(MemoryEventBus::new);
 
+/// One PEP policy decision, retained briefly for realm admin visibility.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PepDecisionRecord {
+    pub decision_id: String,
+    pub realm: String,
+    pub decision: String,
+    pub policy_id: Option<String>,
+    pub policy_tags: Vec<String>,
+    pub request_id: Option<String>,
+    pub created_at: u64,
+}
+
+const PEP_DECISION_RECORD_LIMIT: usize = 1000;
+
+static PEP_DECISIONS: LazyLock<std::sync::Mutex<Vec<PepDecisionRecord>>> =
+    LazyLock::new(|| std::sync::Mutex::new(Vec::new()));
+
+/// Record a PEP decision for later admin viewing. Called by the PEP
+/// decision endpoint after a successful evaluation.
+pub fn record_pep_decision(record: PepDecisionRecord) {
+    let Ok(mut decisions) = PEP_DECISIONS.lock() else {
+        return;
+    };
+    if decisions.len() >= PEP_DECISION_RECORD_LIMIT {
+        decisions.remove(0);
+    }
+    decisions.push(record);
+}
+
+/// Recorded PEP decisions for one realm, oldest first.
+pub fn pep_decisions(realm_id: &str) -> Vec<PepDecisionRecord> {
+    PEP_DECISIONS
+        .lock()
+        .map(|decisions| {
+            decisions
+                .iter()
+                .filter(|record| record.realm == realm_id)
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -133,5 +176,24 @@ mod tests {
         });
 
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn pep_decision_records_are_filtered_by_realm() {
+        let record = |decision_id: &str, realm: &str| PepDecisionRecord {
+            decision_id: decision_id.to_string(),
+            realm: realm.to_string(),
+            decision: "allow".to_string(),
+            policy_id: Some("policy-1".to_string()),
+            policy_tags: vec!["risk:baseline".to_string()],
+            request_id: Some("req-1".to_string()),
+            created_at: 7,
+        };
+        record_pep_decision(record("pep-record-a", "pep-record-realm-a"));
+        record_pep_decision(record("pep-record-b", "pep-record-realm-b"));
+
+        let realm_a = pep_decisions("pep-record-realm-a");
+        assert!(realm_a.iter().any(|r| r.decision_id == "pep-record-a"));
+        assert!(!realm_a.iter().any(|r| r.decision_id == "pep-record-b"));
     }
 }

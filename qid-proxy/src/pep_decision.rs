@@ -699,66 +699,46 @@ fn authenticate_pep_decision_adapter<R: Repository>(
     let token = bearer_token(headers).ok_or_else(|| QidError::Unauthorized {
         message: "PEP registration authentication token is required".to_string(),
     })?;
-    let mut matches = Vec::new();
-    for realm in &state.config.realms {
-        for adapter in realm
-            .pep_registrations
-            .served()
-            .iter()
-            .filter(|adapter| adapter.name == req.proxy.proxy_name)
-        {
-            let audience = adapter
-                .audience
-                .as_deref()
-                .ok_or_else(|| QidError::Config {
-                    message: format!(
-                        "PEP registration {} must declare audience",
-                        req.proxy.proxy_name
-                    ),
-                })?;
-            let Ok(decoded) = state.signer.decode_with_aud(token, audience) else {
-                continue;
-            };
-            let claims = decoded.claims;
-            if qid_core::oauth::reject_sender_constrained_bearer_token(&claims).is_err() {
-                continue;
-            }
-            if claims.sub.as_deref() != Some(req.proxy.proxy_name.as_str()) {
-                continue;
-            }
-            if let Some(realm_id) = claims
-                .extra
-                .get("realm_id")
-                .and_then(|value| value.as_str())
-                && realm_id != realm.id
-            {
-                continue;
-            }
+    let missing_audience = format!(
+        "PEP registration {} must declare audience",
+        req.proxy.proxy_name
+    );
+    let (matches, _) = qid_core::oauth::match_pep_adapter_token(
+        token,
+        state.signer.as_ref(),
+        &state.config.realms,
+        |_, adapter| adapter.name == req.proxy.proxy_name,
+        Some(&missing_audience),
+        |candidate| {
             validate_pep_registration_token(
                 state,
-                &claims,
-                &adapter.auth,
-                &realm.id,
-                &adapter.name,
+                candidate.claims,
+                &candidate.adapter.auth,
+                &candidate.realm.id,
+                &candidate.adapter.name,
             )?;
-            let capabilities = normalize_capabilities(&adapter.capabilities);
-            validate_pep_request_binding(req, &realm.id, audience, &capabilities)?;
-            if !req
+            let capabilities = normalize_capabilities(&candidate.adapter.capabilities);
+            validate_pep_request_binding(
+                req,
+                &candidate.realm.id,
+                candidate.audience,
+                &capabilities,
+            )?;
+            Ok(req
                 .declared_capabilities
                 .iter()
-                .all(|capability| capabilities.contains(capability))
-            {
-                continue;
-            }
-            matches.push(AdapterAuthentication {
-                capabilities,
-                realm_id: realm.id.clone(),
-                tenant_id: realm.tenant_id.clone(),
-            });
-        }
-    }
+                .all(|capability| capabilities.contains(capability)))
+        },
+    )?;
     match matches.len() {
-        1 => Ok(matches.remove(0)),
+        1 => {
+            let matched = &matches[0];
+            Ok(AdapterAuthentication {
+                capabilities: normalize_capabilities(&matched.adapter.capabilities),
+                realm_id: matched.realm.id.clone(),
+                tenant_id: matched.realm.tenant_id.clone(),
+            })
+        }
         0 => Err(QidError::Unauthorized {
             message: "invalid PEP registration authentication token".to_string(),
         }),
@@ -1109,54 +1089,32 @@ fn authenticate_authzen_adapter<R: Repository>(
     let token = bearer_token(headers).ok_or_else(|| QidError::Unauthorized {
         message: "AuthZEN adapter authentication token is required".to_string(),
     })?;
-    let mut matches = Vec::new();
-    for realm in &state.config.realms {
-        for adapter in realm.pep_registrations.served() {
-            let capabilities = normalize_capabilities(&adapter.capabilities);
-            if !capabilities.contains("authzen") {
-                continue;
-            }
-            let Some(audience) = adapter.audience.as_deref() else {
-                continue;
-            };
-            let Ok(decoded) = state.signer.decode_with_aud(token, audience) else {
-                continue;
-            };
-            let claims = decoded.claims;
-            if qid_core::oauth::reject_sender_constrained_bearer_token(&claims).is_err() {
-                continue;
-            }
-            if claims.sub.as_deref() != Some(adapter.name.as_str()) {
-                continue;
-            }
-            if let Some(realm_id) = claims
-                .extra
-                .get("realm_id")
-                .and_then(|value| value.as_str())
-                && realm_id != realm.id
-            {
-                continue;
-            }
-            if validate_pep_registration_token(
+    let (matches, _) = qid_core::oauth::match_pep_adapter_token(
+        token,
+        state.signer.as_ref(),
+        &state.config.realms,
+        |_, adapter| normalize_capabilities(&adapter.capabilities).contains("authzen"),
+        None,
+        |candidate| {
+            Ok(validate_pep_registration_token(
                 state,
-                &claims,
-                &adapter.auth,
-                &realm.id,
-                &adapter.name,
+                candidate.claims,
+                &candidate.adapter.auth,
+                &candidate.realm.id,
+                &candidate.adapter.name,
             )
-            .is_err()
-            {
-                continue;
-            }
-            matches.push(AdapterAuthentication {
-                capabilities,
-                realm_id: realm.id.clone(),
-                tenant_id: realm.tenant_id.clone(),
-            });
-        }
-    }
+            .is_ok())
+        },
+    )?;
     match matches.len() {
-        1 => Ok(matches.remove(0)),
+        1 => {
+            let matched = &matches[0];
+            Ok(AdapterAuthentication {
+                capabilities: normalize_capabilities(&matched.adapter.capabilities),
+                realm_id: matched.realm.id.clone(),
+                tenant_id: matched.realm.tenant_id.clone(),
+            })
+        }
         0 => Err(QidError::Unauthorized {
             message: "invalid AuthZEN adapter authentication token".to_string(),
         }),

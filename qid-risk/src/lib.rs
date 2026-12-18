@@ -292,40 +292,32 @@ fn authenticate_risk_adapter<R: Repository>(
     let token = bearer_token(headers)?.ok_or_else(|| QidError::Unauthorized {
         message: "risk evaluation adapter token is required".to_string(),
     })?;
-    let mut last_error = None;
-    let mut matches = Vec::new();
-    for realm in &state.config.realms {
-        for adapter in realm.pep_registrations.served() {
-            let Some(audience) = adapter.audience.as_deref() else {
-                continue;
-            };
-            let Ok(decoded) = state.signer.decode_with_aud(token, audience) else {
-                last_error = Some("invalid risk evaluation adapter token".to_string());
-                continue;
-            };
-            let claims = decoded.claims;
-            if qid_core::oauth::reject_sender_constrained_bearer_token(&claims).is_err() {
-                last_error = Some("invalid risk evaluation adapter token".to_string());
-                continue;
-            }
-            if claims.sub.as_deref() != Some(adapter.name.as_str()) {
-                last_error = Some("risk evaluation adapter token subject mismatch".to_string());
-                continue;
-            }
-            if let Some(realm_id) = claims
-                .extra
-                .get("realm_id")
-                .and_then(|value| value.as_str())
-                && realm_id != realm.id
-            {
-                last_error = Some("risk evaluation adapter realm mismatch".to_string());
-                continue;
-            }
-            matches.push(RiskAdapterAuthentication {
-                realm_id: realm.id.clone(),
-            });
+    let (matches, last_rejection) = qid_core::oauth::match_pep_adapter_token(
+        token,
+        state.signer.as_ref(),
+        &state.config.realms,
+        |_, _| true,
+        None,
+        |_| Ok(true),
+    )?;
+    let last_error = match last_rejection {
+        Some(qid_core::oauth::PepAdapterRejection::InvalidToken) => {
+            Some("invalid risk evaluation adapter token".to_string())
         }
-    }
+        Some(qid_core::oauth::PepAdapterRejection::SubjectMismatch) => {
+            Some("risk evaluation adapter token subject mismatch".to_string())
+        }
+        Some(qid_core::oauth::PepAdapterRejection::RealmMismatch) => {
+            Some("risk evaluation adapter realm mismatch".to_string())
+        }
+        None => None,
+    };
+    let mut matches: Vec<RiskAdapterAuthentication> = matches
+        .iter()
+        .map(|matched| RiskAdapterAuthentication {
+            realm_id: matched.realm.id.clone(),
+        })
+        .collect();
     match matches.len() {
         0 => Err(QidError::Unauthorized {
             message: last_error.unwrap_or_else(|| "unknown risk evaluation adapter".to_string()),

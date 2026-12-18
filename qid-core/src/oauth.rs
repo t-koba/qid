@@ -3,7 +3,7 @@
 pub mod cimd;
 
 use crate::{
-    config::{OAuthResourceServerConfig, RealmConfig},
+    config::{OAuthResourceServerConfig, PepRegistrationConfig, RealmConfig},
     error::{QidError, QidResult},
     jwt::JwtClaims,
     models::Client,
@@ -208,6 +208,107 @@ pub fn reject_sender_constrained_bearer_token(claims: &JwtClaims) -> QidResult<(
         });
     }
     Ok(())
+}
+
+/// A served PEP registration whose bearer token verified, with the realm
+/// and audience it verified against.
+pub struct PepAdapterTokenMatch<'a> {
+    pub realm: &'a RealmConfig,
+    pub adapter: &'a PepRegistrationConfig,
+    pub audience: &'a str,
+}
+
+/// A candidate registration under evaluation: the token verified against
+/// its audience, is not sender-constrained, names the registration as
+/// subject, and satisfies any `realm_id` claim.
+pub struct PepAdapterCandidate<'a> {
+    pub realm: &'a RealmConfig,
+    pub adapter: &'a PepRegistrationConfig,
+    pub audience: &'a str,
+    pub claims: &'a crate::jwt::JwtClaims,
+}
+
+/// Why the most recent candidate was rejected, so callers can keep their
+/// own error messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PepAdapterRejection {
+    InvalidToken,
+    SubjectMismatch,
+    RealmMismatch,
+}
+
+/// Match a PEP adapter bearer token to the served registrations it
+/// authenticates. This is the one owner of the shared rule: the token must
+/// verify for a registration's audience, must not be sender-constrained,
+/// must name the registration as subject, and must satisfy an optional
+/// `realm_id` claim. Profile policy stays with the caller:
+/// `accept_candidate` selects which registrations are candidates,
+/// `validate` applies endpoint-specific token/request checks (returning
+/// `Ok(false)` to skip the candidate, `Err` to fail the whole match), and
+/// `missing_audience` turns a candidate without an audience into a
+/// configuration error carrying that message instead of a skip. Returns
+/// every match plus the last rejection reason, if any.
+pub fn match_pep_adapter_token<'a>(
+    token: &str,
+    signer: &dyn crate::jwt::Signer,
+    realms: &'a [RealmConfig],
+    mut accept_candidate: impl FnMut(&RealmConfig, &PepRegistrationConfig) -> bool,
+    missing_audience: Option<&str>,
+    mut validate: impl FnMut(&PepAdapterCandidate<'_>) -> QidResult<bool>,
+) -> QidResult<(Vec<PepAdapterTokenMatch<'a>>, Option<PepAdapterRejection>)> {
+    let mut matches = Vec::new();
+    let mut last_rejection = None;
+    for realm in realms {
+        for adapter in realm.pep_registrations.served() {
+            if !accept_candidate(realm, adapter) {
+                continue;
+            }
+            let Some(audience) = adapter.audience.as_deref() else {
+                if let Some(message) = missing_audience {
+                    return Err(QidError::Config {
+                        message: message.to_string(),
+                    });
+                }
+                continue;
+            };
+            let Ok(decoded) = signer.decode_with_aud(token, audience) else {
+                last_rejection = Some(PepAdapterRejection::InvalidToken);
+                continue;
+            };
+            let claims = &decoded.claims;
+            if reject_sender_constrained_bearer_token(claims).is_err() {
+                last_rejection = Some(PepAdapterRejection::InvalidToken);
+                continue;
+            }
+            if claims.sub.as_deref() != Some(adapter.name.as_str()) {
+                last_rejection = Some(PepAdapterRejection::SubjectMismatch);
+                continue;
+            }
+            if let Some(realm_id) = claims
+                .extra
+                .get("realm_id")
+                .and_then(|value| value.as_str())
+                && realm_id != realm.id
+            {
+                last_rejection = Some(PepAdapterRejection::RealmMismatch);
+                continue;
+            }
+            let candidate = PepAdapterCandidate {
+                realm,
+                adapter,
+                audience,
+                claims,
+            };
+            if validate(&candidate)? {
+                matches.push(PepAdapterTokenMatch {
+                    realm,
+                    adapter,
+                    audience,
+                });
+            }
+        }
+    }
+    Ok((matches, last_rejection))
 }
 
 /// Resolve the client-certificate thumbprint bound in a PEP mTLS adapter

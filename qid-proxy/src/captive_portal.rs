@@ -351,38 +351,20 @@ fn authenticate_capport_control_adapter<R: Repository>(
             message: "CAPPORT control realm is not configured".to_string(),
         })?;
 
-    let mut authenticated = false;
-    for adapter in realm.pep_registrations.served() {
-        if !adapter.capabilities.iter().any(|capability| {
-            capability.effect == CAPPORT_CONTROL_CAPABILITY
-                || capability.effect == CAPPORT_CONTROL_CAPABILITY_ALIAS
-        }) {
-            continue;
-        }
-        let Some(audience) = adapter.audience.as_deref() else {
-            continue;
-        };
-        let Ok(decoded) = state.signer.decode_with_aud(token, audience) else {
-            continue;
-        };
-        if qid_core::oauth::reject_sender_constrained_bearer_token(&decoded.claims).is_err() {
-            continue;
-        }
-        if decoded.claims.sub.as_deref() != Some(adapter.name.as_str()) {
-            continue;
-        }
-        if let Some(claim_realm) = decoded
-            .claims
-            .extra
-            .get("realm_id")
-            .and_then(serde_json::Value::as_str)
-            && claim_realm != realm.id
-        {
-            continue;
-        }
-        authenticated = true;
-        break;
-    }
+    let (matches, _) = qid_core::oauth::match_pep_adapter_token(
+        token,
+        state.signer.as_ref(),
+        std::slice::from_ref(realm),
+        |_, adapter| {
+            adapter.capabilities.iter().any(|capability| {
+                capability.effect == CAPPORT_CONTROL_CAPABILITY
+                    || capability.effect == CAPPORT_CONTROL_CAPABILITY_ALIAS
+            })
+        },
+        None,
+        |_| Ok(true),
+    )?;
+    let authenticated = !matches.is_empty();
 
     if authenticated {
         Ok(())

@@ -1096,11 +1096,14 @@ impl RealmConfig {
         }
         self.validate_iga_access_request()?;
         self.protocols.oauth.validate(&self.id)?;
-        let mut seen_resource_server_audiences = std::collections::HashSet::new();
-        let mut seen_resource_indicators = std::collections::HashSet::new();
+        // Audiences and resource indicators share one identifier space:
+        // discovery resolves a bare identifier against both, so an
+        // identifier claimed as one server's resource and another's
+        // audience would resolve to different servers per surface.
+        let mut seen_resource_server_identifiers = std::collections::HashSet::new();
         for resource_server in &self.protocols.oauth.resource_servers {
             resource_server.validate(&self.id)?;
-            if !seen_resource_server_audiences.insert(&resource_server.audience) {
+            if !seen_resource_server_identifiers.insert(&resource_server.audience) {
                 return Err(QidError::Config {
                     message: format!(
                         "realm {} has duplicate OAuth resource server audience: {}",
@@ -1109,7 +1112,7 @@ impl RealmConfig {
                 });
             }
             for resource in &resource_server.resources {
-                if !seen_resource_indicators.insert(resource) {
+                if !seen_resource_server_identifiers.insert(resource) {
                     return Err(QidError::Config {
                         message: format!(
                             "realm {} has duplicate OAuth resource indicator: {resource}",

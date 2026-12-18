@@ -268,6 +268,17 @@ fn oauth_resource_server_config_rejects_duplicates() {
 
     config.realms[0].protocols.oauth.resource_servers[1].resources =
         vec!["https://api.example.com/refunds".to_string()];
+    config.realms[0].protocols.oauth.resource_servers[0].resources =
+        vec!["api://refunds".to_string()];
+    let err = config.validate().unwrap_err();
+    assert!(
+        err.message().contains("duplicate OAuth resource"),
+        "resource colliding with another server's audience must be rejected: {}",
+        err.message()
+    );
+
+    config.realms[0].protocols.oauth.resource_servers[0].resources =
+        vec!["https://api.example.com/payments".to_string()];
     config.realms[0].protocols.oauth.resource_servers[0].introspection_client_ids =
         vec!["gateway".to_string(), "gateway".to_string()];
     let err = config.validate().unwrap_err();

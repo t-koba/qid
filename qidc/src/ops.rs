@@ -1,8 +1,7 @@
 use anyhow::Context;
 use qid_core::config::QidConfig;
 use qid_ops::{
-    BackupObject, CacheBackendConfig, CacheBackendKind, KeyPurpose, KeyRotationRequirement,
-    KeyringInventoryRecord, RestoreObjectStore, verify_backup_manifest,
+    BackupObject, CacheBackendConfig, CacheBackendKind, RestoreObjectStore, verify_backup_manifest,
 };
 use std::path::PathBuf;
 
@@ -25,93 +24,6 @@ pub(crate) fn parse_backup_object(raw: &str) -> anyhow::Result<BackupObject> {
         path: path.to_string(),
         sha256: sha256.to_string(),
         bytes,
-    })
-}
-
-pub(crate) fn parse_keyring_inventory_record(raw: &str) -> anyhow::Result<KeyringInventoryRecord> {
-    let fields = split_csv_fields(raw);
-    if !(fields.len() == 8 || fields.len() == 9) {
-        anyhow::bail!(
-            "key inventory must have 8 or 9 fields: realm,keyring,kid,purpose,signer_type,created,not_before,retire_after[,revoked]"
-        );
-    }
-    Ok(KeyringInventoryRecord {
-        realm_id: non_empty_field(&fields, 0, "realm")?.to_string(),
-        keyring_name: non_empty_field(&fields, 1, "keyring")?.to_string(),
-        kid: non_empty_field(&fields, 2, "kid")?.to_string(),
-        purpose: parse_key_purpose(non_empty_field(&fields, 3, "purpose")?)?,
-        signer_type: non_empty_field(&fields, 4, "signer_type")?.to_string(),
-        created_at_epoch: parse_u64_field(&fields, 5, "created")?,
-        not_before_epoch: parse_u64_field(&fields, 6, "not_before")?,
-        retire_after_epoch: parse_u64_field(&fields, 7, "retire_after")?,
-        revoked: fields
-            .get(8)
-            .map(|value| parse_bool_field(value, "revoked"))
-            .transpose()?
-            .unwrap_or(false),
-    })
-}
-
-pub(crate) fn parse_key_rotation_requirement(raw: &str) -> anyhow::Result<KeyRotationRequirement> {
-    let fields = split_csv_fields(raw);
-    if fields.len() != 6 {
-        anyhow::bail!(
-            "key rotation requirement must have 6 fields: realm,purpose,max_age_days,overlap_days,require_remote,require_dedicated"
-        );
-    }
-    Ok(KeyRotationRequirement {
-        realm_id: non_empty_field(&fields, 0, "realm")?.to_string(),
-        purpose: parse_key_purpose(non_empty_field(&fields, 1, "purpose")?)?,
-        max_age_days: parse_u64_field(&fields, 2, "max_age_days")?,
-        overlap_days: parse_u64_field(&fields, 3, "overlap_days")?,
-        require_remote_signer: parse_bool_field(
-            non_empty_field(&fields, 4, "require_remote")?,
-            "require_remote",
-        )?,
-        require_dedicated_keyring: parse_bool_field(
-            non_empty_field(&fields, 5, "require_dedicated")?,
-            "require_dedicated",
-        )?,
-    })
-}
-
-fn split_csv_fields(raw: &str) -> Vec<String> {
-    raw.split(',').map(|part| part.trim().to_string()).collect()
-}
-
-fn non_empty_field<'a>(fields: &'a [String], index: usize, name: &str) -> anyhow::Result<&'a str> {
-    fields
-        .get(index)
-        .map(String::as_str)
-        .filter(|value| !value.trim().is_empty())
-        .with_context(|| format!("{name} must not be empty"))
-}
-
-fn parse_u64_field(fields: &[String], index: usize, name: &str) -> anyhow::Result<u64> {
-    non_empty_field(fields, index, name)?
-        .parse::<u64>()
-        .with_context(|| format!("{name} must be an unsigned integer"))
-}
-
-fn parse_bool_field(value: &str, name: &str) -> anyhow::Result<bool> {
-    match value {
-        "true" => Ok(true),
-        "false" => Ok(false),
-        _ => anyhow::bail!("{name} must be true or false"),
-    }
-}
-
-pub(crate) fn parse_key_purpose(value: &str) -> anyhow::Result<KeyPurpose> {
-    Ok(match value {
-        "oidc_token" => KeyPurpose::OidcToken,
-        "saml_assertion" => KeyPurpose::SamlAssertion,
-        "pep_assertion" => KeyPurpose::PepAssertion,
-        "audit_log" => KeyPurpose::AuditLog,
-        "browser_session" => KeyPurpose::BrowserSession,
-        other if other.starts_with("other:") && other.len() > "other:".len() => {
-            KeyPurpose::Other(other["other:".len()..].to_string())
-        }
-        other => anyhow::bail!("unsupported key purpose: {other}"),
     })
 }
 

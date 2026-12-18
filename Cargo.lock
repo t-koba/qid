@@ -4448,6 +4448,7 @@ dependencies = [
 name = "qid-ops"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "qid-core",
  "serde",
  "serde_json",

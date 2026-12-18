@@ -16,8 +16,10 @@ use qid_crypto::{
 };
 use qid_diagnostics::{build_check_report, check_storage_saas};
 use qid_ops::{
-    CacheKey, RestoreExecutionConfig, build_backup_manifest, plan_key_rotation,
-    plan_restore as ops_plan_restore, rotation_key_paths, run_restore_execution,
+    CacheKey, RestoreExecutionConfig, build_backup_manifest, parse_key_purpose,
+    parse_key_rotation_requirement, parse_keyring_inventory_record, plan_key_rotation,
+    plan_restore as ops_plan_restore, read_key_passphrase, rotation_key_paths,
+    run_restore_execution,
 };
 use qid_policy::{NativePolicyEngine, PolicyContext, PolicyEngine};
 use qid_risk::{
@@ -119,20 +121,6 @@ fn summarize_siem_delivery(record: &SiemDeliveryRecord) -> serde_json::Value {
         "updated_at": record.updated_at,
         "payload_event_count": record.payload_json.get("event_count").cloned().unwrap_or(serde_json::Value::Null),
     })
-}
-
-fn read_key_passphrase(path: Option<&Path>) -> anyhow::Result<Vec<u8>> {
-    if let Some(path) = path {
-        let passphrase = std::fs::read_to_string(path)
-            .with_context(|| format!("failed to read passphrase file {}", path.display()))?;
-        return Ok(passphrase
-            .trim_end_matches(['\r', '\n'])
-            .as_bytes()
-            .to_vec());
-    }
-    let passphrase = std::env::var("QID_KEY_PASSPHRASE")
-        .context("QID_KEY_PASSPHRASE or --passphrase-file is required")?;
-    Ok(passphrase.into_bytes())
 }
 
 #[tokio::main]

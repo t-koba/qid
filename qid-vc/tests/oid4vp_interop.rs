@@ -16,15 +16,21 @@
 
 #![cfg(test)]
 
+mod common;
+
 use axum::{
     Router,
     body::Body,
     http::{Method, Request, StatusCode},
 };
+use common::{
+    CLIENT_ID, REQUEST_URI_BASE, RESPONSE_URI, VCT, VERIFIER_DNS, ephemeral_holder,
+    ephemeral_verifier_chain, fetch_c_nonce, issue_holder_credential_token, issue_request_token,
+    oid4vci_proof_jwt, verifier_config,
+};
 use http_body_util::BodyExt;
-use qid_core::{models::User, state::SharedState, test_helpers, util};
+use qid_core::{models::User, state::SharedState, util};
 use qid_crypto::{LocalSigner, jwk::generate_es256};
-use qid_oauth::endpoints::{TokenIssueClaims, issue_access_token};
 use qid_storage::{SqlRepository, prelude::*};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -32,15 +38,6 @@ use tokio::sync::OnceCell;
 use tower::ServiceExt;
 use x509_cert::{Certificate, der::Decode};
 
-const REQUEST_AUDIENCE: &str = "api://qid/vc-verifier-request";
-const ISSUER_CREDENTIAL_AUDIENCE: &str = "api://qid/vc";
-const HOLDER_CLIENT_ID: &str = "wallet-client";
-const REQUEST_URI_BASE: &str = "https://id.example.com/vc/v1/verifier/request";
-const CLIENT_ID: &str = "x509_san_dns:verifier.example.com";
-const VERIFIER_DNS: &str = "verifier.example.com";
-const RESPONSE_URI: &str = "https://verifier.example.com/direct_post";
-const VCT: &str = "https://id.example.com/vc/v1/types/qid_identity/v1";
-const ISSUER: &str = "https://id.example.com/realms/issuer";
 const QUERY_ID: &str = "qid_identity";
 const DC_SD_JWT_CONFIGURATION_ID: &str = "qid_identity_dc_sd_jwt";
 const NONCE_URI: &str = "/vc/v1/nonce/realms/issuer";
@@ -83,159 +80,6 @@ impl TestDb {
     async fn close(self) {
         self.repo.close().await;
         self.dir.close().unwrap();
-    }
-}
-
-fn test_client_metadata() -> serde_json::Value {
-    serde_json::json!({
-        "vp_formats_supported": {
-            "dc+sd-jwt": {
-                "sd-jwt_alg_values": ["ES256"],
-                "kb-jwt_alg_values": ["ES256"],
-            }
-        }
-    })
-}
-
-fn verifier_config(x5c: Vec<String>) -> qid_core::config::QidConfig {
-    let mut config = test_helpers::test_config();
-    config.realms[0].id = "verifier".to_string();
-    config.realms[0].issuer = "https://id.example.com/realms/verifier".to_string();
-    let mut issuer_realm = config.realms[0].clone();
-    issuer_realm.id = "issuer".to_string();
-    issuer_realm.issuer = ISSUER.to_string();
-    issuer_realm.protocols.vc.verifier = qid_core::config::VcVerifierConfig::default();
-    issuer_realm.protocols.vc.issuer_key_ref = Some("vc-issuer".to_string());
-    issuer_realm.protocols.vc.credential_audience = Some(ISSUER_CREDENTIAL_AUDIENCE.to_string());
-    config.realms.push(issuer_realm);
-    config.realms[0].protocols.vc.verifier = qid_core::config::VcVerifierConfig {
-        enabled: true,
-        client_id: Some(CLIENT_ID.to_string()),
-        verifier_key_ref: Some("vc-verifier".to_string()),
-        x5c,
-        issuer_realm_id: Some("issuer".to_string()),
-        vct: Some(VCT.to_string()),
-        requested_claims: vec!["email".to_string()],
-        client_metadata: Some(test_client_metadata()),
-        request_uri_base: Some(REQUEST_URI_BASE.to_string()),
-        response_uri: Some(RESPONSE_URI.to_string()),
-        session_ttl_seconds: Some(600),
-        request_audience: Some(REQUEST_AUDIENCE.to_string()),
-        max_presentation_bytes: Some(65_536),
-        key_binding_max_age_seconds: Some(300),
-        clock_skew_seconds: Some(60),
-    };
-    config.crypto.keyrings = vec![
-        qid_core::config::KeyringConfig {
-            name: "oidc-primary".into(),
-            realm_id: None,
-            purposes: vec!["oidc_token".into()],
-            signer: Default::default(),
-            rotation: Default::default(),
-        },
-        qid_core::config::KeyringConfig {
-            name: "vc-verifier".into(),
-            realm_id: Some("verifier".into()),
-            purposes: vec!["other:vc_verifier".into()],
-            signer: Default::default(),
-            rotation: Default::default(),
-        },
-        qid_core::config::KeyringConfig {
-            name: "vc-issuer".into(),
-            realm_id: Some("issuer".into()),
-            purposes: vec!["other:vc_issuer".into()],
-            signer: Default::default(),
-            rotation: Default::default(),
-        },
-    ];
-    config
-}
-
-/// Ephemeral CA chain plus leaf key: root -> intermediate -> leaf.
-///
-/// The leaf carries the verifier SAN and its key signs the request object, so
-/// the `x5c` leaf always matches the active signer without committing any
-/// private key. The wallet pins the returned root explicitly.
-fn ephemeral_verifier_chain() -> (String, Vec<String>, Vec<Certificate>) {
-    use base64::{Engine, engine::general_purpose::STANDARD};
-    let root_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("root key");
-    let mut root_params = rcgen::CertificateParams::new(vec!["qid-test-root.example".to_string()])
-        .expect("root params");
-    root_params.distinguished_name = {
-        let mut dn = rcgen::DistinguishedName::new();
-        dn.push(rcgen::DnType::CommonName, "qid test root CA");
-        dn
-    };
-    root_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-    root_params.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign];
-    let root_cert = root_params.self_signed(&root_key).expect("root self-sign");
-
-    let inter_key =
-        rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("inter key");
-    let mut inter_params =
-        rcgen::CertificateParams::new(vec!["qid-test-intermediate.example".to_string()])
-            .expect("inter params");
-    inter_params.distinguished_name = {
-        let mut dn = rcgen::DistinguishedName::new();
-        dn.push(rcgen::DnType::CommonName, "qid test intermediate CA");
-        dn
-    };
-    inter_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-    inter_params.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign];
-    let inter_cert = inter_params
-        .signed_by(&inter_key, &root_cert, &root_key)
-        .expect("inter sign");
-
-    let leaf_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("leaf key");
-    let mut leaf_params =
-        rcgen::CertificateParams::new(vec![VERIFIER_DNS.to_string()]).expect("leaf params");
-    leaf_params.distinguished_name = {
-        let mut dn = rcgen::DistinguishedName::new();
-        dn.push(rcgen::DnType::CommonName, VERIFIER_DNS);
-        dn
-    };
-    leaf_params.is_ca = rcgen::IsCa::NoCa;
-    leaf_params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
-    let leaf_cert = leaf_params
-        .signed_by(&leaf_key, &inter_cert, &inter_key)
-        .expect("leaf sign");
-
-    let private_pem = leaf_key.serialize_pem();
-    let x5c = vec![
-        STANDARD.encode(leaf_cert.der()),
-        STANDARD.encode(inter_cert.der()),
-        STANDARD.encode(root_cert.der()),
-    ];
-    let trusted = vec![Certificate::from_der(root_cert.der()).expect("root der")];
-    (private_pem, x5c, trusted)
-}
-
-struct HolderKeys {
-    private_pem: String,
-    cnf_jwk: serde_json::Value,
-}
-
-fn ephemeral_holder() -> HolderKeys {
-    let generated = generate_es256("wallet-holder").expect("holder key");
-    let jwk = &generated.public_jwk;
-    let mut public = serde_json::Map::new();
-    public.insert(
-        "kty".to_string(),
-        serde_json::Value::String(jwk.kty.clone()),
-    );
-    if let Some(crv) = &jwk.crv {
-        public.insert("crv".to_string(), serde_json::Value::String(crv.clone()));
-    }
-    if let Some(x) = &jwk.x {
-        public.insert("x".to_string(), serde_json::Value::String(x.clone()));
-    }
-    if let Some(y) = &jwk.y {
-        public.insert("y".to_string(), serde_json::Value::String(y.clone()));
-    }
-    let public_jwk_json = serde_json::Value::Object(public);
-    HolderKeys {
-        private_pem: generated.private_pem,
-        cnf_jwk: public_jwk_json,
     }
 }
 
@@ -714,128 +558,6 @@ async fn submit_direct_post(
         return Err(wallet_error("direct_post acknowledgement is malformed"));
     }
     Ok(())
-}
-
-async fn issue_request_token(state: &SharedState<SqlRepository>, user: &User) -> String {
-    let (access_token, _) = issue_access_token(
-        state,
-        "https://id.example.com",
-        user,
-        "verifier-client",
-        &user.realm_id,
-        &["openid".to_string()],
-        TokenIssueClaims {
-            authorization_code: None,
-            access_token: None,
-            access_expires_at: None,
-            session_id: None,
-            verified_claims: None,
-            audience: Some(&[REQUEST_AUDIENCE.to_string()]),
-            resource: None,
-            authorization_details: None,
-            cnf: None,
-            auth_time: Some(util::now_seconds()),
-            acr: None,
-            amr: Some(&["pwd".to_string()]),
-            nonce: None,
-            act: None,
-        },
-        None,
-        None,
-    )
-    .await
-    .unwrap();
-    access_token
-}
-
-async fn issue_holder_credential_token(state: &SharedState<SqlRepository>, user: &User) -> String {
-    let audience = vec![ISSUER_CREDENTIAL_AUDIENCE.to_string()];
-    let (access_token, _) = issue_access_token(
-        state,
-        "https://id.example.com",
-        user,
-        HOLDER_CLIENT_ID,
-        &user.realm_id,
-        &["qid_identity".to_string()],
-        TokenIssueClaims {
-            authorization_code: None,
-            access_token: None,
-            access_expires_at: None,
-            session_id: None,
-            verified_claims: None,
-            audience: Some(&audience),
-            resource: None,
-            authorization_details: None,
-            cnf: None,
-            auth_time: Some(util::now_seconds()),
-            acr: None,
-            amr: Some(&["pwd".to_string()]),
-            nonce: None,
-            act: None,
-        },
-        None,
-        None,
-    )
-    .await
-    .unwrap();
-    access_token
-}
-
-async fn fetch_c_nonce(app: &Router, uri: &str) -> String {
-    let request = Request::builder()
-        .method(Method::POST)
-        .uri(uri)
-        .body(Body::empty())
-        .unwrap();
-    let response = app.clone().oneshot(request).await.unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let bytes = response.into_body().collect().await.unwrap().to_bytes();
-    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    body["c_nonce"]
-        .as_str()
-        .expect("c_nonce present")
-        .to_string()
-}
-
-/// OID4VCI proof JWT for the real `credential` route: `typ
-/// openid4vci-proof+jwt` with the holder JWK in the header, signed by the
-/// ephemeral holder key. The `iss` is the holder access-token client id and
-/// the `aud` is the issuer realm identifier.
-fn oid4vci_proof_jwt(
-    holder_private_pem: &str,
-    header_jwk: &serde_json::Value,
-    nonce: &str,
-) -> String {
-    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
-    use p256::{
-        ecdsa::{Signature, SigningKey, signature::Signer as _},
-        pkcs8::DecodePrivateKey as _,
-    };
-    let signing_key = SigningKey::from_pkcs8_pem(holder_private_pem).unwrap();
-    let header = serde_json::json!({
-        "alg": "ES256",
-        "typ": "openid4vci-proof+jwt",
-        "jwk": header_jwk,
-    })
-    .to_string();
-    let payload = serde_json::json!({
-        "iss": HOLDER_CLIENT_ID,
-        "aud": ISSUER,
-        "iat": util::now_seconds(),
-        "nonce": nonce,
-        "jti": format!("proof-{}", ulid::Ulid::new()),
-    })
-    .to_string();
-    let signing_input = format!(
-        "{}.{}",
-        B64.encode(header.as_bytes()),
-        B64.encode(payload.as_bytes())
-    );
-    let signature: Signature = signing_key.sign(signing_input.as_bytes());
-    format!(
-        "{signing_input}.{sig}",
-        sig = B64.encode(signature.to_bytes())
-    )
 }
 
 /// Holder-binding JWT signed with the independent holder key via `p256`

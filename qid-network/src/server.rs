@@ -121,17 +121,6 @@ pub async fn handle_radius_access_request_with_authorizer(
     Ok(())
 }
 
-/// Validate and answer a single RADIUS Access-Request packet.
-pub async fn handle_radius_access_request_bytes(
-    request_bytes: &[u8],
-    shared_secret: &[u8],
-) -> QidResult<Vec<u8>> {
-    process_radius_access_request(request_bytes, shared_secret, |_, _| {
-        Box::pin(unconfigured_access_decision())
-    })
-    .await
-}
-
 /// Validate and answer a RADIUS Access-Request with its supplied transport context.
 /// The authorizer is called only after Message-Authenticator verification.
 pub async fn handle_radius_access_request_bytes_with_authorizer(

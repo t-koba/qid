@@ -4389,7 +4389,6 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "getrandom 0.4.3",
- "hex",
  "metrics",
  "metrics-exporter-prometheus",
  "opentelemetry",

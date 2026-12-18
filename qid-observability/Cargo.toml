@@ -23,7 +23,6 @@ otel-otlp = [
 [dependencies]
 anyhow = { workspace = true }
 base64 = { workspace = true }
-hex = { workspace = true }
 metrics = { workspace = true }
 metrics-exporter-prometheus = { workspace = true }
 getrandom = { version = "0.4", features = ["sys_rng"] }

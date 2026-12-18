@@ -249,13 +249,12 @@ fn append_destination_risk_tags(
     };
     if let Some(reputation) = destination.reputation.as_deref() {
         match normalize_signal(reputation).as_str() {
-            "unknown" => policy_tags.push("risk:unknown-destination".to_string()),
+            "known-good" => {}
             "suspicious" => policy_tags.push("risk:suspicious-destination".to_string()),
             "malicious" => policy_tags.push("risk:malicious-destination".to_string()),
-            other if other != "known-good" => {
-                policy_tags.push(format!("risk:destination-reputation:{other}"));
-            }
-            _ => {}
+            // "unknown" and any unrecognized value fail closed to Unknown,
+            // matching destination_reputation_from_signal.
+            _ => policy_tags.push("risk:unknown-destination".to_string()),
         }
     }
     if let Some(category) = destination.category.as_deref() {

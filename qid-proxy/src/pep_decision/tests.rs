@@ -274,6 +274,14 @@ fn unrecognized_destination_reputation_is_unknown_risk() {
         "{:?}",
         advisory.policy_tags
     );
+    assert!(
+        !advisory
+            .policy_tags
+            .iter()
+            .any(|tag| tag.starts_with("risk:destination-reputation:")),
+        "{:?}",
+        advisory.policy_tags
+    );
 }
 
 #[test]

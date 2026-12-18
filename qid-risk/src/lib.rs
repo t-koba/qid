@@ -197,31 +197,24 @@ pub struct RiskEventRecord {
     pub created_at: u64,
 }
 
-static RISK_EVENTS: std::sync::LazyLock<Mutex<Vec<RiskEventRecord>>> =
-    std::sync::LazyLock::new(|| Mutex::new(Vec::new()));
+static RISK_EVENTS: std::sync::LazyLock<
+    Mutex<qid_core::event::RealmBoundedHistory<RiskEventRecord>>,
+> = std::sync::LazyLock::new(|| Mutex::new(qid_core::event::RealmBoundedHistory::new(1000)));
 
 /// Record a risk evaluation for later viewing.
 pub fn record_risk_event(record: RiskEventRecord) {
     let Ok(mut events) = RISK_EVENTS.lock() else {
         return;
     };
-    if events.len() >= 1000 {
-        events.remove(0);
-    }
-    events.push(record);
+    let realm_id = record.realm_id.clone();
+    events.push(&realm_id, record);
 }
 
 /// Get recorded risk events for one realm (for admin API).
 pub fn risk_events(realm_id: &str) -> Vec<RiskEventRecord> {
     RISK_EVENTS
         .lock()
-        .map(|events| {
-            events
-                .iter()
-                .filter(|record| record.realm_id == realm_id)
-                .cloned()
-                .collect()
-        })
+        .map(|events| events.get(realm_id))
         .unwrap_or_default()
 }
 

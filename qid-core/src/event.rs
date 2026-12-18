@@ -1,6 +1,7 @@
 //! Event bus for internal pub/sub.
 
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, VecDeque};
 use std::sync::LazyLock;
 
 /// Categories of internal events.
@@ -110,10 +111,46 @@ pub struct PepDecisionRecord {
     pub created_at: u64,
 }
 
+/// Bounded in-memory history partitioned by realm. Each realm retains at
+/// most `cap` newest entries; eviction is O(1) and one realm's traffic can
+/// never evict another realm's entries. Process-local: entries are lost on
+/// restart and are not shared between processes.
+pub struct RealmBoundedHistory<T> {
+    cap_per_realm: usize,
+    by_realm: HashMap<String, VecDeque<T>>,
+}
+
+impl<T> RealmBoundedHistory<T> {
+    pub fn new(cap_per_realm: usize) -> Self {
+        Self {
+            cap_per_realm: cap_per_realm.max(1),
+            by_realm: HashMap::new(),
+        }
+    }
+
+    pub fn push(&mut self, realm_id: &str, item: T) {
+        let entries = self.by_realm.entry(realm_id.to_string()).or_default();
+        while entries.len() >= self.cap_per_realm {
+            entries.pop_front();
+        }
+        entries.push_back(item);
+    }
+}
+
+impl<T: Clone> RealmBoundedHistory<T> {
+    /// Entries for one realm, oldest first.
+    pub fn get(&self, realm_id: &str) -> Vec<T> {
+        self.by_realm
+            .get(realm_id)
+            .map(|entries| entries.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+}
+
 const PEP_DECISION_RECORD_LIMIT: usize = 1000;
 
-static PEP_DECISIONS: LazyLock<std::sync::Mutex<Vec<PepDecisionRecord>>> =
-    LazyLock::new(|| std::sync::Mutex::new(Vec::new()));
+static PEP_DECISIONS: LazyLock<std::sync::Mutex<RealmBoundedHistory<PepDecisionRecord>>> =
+    LazyLock::new(|| std::sync::Mutex::new(RealmBoundedHistory::new(PEP_DECISION_RECORD_LIMIT)));
 
 /// Record a PEP decision for later admin viewing. Called by the PEP
 /// decision endpoint after a successful evaluation.
@@ -121,23 +158,15 @@ pub fn record_pep_decision(record: PepDecisionRecord) {
     let Ok(mut decisions) = PEP_DECISIONS.lock() else {
         return;
     };
-    if decisions.len() >= PEP_DECISION_RECORD_LIMIT {
-        decisions.remove(0);
-    }
-    decisions.push(record);
+    let realm_id = record.realm.clone();
+    decisions.push(&realm_id, record);
 }
 
 /// Recorded PEP decisions for one realm, oldest first.
 pub fn pep_decisions(realm_id: &str) -> Vec<PepDecisionRecord> {
     PEP_DECISIONS
         .lock()
-        .map(|decisions| {
-            decisions
-                .iter()
-                .filter(|record| record.realm == realm_id)
-                .cloned()
-                .collect()
-        })
+        .map(|decisions| decisions.get(realm_id))
         .unwrap_or_default()
 }
 
@@ -195,5 +224,20 @@ mod tests {
         let realm_a = pep_decisions("pep-record-realm-a");
         assert!(realm_a.iter().any(|r| r.decision_id == "pep-record-a"));
         assert!(!realm_a.iter().any(|r| r.decision_id == "pep-record-b"));
+
+        // A busy realm evicts only its own oldest entries: the quiet
+        // realm's record survives past the per-realm cap.
+        record_pep_decision(record("pep-record-quiet", "pep-record-quiet-realm"));
+        for i in 0..(PEP_DECISION_RECORD_LIMIT + 5) {
+            record_pep_decision(record(
+                &format!("pep-record-busy-{i}"),
+                "pep-record-realm-a",
+            ));
+        }
+        let quiet = pep_decisions("pep-record-quiet-realm");
+        assert!(quiet.iter().any(|r| r.decision_id == "pep-record-quiet"));
+        let busy = pep_decisions("pep-record-realm-a");
+        assert_eq!(busy.len(), PEP_DECISION_RECORD_LIMIT);
+        assert!(!busy.iter().any(|r| r.decision_id == "pep-record-a"));
     }
 }

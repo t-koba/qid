@@ -38,6 +38,58 @@ fn static_client_config_rejects_weak_or_ambiguous_redirects() {
 }
 
 #[test]
+fn static_client_registration_ids_must_be_unique_per_realm() {
+    fn client(client_id: &str, id: Option<&str>) -> StaticClientConfig {
+        StaticClientConfig {
+            client_id: client_id.to_string(),
+            id: id.map(str::to_string),
+            client_type: ClientType::Public,
+            token_endpoint_auth_method: "none".to_string(),
+            client_secret: None,
+            client_secret_hash: None,
+            mtls_certificate_thumbprints: Vec::new(),
+            jwks: crate::models::default_client_jwks(),
+            redirect_uris: vec!["https://app.example.com/callback".to_string()],
+            grant_types: vec!["authorization_code".to_string()],
+        }
+    }
+
+    let mut config = minimal_config();
+    // Two clients sharing one explicit registration id.
+    config.realms[0].clients = vec![client("web", Some("shared")), client("api", Some("shared"))];
+    let err = config.validate().unwrap_err();
+    assert!(
+        err.message()
+            .contains("duplicate static client registration id: shared"),
+        "{}",
+        err.message()
+    );
+
+    // An explicit id colliding with another client's defaulted id.
+    config.realms[0].clients = vec![client("web", Some("corp:api")), client("api", None)];
+    let err = config.validate().unwrap_err();
+    assert!(
+        err.message()
+            .contains("duplicate static client registration id: corp:api"),
+        "{}",
+        err.message()
+    );
+
+    // An empty explicit id is rejected outright.
+    config.realms[0].clients = vec![client("web", Some("  "))];
+    let err = config.validate().unwrap_err();
+    assert!(
+        err.message().contains("must not declare an empty id"),
+        "{}",
+        err.message()
+    );
+
+    // Distinct ids (including defaulted ones) still validate.
+    config.realms[0].clients = vec![client("web", None), client("api", Some("custom"))];
+    assert!(config.validate().is_ok());
+}
+
+#[test]
 fn static_client_config_validates_grant_types_against_implemented_set() {
     let mut config = minimal_config();
     config.realms[0].clients = vec![StaticClientConfig {

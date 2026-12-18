@@ -1123,6 +1123,7 @@ impl RealmConfig {
             }
         }
         let mut seen_client_ids = std::collections::HashSet::new();
+        let mut seen_registration_ids = std::collections::HashSet::new();
         for client in &self.clients {
             client.validate(&self.id)?;
             if !seen_client_ids.insert(&client.client_id) {
@@ -1130,6 +1131,15 @@ impl RealmConfig {
                     message: format!(
                         "realm {} has duplicate static client_id: {}",
                         self.id, client.client_id
+                    ),
+                });
+            }
+            let registration_id = client.registration_id(&self.id);
+            if !seen_registration_ids.insert(registration_id.clone()) {
+                return Err(QidError::Config {
+                    message: format!(
+                        "realm {} has duplicate static client registration id: {}",
+                        self.id, registration_id
                     ),
                 });
             }
@@ -1760,7 +1770,24 @@ pub struct StaticClientConfig {
 }
 
 impl StaticClientConfig {
+    /// The record id seeding assigns this client: the explicit config id,
+    /// or `{realm}:{client_id}` when none is declared. Tokens are fenced
+    /// against this id, so it must be unique within the realm.
+    pub fn registration_id(&self, realm_id: &str) -> String {
+        self.id
+            .clone()
+            .unwrap_or_else(|| format!("{realm_id}:{}", self.client_id))
+    }
+
     fn validate(&self, realm_id: &str) -> QidResult<()> {
+        if self.id.as_deref().is_some_and(|id| id.trim().is_empty()) {
+            return Err(QidError::Config {
+                message: format!(
+                    "realm {realm_id} static client {} must not declare an empty id",
+                    self.client_id
+                ),
+            });
+        }
         if self.client_id.trim().is_empty() {
             return Err(QidError::Config {
                 message: format!("realm {realm_id} static client_id must not be empty"),

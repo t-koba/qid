@@ -192,10 +192,7 @@ fn stable_source_hash(value: &serde_json::Value) -> String {
 
 pub(super) fn static_client_to_model(realm_id: &str, config: &StaticClientConfig) -> Client {
     Client {
-        id: config
-            .id
-            .clone()
-            .unwrap_or_else(|| format!("{realm_id}:{}", config.client_id)),
+        id: config.registration_id(realm_id),
         realm_id: realm_id.to_string(),
         client_id: config.client_id.clone(),
         client_type: config.client_type.clone(),

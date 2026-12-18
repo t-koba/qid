@@ -287,6 +287,7 @@ async fn evaluate<R: Repository>(
     Json(evaluation).into_response()
 }
 
+#[derive(Debug)]
 struct RiskAdapterAuthentication {
     realm_id: String,
 }
@@ -299,35 +300,49 @@ fn authenticate_risk_adapter<R: Repository>(
         message: "risk evaluation adapter token is required".to_string(),
     })?;
     let mut last_error = None;
+    let mut matches = Vec::new();
     for realm in &state.config.realms {
         for adapter in realm.pep_registrations.served() {
             let Some(audience) = adapter.audience.as_deref() else {
                 continue;
             };
-            match state.signer.decode_with_aud(token, audience) {
-                Ok(decoded)
-                    if qid_core::oauth::reject_sender_constrained_bearer_token(&decoded.claims)
-                        .is_err() =>
-                {
-                    last_error = Some("invalid risk evaluation adapter token".to_string());
-                }
-                Ok(decoded) if decoded.claims.sub.as_deref() == Some(adapter.name.as_str()) => {
-                    return Ok(RiskAdapterAuthentication {
-                        realm_id: realm.id.clone(),
-                    });
-                }
-                Ok(_) => {
-                    last_error = Some("risk evaluation adapter token subject mismatch".to_string());
-                }
-                Err(_) => {
-                    last_error = Some("invalid risk evaluation adapter token".to_string());
-                }
+            let Ok(decoded) = state.signer.decode_with_aud(token, audience) else {
+                last_error = Some("invalid risk evaluation adapter token".to_string());
+                continue;
+            };
+            let claims = decoded.claims;
+            if qid_core::oauth::reject_sender_constrained_bearer_token(&claims).is_err() {
+                last_error = Some("invalid risk evaluation adapter token".to_string());
+                continue;
             }
+            if claims.sub.as_deref() != Some(adapter.name.as_str()) {
+                last_error = Some("risk evaluation adapter token subject mismatch".to_string());
+                continue;
+            }
+            if let Some(realm_id) = claims
+                .extra
+                .get("realm_id")
+                .and_then(|value| value.as_str())
+                && realm_id != realm.id
+            {
+                last_error = Some("risk evaluation adapter realm mismatch".to_string());
+                continue;
+            }
+            matches.push(RiskAdapterAuthentication {
+                realm_id: realm.id.clone(),
+            });
         }
     }
-    Err(QidError::Unauthorized {
-        message: last_error.unwrap_or_else(|| "unknown risk evaluation adapter".to_string()),
-    })
+    match matches.len() {
+        0 => Err(QidError::Unauthorized {
+            message: last_error.unwrap_or_else(|| "unknown risk evaluation adapter".to_string()),
+        }),
+        1 => Ok(matches.remove(0)),
+        _ => Err(QidError::Config {
+            message: "risk evaluation adapter authentication is ambiguous across realms"
+                .to_string(),
+        }),
+    }
 }
 
 fn bearer_token(headers: &HeaderMap) -> QidResult<Option<&str>> {
@@ -1178,13 +1193,61 @@ mod tests {
                 .expect("duplicate authorization header"),
         );
         let err = authenticate_risk_adapter(&headers, &state)
-            .err()
-            .expect("duplicate authorization fields must be rejected");
+            .expect_err("duplicate authorization fields must be rejected");
         assert!(
             err.message()
                 .contains("multiple authorization headers are not allowed"),
             "{err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn risk_adapter_tokens_are_realm_scoped_and_unambiguous() {
+        let mut config = risk_adapter_config();
+        let mut other_realm = config.realms[0].clone();
+        other_realm.id = "other".to_string();
+        other_realm.issuer = "https://proxy.example.com/realm-other".to_string();
+        config.realms.insert(0, other_realm);
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let repo = qid_storage::FileRepository::new(
+            dir.path().join("store.json").to_str().expect("temp path"),
+        )
+        .await
+        .expect("file repository");
+        repo.migrate().await.expect("file repository migration");
+        let signer = std::sync::Arc::new(qid_crypto::LocalSigner::from_secret(
+            "test",
+            b"test-secret-for-risk-adapter-realms",
+        ));
+        let state = qid_core::state::SharedState::new(
+            config,
+            std::sync::Arc::new(repo),
+            signer,
+            serde_json::json!({}),
+        )
+        .expect("shared state");
+
+        let test_token = sign_risk_adapter_token(
+            &state,
+            std::collections::HashMap::from([("realm_id".to_string(), serde_json::json!("test"))]),
+        );
+        let auth = authenticate_risk_adapter(&bearer_headers(&test_token), &state)
+            .expect("realm-bound token authenticates its realm");
+        assert_eq!(auth.realm_id, "test");
+
+        let other_token = sign_risk_adapter_token(
+            &state,
+            std::collections::HashMap::from([("realm_id".to_string(), serde_json::json!("other"))]),
+        );
+        let auth = authenticate_risk_adapter(&bearer_headers(&other_token), &state)
+            .expect("realm-bound token authenticates the other realm");
+        assert_eq!(auth.realm_id, "other");
+
+        let unqualified = sign_risk_adapter_token(&state, std::collections::HashMap::new());
+        let err = authenticate_risk_adapter(&bearer_headers(&unqualified), &state)
+            .expect_err("ambiguous cross-realm adapter match must fail closed");
+        assert!(err.message().contains("ambiguous across realms"), "{err:?}");
     }
 
     #[tokio::test]
@@ -1226,8 +1289,7 @@ mod tests {
                 std::collections::HashMap::from([("cnf".to_string(), cnf)]),
             ));
             let err = authenticate_risk_adapter(&headers, &state)
-                .err()
-                .expect("sender-constrained token must not authenticate risk evaluation");
+                .expect_err("sender-constrained token must not authenticate risk evaluation");
             assert!(
                 err.message()
                     .contains("invalid risk evaluation adapter token"),

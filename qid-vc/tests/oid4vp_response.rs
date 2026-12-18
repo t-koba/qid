@@ -12,11 +12,11 @@ use axum::{
 use http_body_util::BodyExt;
 use qid_core::{
     jwt::{Audience, JwtClaims, Signer},
-    models::{User, VcCredentialStatusRecord},
+    models::User,
     state::SharedState,
     test_helpers, util,
 };
-use qid_crypto::{Jwk, LocalSigner, jwk::generate_es256};
+use qid_crypto::{LocalSigner, jwk::generate_es256};
 use qid_oauth::endpoints::{TokenIssueClaims, issue_access_token};
 use qid_storage::{SqlRepository, prelude::*};
 use qid_vc::peek_oid4vp_session;
@@ -25,6 +25,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::OnceCell;
 use tower::ServiceExt;
+
+mod common;
+
+use common::Fixture;
 
 const REQUEST_AUDIENCE: &str = "api://qid/vc-verifier-request";
 const REQUEST_URI_BASE: &str = "https://id.example.com/vc/v1/verifier/request";
@@ -73,24 +77,6 @@ impl TestDb {
     }
 }
 
-fn test_x5c() -> Vec<String> {
-    vec![
-        "MIIBszCCAVqgAwIBAgIUIm/owUhxriBTeLA3+V8nLArFH+wwCgYIKoZIzj0EAwIwHzEdMBsGA1UEAwwUdmVyaWZpZXIuZXhhbXBsZS5jb20wHhcNMjYxMjExMTczMTAwWhcNMzYxMjA4MTczMTAwWjAfMR0wGwYDVQQDDBR2ZXJpZmllci5leGFtcGxlLmNvbTBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABDC+R69CwsSeYyysG+AZx9WZsLUlOHirGt5Rn+sLk/Wfl5NH4AT9eA7inc0g8pcT1qEfIhCgFSNi5TDwWK5kp16jdDByMB0GA1UdDgQWBBTCJzMzmDyquUtIEZ/vPZACBEq+uTAfBgNVHSMEGDAWgBTCJzMzmDyquUtIEZ/vPZACBEq+uTAPBgNVHRMBAf8EBTADAQH/MB8GA1UdEQQYMBaCFHZlcmlmaWVyLmV4YW1wbGUuY29tMAoGCCqGSM49BAMCA0cAMEQCIFrKqV+HCsl6A5RG4fLGQT8OmwW893AXBceg0+aySPpyAiAGO9R92XXLi+dBa07lRMQ0XaS7mlMsFe8FEoMeG0TIwA==".to_string(),
-        "MIIBdDCCASagAwIBAgIUSvX7Tf61YFx62hN25n+6nd2jN5YwBQYDK2VwMB8xHTAbBgNVBAMMFHZlcmlmaWVyLmV4YW1wbGUuY29tMB4XDTI2MTIxMTE3MzEwMVoXDTM2MTIwODE3MzEwMVowHzEdMBsGA1UEAwwUdmVyaWZpZXIuZXhhbXBsZS5jb20wKjAFBgMrZXADIQD/+eSOmxZBfSzmrqpyCcqxtaBCV5Rz0svui5nBmxzTAKN0MHIwHQYDVR0OBBYEFO2JGWY8H2k6neYYK7y6FiuHw2gqMB8GA1UdIwQYMBaAFO2JGWY8H2k6neYYK7y6FiuHw2gqMA8GA1UdEwEB/wQFMAMBAf8wHwYDVR0RBBgwFoIUdmVyaWZpZXIuZXhhbXBsZS5jb20wBQYDK2VwA0EAxtwOfKAEF8yyeIMpkJBhbO7eRBF4/0fIPa+TYtAiGhe1nO3JJ6JwKcCdFO0axuKviSnWZuNEvr4wHgjYHm+yBA==".to_string(),
-    ]
-}
-
-fn test_client_metadata() -> serde_json::Value {
-    serde_json::json!({
-        "vp_formats_supported": {
-            "dc+sd-jwt": {
-                "sd-jwt_alg_values": ["ES256"],
-                "kb-jwt_alg_values": ["ES256"],
-            }
-        }
-    })
-}
-
 fn verifier_config(max_presentation_bytes: usize) -> qid_core::config::QidConfig {
     let mut config = test_helpers::test_config();
     config.realms[0].id = "verifier".to_string();
@@ -105,11 +91,11 @@ fn verifier_config(max_presentation_bytes: usize) -> qid_core::config::QidConfig
         enabled: true,
         client_id: Some(CLIENT_ID.to_string()),
         verifier_key_ref: Some("vc-verifier".to_string()),
-        x5c: test_x5c(),
+        x5c: common::test_x5c(),
         issuer_realm_id: Some("issuer".to_string()),
         vct: Some(VCT.to_string()),
         requested_claims: vec!["email".to_string()],
-        client_metadata: Some(test_client_metadata()),
+        client_metadata: Some(common::test_client_metadata()),
         request_uri_base: Some(REQUEST_URI_BASE.to_string()),
         response_uri: Some(RESPONSE_URI.to_string()),
         session_ttl_seconds: Some(600),
@@ -142,17 +128,6 @@ fn verifier_config(max_presentation_bytes: usize) -> qid_core::config::QidConfig
         },
     ];
     config
-}
-
-struct Fixture {
-    issuer_signer: Arc<LocalSigner>,
-    holder_signer: LocalSigner,
-    holder_jwk: Jwk,
-    credential_id: String,
-    status_endpoint: String,
-    subject: String,
-    issued_at: u64,
-    expires_at: u64,
 }
 
 async fn setup(
@@ -258,29 +233,6 @@ async fn issue_request_token(state: &SharedState<SqlRepository>, user: &User) ->
     access_token
 }
 
-fn holder_cnf(holder: &Jwk) -> serde_json::Value {
-    let mut map = serde_json::Map::new();
-    map.insert(
-        "kty".to_string(),
-        serde_json::Value::String(holder.kty.clone()),
-    );
-    if let Some(crv) = holder.crv.clone() {
-        map.insert("crv".to_string(), serde_json::Value::String(crv));
-    }
-    if let Some(x) = holder.x.clone() {
-        map.insert("x".to_string(), serde_json::Value::String(x));
-    }
-    if let Some(y) = holder.y.clone() {
-        map.insert("y".to_string(), serde_json::Value::String(y));
-    }
-    serde_json::Value::Object(map)
-}
-
-fn salt_for(label: &str) -> String {
-    let hash = util::sha256(format!("response-test-salt-{label}").as_bytes());
-    util::base64_url_encode(&hash[..16])
-}
-
 fn claim_value(name: &str, subject: &str) -> serde_json::Value {
     match name {
         "sub" => serde_json::Value::String(subject.to_string()),
@@ -305,7 +257,7 @@ fn build_presentation(
     let mut digests = Vec::new();
     for name in disclosed {
         let value = claim_value(name, &fixture.subject);
-        let salt = salt_for(name);
+        let salt = common::salt_for(name);
         let disclosure_json = format!(
             "[{}, {}, {}]",
             serde_json::to_string(&salt).unwrap(),
@@ -325,7 +277,7 @@ fn build_presentation(
     );
     extra.insert(
         "cnf".to_string(),
-        serde_json::json!({ "jwk": holder_cnf(&fixture.holder_jwk) }),
+        serde_json::json!({ "jwk": common::holder_cnf(&fixture.holder_jwk) }),
     );
     extra.insert(
         "qid_status".to_string(),
@@ -388,22 +340,6 @@ fn build_presentation(
     format!("{sd_part}{kb_jwt}")
 }
 
-fn live_status(fixture: &Fixture) -> VcCredentialStatusRecord {
-    VcCredentialStatusRecord {
-        credential_id: fixture.credential_id.clone(),
-        realm_id: "issuer".to_string(),
-        subject: fixture.subject.clone(),
-        issuer: ISSUER.to_string(),
-        status_list_uri: fixture.status_endpoint.clone(),
-        issued_at: fixture.issued_at,
-        expires_at: fixture.expires_at,
-        revoked: false,
-        revocation_reason: None,
-        revoked_at: None,
-        status_list_index: None,
-    }
-}
-
 async fn mint_session(
     app: Router,
     state: &Arc<SharedState<SqlRepository>>,
@@ -434,14 +370,6 @@ async fn mint_session(
     }
 }
 
-fn form_body(pairs: &[(&str, &str)]) -> String {
-    let mut serializer = url::form_urlencoded::Serializer::new(String::new());
-    for (name, value) in pairs {
-        serializer.append_pair(name, value);
-    }
-    serializer.finish()
-}
-
 fn vp_token(presentation: &str) -> String {
     serde_json::json!({ QUERY_ID: [presentation] }).to_string()
 }
@@ -460,7 +388,7 @@ async fn post_response(app: Router, body: String, content_type: &str) -> axum::r
 }
 
 async fn post_form(app: Router, pairs: &[(&str, &str)]) -> axum::response::Response {
-    post_response(app, form_body(pairs), FORM).await
+    post_response(app, common::form_body(pairs), FORM).await
 }
 
 async fn response_json(
@@ -515,7 +443,7 @@ async fn direct_post_accepts_valid_response_with_only_requested_claims() {
 
     state
         .repo
-        .store_vc_credential_status(&live_status(&fixture))
+        .store_vc_credential_status(&common::live_status(&fixture))
         .await
         .unwrap();
     let now = util::now_seconds();
@@ -556,7 +484,7 @@ async fn direct_post_rejects_malformed_and_extra_results_without_burning_session
     let (app, state, _user, fixture, db) = setup(65_536).await;
     state
         .repo
-        .store_vc_credential_status(&live_status(&fixture))
+        .store_vc_credential_status(&common::live_status(&fixture))
         .await
         .unwrap();
     let tokens = mint_session(app.clone(), &state, &_user).await;
@@ -661,7 +589,7 @@ async fn direct_post_rejects_malformed_and_extra_results_without_burning_session
     let presentation = valid_presentation(&fixture, &["sub", "email", "name"], &tokens.nonce, now);
     let response = post_response(
         app.clone(),
-        form_body(&[
+        common::form_body(&[
             ("state", &tokens.state),
             ("vp_token", &vp_token(&presentation)),
         ]),
@@ -679,13 +607,13 @@ async fn direct_post_state_is_single_use() {
     let (app, state, _user, fixture, db) = setup(65_536).await;
     state
         .repo
-        .store_vc_credential_status(&live_status(&fixture))
+        .store_vc_credential_status(&common::live_status(&fixture))
         .await
         .unwrap();
     let tokens = mint_session(app.clone(), &state, &_user).await;
     let now = util::now_seconds();
     let presentation = valid_presentation(&fixture, &["sub", "email", "name"], &tokens.nonce, now);
-    let body = form_body(&[
+    let body = common::form_body(&[
         ("state", &tokens.state),
         ("vp_token", &vp_token(&presentation)),
     ]);
@@ -735,7 +663,7 @@ async fn direct_post_returns_only_requested_claims_without_leakage() {
     let (app, state, _user, fixture, db) = setup(65_536).await;
     state
         .repo
-        .store_vc_credential_status(&live_status(&fixture))
+        .store_vc_credential_status(&common::live_status(&fixture))
         .await
         .unwrap();
     let tokens = mint_session(app.clone(), &state, &_user).await;
@@ -776,7 +704,7 @@ async fn direct_post_rejects_signature_and_status_failures() {
     let (app, state, _user, fixture, db) = setup(65_536).await;
     state
         .repo
-        .store_vc_credential_status(&live_status(&fixture))
+        .store_vc_credential_status(&common::live_status(&fixture))
         .await
         .unwrap();
     let now = util::now_seconds();
@@ -984,7 +912,7 @@ async fn direct_post_rejects_unknown_or_foreign_status() {
     assert!(!text.contains(&fixture.credential_id));
 
     // A record from another realm never authorizes this issuer realm.
-    let mut foreign = live_status(&fixture);
+    let mut foreign = common::live_status(&fixture);
     foreign.realm_id = "verifier".to_string();
     state
         .repo
@@ -1010,7 +938,7 @@ async fn direct_post_enforces_configured_body_size() {
     let (app, state, _user, fixture, db) = setup(64).await;
     state
         .repo
-        .store_vc_credential_status(&live_status(&fixture))
+        .store_vc_credential_status(&common::live_status(&fixture))
         .await
         .unwrap();
     let tokens = mint_session(app.clone(), &state, &_user).await;

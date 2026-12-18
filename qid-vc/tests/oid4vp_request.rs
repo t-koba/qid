@@ -15,6 +15,8 @@ use std::sync::Arc;
 use tokio::sync::OnceCell;
 use tower::ServiceExt;
 
+mod common;
+
 const REQUEST_AUDIENCE: &str = "api://qid/vc-verifier-request";
 const OTHER_AUDIENCE: &str = "api://qid/other";
 const REQUEST_URI_BASE: &str = "https://id.example.com/vc/v1/verifier/request";
@@ -60,24 +62,6 @@ impl TestDb {
     }
 }
 
-fn test_x5c() -> Vec<String> {
-    vec![
-        "MIIBszCCAVqgAwIBAgIUIm/owUhxriBTeLA3+V8nLArFH+wwCgYIKoZIzj0EAwIwHzEdMBsGA1UEAwwUdmVyaWZpZXIuZXhhbXBsZS5jb20wHhcNMjYxMjExMTczMTAwWhcNMzYxMjA4MTczMTAwWjAfMR0wGwYDVQQDDBR2ZXJpZmllci5leGFtcGxlLmNvbTBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABDC+R69CwsSeYyysG+AZx9WZsLUlOHirGt5Rn+sLk/Wfl5NH4AT9eA7inc0g8pcT1qEfIhCgFSNi5TDwWK5kp16jdDByMB0GA1UdDgQWBBTCJzMzmDyquUtIEZ/vPZACBEq+uTAfBgNVHSMEGDAWgBTCJzMzmDyquUtIEZ/vPZACBEq+uTAPBgNVHRMBAf8EBTADAQH/MB8GA1UdEQQYMBaCFHZlcmlmaWVyLmV4YW1wbGUuY29tMAoGCCqGSM49BAMCA0cAMEQCIFrKqV+HCsl6A5RG4fLGQT8OmwW893AXBceg0+aySPpyAiAGO9R92XXLi+dBa07lRMQ0XaS7mlMsFe8FEoMeG0TIwA==".to_string(),
-        "MIIBdDCCASagAwIBAgIUSvX7Tf61YFx62hN25n+6nd2jN5YwBQYDK2VwMB8xHTAbBgNVBAMMFHZlcmlmaWVyLmV4YW1wbGUuY29tMB4XDTI2MTIxMTE3MzEwMVoXDTM2MTIwODE3MzEwMVowHzEdMBsGA1UEAwwUdmVyaWZpZXIuZXhhbXBsZS5jb20wKjAFBgMrZXADIQD/+eSOmxZBfSzmrqpyCcqxtaBCV5Rz0svui5nBmxzTAKN0MHIwHQYDVR0OBBYEFO2JGWY8H2k6neYYK7y6FiuHw2gqMB8GA1UdIwQYMBaAFO2JGWY8H2k6neYYK7y6FiuHw2gqMA8GA1UdEwEB/wQFMAMBAf8wHwYDVR0RBBgwFoIUdmVyaWZpZXIuZXhhbXBsZS5jb20wBQYDK2VwA0EAxtwOfKAEF8yyeIMpkJBhbO7eRBF4/0fIPa+TYtAiGhe1nO3JJ6JwKcCdFO0axuKviSnWZuNEvr4wHgjYHm+yBA==".to_string(),
-    ]
-}
-
-fn test_client_metadata() -> serde_json::Value {
-    serde_json::json!({
-        "vp_formats_supported": {
-            "dc+sd-jwt": {
-                "sd-jwt_alg_values": ["ES256"],
-                "kb-jwt_alg_values": ["ES256"],
-            }
-        }
-    })
-}
-
 fn verifier_config_with_ttl(ttl: u64) -> qid_core::config::QidConfig {
     let mut config = test_helpers::test_config();
     config.realms[0].id = "verifier".to_string();
@@ -92,11 +76,11 @@ fn verifier_config_with_ttl(ttl: u64) -> qid_core::config::QidConfig {
         enabled: true,
         client_id: Some(CLIENT_ID.to_string()),
         verifier_key_ref: Some("vc-verifier".to_string()),
-        x5c: test_x5c(),
+        x5c: common::test_x5c(),
         issuer_realm_id: Some("issuer".to_string()),
         vct: Some(VCT.to_string()),
         requested_claims: vec!["email".to_string()],
-        client_metadata: Some(test_client_metadata()),
+        client_metadata: Some(common::test_client_metadata()),
         request_uri_base: Some(REQUEST_URI_BASE.to_string()),
         response_uri: Some(RESPONSE_URI.to_string()),
         session_ttl_seconds: Some(ttl),
@@ -335,7 +319,10 @@ async fn request_init_issues_signed_request_and_binds_session() {
     // The stored request object carries the fixed config and fresh tokens.
     let (header, payload) = decode_parts(&session.request_object);
     assert_eq!(header["typ"], "oauth-authz-req+jwt");
-    assert_eq!(header["x5c"], serde_json::to_value(test_x5c()).unwrap());
+    assert_eq!(
+        header["x5c"],
+        serde_json::to_value(common::test_x5c()).unwrap()
+    );
     assert_eq!(payload["iss"], CLIENT_ID);
     assert_eq!(payload["client_id"], CLIENT_ID);
     assert_eq!(payload["aud"], "https://self-issued.me/v2");
@@ -353,7 +340,7 @@ async fn request_init_issues_signed_request_and_binds_session() {
         .unwrap();
     assert_eq!(claims.len(), 1, "email-only must ask only for email");
     assert_eq!(claims[0]["id"], "email");
-    assert_eq!(payload["client_metadata"], test_client_metadata());
+    assert_eq!(payload["client_metadata"], common::test_client_metadata());
     let iat = payload["iat"].as_u64().unwrap();
     let exp = payload["exp"].as_u64().unwrap();
     assert_eq!(exp - iat, 600);

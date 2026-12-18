@@ -14,11 +14,11 @@ use qid_core::{
     cache::{MemoryCache, SharedCache},
     error::QidResult,
     jwt::{Audience, JwtClaims, Signer},
-    models::{User, VcCredentialStatusRecord},
+    models::User,
     state::SharedState,
     test_helpers, util,
 };
-use qid_crypto::{Jwk, LocalSigner, jwk::generate_es256};
+use qid_crypto::{LocalSigner, jwk::generate_es256};
 use qid_oauth::endpoints::{TokenIssueClaims, issue_access_token};
 use qid_storage::{SqlRepository, prelude::*};
 use std::collections::HashMap;
@@ -28,6 +28,10 @@ use std::sync::{
 };
 use tokio::sync::OnceCell;
 use tower::ServiceExt;
+
+mod common;
+
+use common::Fixture;
 
 const REQUEST_AUDIENCE: &str = "api://qid/vc-verifier-request";
 const OTHER_AUDIENCE: &str = "api://qid/other";
@@ -283,24 +287,6 @@ impl SharedCache for ExpiringCache {
     }
 }
 
-fn test_x5c() -> Vec<String> {
-    vec![
-        "MIIBszCCAVqgAwIBAgIUIm/owUhxriBTeLA3+V8nLArFH+wwCgYIKoZIzj0EAwIwHzEdMBsGA1UEAwwUdmVyaWZpZXIuZXhhbXBsZS5jb20wHhcNMjYxMjExMTczMTAwWhcNMzYxMjA4MTczMTAwWjAfMR0wGwYDVQQDDBR2ZXJpZmllci5leGFtcGxlLmNvbTBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABDC+R69CwsSeYyysG+AZx9WZsLUlOHirGt5Rn+sLk/Wfl5NH4AT9eA7inc0g8pcT1qEfIhCgFSNi5TDwWK5kp16jdDByMB0GA1UdDgQWBBTCJzMzmDyquUtIEZ/vPZACBEq+uTAfBgNVHSMEGDAWgBTCJzMzmDyquUtIEZ/vPZACBEq+uTAPBgNVHRMBAf8EBTADAQH/MB8GA1UdEQQYMBaCFHZlcmlmaWVyLmV4YW1wbGUuY29tMAoGCCqGSM49BAMCA0cAMEQCIFrKqV+HCsl6A5RG4fLGQT8OmwW893AXBceg0+aySPpyAiAGO9R92XXLi+dBa07lRMQ0XaS7mlMsFe8FEoMeG0TIwA==".to_string(),
-        "MIIBdDCCASagAwIBAgIUSvX7Tf61YFx62hN25n+6nd2jN5YwBQYDK2VwMB8xHTAbBgNVBAMMFHZlcmlmaWVyLmV4YW1wbGUuY29tMB4XDTI2MTIxMTE3MzEwMVoXDTM2MTIwODE3MzEwMVowHzEdMBsGA1UEAwwUdmVyaWZpZXIuZXhhbXBsZS5jb20wKjAFBgMrZXADIQD/+eSOmxZBfSzmrqpyCcqxtaBCV5Rz0svui5nBmxzTAKN0MHIwHQYDVR0OBBYEFO2JGWY8H2k6neYYK7y6FiuHw2gqMB8GA1UdIwQYMBaAFO2JGWY8H2k6neYYK7y6FiuHw2gqMA8GA1UdEwEB/wQFMAMBAf8wHwYDVR0RBBgwFoIUdmVyaWZpZXIuZXhhbXBsZS5jb20wBQYDK2VwA0EAxtwOfKAEF8yyeIMpkJBhbO7eRBF4/0fIPa+TYtAiGhe1nO3JJ6JwKcCdFO0axuKviSnWZuNEvr4wHgjYHm+yBA==".to_string(),
-    ]
-}
-
-fn test_client_metadata() -> serde_json::Value {
-    serde_json::json!({
-        "vp_formats_supported": {
-            "dc+sd-jwt": {
-                "sd-jwt_alg_values": ["ES256"],
-                "kb-jwt_alg_values": ["ES256"],
-            }
-        }
-    })
-}
-
 fn verifier_config(ttl: u64) -> qid_core::config::QidConfig {
     let mut config = test_helpers::test_config();
     config.realms[0].id = "verifier".to_string();
@@ -315,11 +301,11 @@ fn verifier_config(ttl: u64) -> qid_core::config::QidConfig {
         enabled: true,
         client_id: Some(CLIENT_ID.to_string()),
         verifier_key_ref: Some("vc-verifier".to_string()),
-        x5c: test_x5c(),
+        x5c: common::test_x5c(),
         issuer_realm_id: Some("issuer".to_string()),
         vct: Some(VCT.to_string()),
         requested_claims: vec!["email".to_string()],
-        client_metadata: Some(test_client_metadata()),
+        client_metadata: Some(common::test_client_metadata()),
         request_uri_base: Some(REQUEST_URI_BASE.to_string()),
         response_uri: Some(RESPONSE_URI.to_string()),
         session_ttl_seconds: Some(ttl),
@@ -352,17 +338,6 @@ fn verifier_config(ttl: u64) -> qid_core::config::QidConfig {
         },
     ];
     config
-}
-
-struct Fixture {
-    issuer_signer: Arc<LocalSigner>,
-    holder_signer: LocalSigner,
-    holder_jwk: Jwk,
-    credential_id: String,
-    status_endpoint: String,
-    subject: String,
-    issued_at: u64,
-    expires_at: u64,
 }
 
 async fn setup(
@@ -520,29 +495,6 @@ async fn get_result(
         .unwrap()
 }
 
-fn holder_cnf(holder: &Jwk) -> serde_json::Value {
-    let mut map = serde_json::Map::new();
-    map.insert(
-        "kty".to_string(),
-        serde_json::Value::String(holder.kty.clone()),
-    );
-    if let Some(crv) = holder.crv.clone() {
-        map.insert("crv".to_string(), serde_json::Value::String(crv));
-    }
-    if let Some(x) = holder.x.clone() {
-        map.insert("x".to_string(), serde_json::Value::String(x));
-    }
-    if let Some(y) = holder.y.clone() {
-        map.insert("y".to_string(), serde_json::Value::String(y));
-    }
-    serde_json::Value::Object(map)
-}
-
-fn salt_for(label: &str) -> String {
-    let hash = util::sha256(format!("response-test-salt-{label}").as_bytes());
-    util::base64_url_encode(&hash[..16])
-}
-
 fn claim_value(name: &str, subject: &str) -> serde_json::Value {
     match name {
         "sub" => serde_json::Value::String(subject.to_string()),
@@ -566,7 +518,7 @@ fn build_presentation(
     let mut digests = Vec::new();
     for name in disclosed {
         let value = claim_value(name, &fixture.subject);
-        let salt = salt_for(name);
+        let salt = common::salt_for(name);
         let disclosure_json = format!(
             "[{}, {}, {}]",
             serde_json::to_string(&salt).unwrap(),
@@ -586,7 +538,7 @@ fn build_presentation(
     );
     extra.insert(
         "cnf".to_string(),
-        serde_json::json!({ "jwk": holder_cnf(&fixture.holder_jwk) }),
+        serde_json::json!({ "jwk": common::holder_cnf(&fixture.holder_jwk) }),
     );
     extra.insert(
         "qid_status".to_string(),
@@ -651,30 +603,6 @@ fn build_presentation(
     format!("{sd_part}{kb_jwt}")
 }
 
-fn live_status(fixture: &Fixture) -> VcCredentialStatusRecord {
-    VcCredentialStatusRecord {
-        credential_id: fixture.credential_id.clone(),
-        realm_id: "issuer".to_string(),
-        subject: fixture.subject.clone(),
-        issuer: ISSUER.to_string(),
-        status_list_uri: fixture.status_endpoint.clone(),
-        issued_at: fixture.issued_at,
-        expires_at: fixture.expires_at,
-        revoked: false,
-        revocation_reason: None,
-        revoked_at: None,
-        status_list_index: None,
-    }
-}
-
-fn form_body(pairs: &[(&str, &str)]) -> String {
-    let mut serializer = url::form_urlencoded::Serializer::new(String::new());
-    for (name, value) in pairs {
-        serializer.append_pair(name, value);
-    }
-    serializer.finish()
-}
-
 async fn post_wallet(
     app: Router,
     state_token: &str,
@@ -686,7 +614,7 @@ async fn post_wallet(
             .method(Method::POST)
             .uri("/vc/v1/verifier/response")
             .header("content-type", FORM)
-            .body(Body::from(form_body(&[
+            .body(Body::from(common::form_body(&[
                 ("state", state_token),
                 ("vp_token", &vp_token),
             ])))
@@ -733,7 +661,7 @@ async fn result_poll_binds_requester_and_returns_claims_without_wallet_leak() {
     // Wallet flow completes the session.
     state
         .repo
-        .store_vc_credential_status(&live_status(&fixture))
+        .store_vc_credential_status(&common::live_status(&fixture))
         .await
         .unwrap();
     let session = qid_vc::peek_oid4vp_session(state.shared_cache.as_ref(), &state_token).unwrap();
@@ -747,7 +675,7 @@ async fn result_poll_binds_requester_and_returns_claims_without_wallet_leak() {
         fixture.issued_at,
         fixture.expires_at,
     );
-    let wallet_body = form_body(&[
+    let wallet_body = common::form_body(&[
         ("state", &state_token),
         (
             "vp_token",
@@ -902,7 +830,7 @@ async fn failed_proof_yields_no_claims() {
     let state_token = json["state"].as_str().unwrap().to_string();
     state
         .repo
-        .store_vc_credential_status(&live_status(&fixture))
+        .store_vc_credential_status(&common::live_status(&fixture))
         .await
         .unwrap();
     let session = qid_vc::peek_oid4vp_session(state.shared_cache.as_ref(), &state_token).unwrap();
@@ -1059,7 +987,7 @@ async fn completed_result_keeps_original_request_deadline() {
 
     state
         .repo
-        .store_vc_credential_status(&live_status(&fixture))
+        .store_vc_credential_status(&common::live_status(&fixture))
         .await
         .unwrap();
     let session = qid_vc::peek_oid4vp_session(state.shared_cache.as_ref(), &state_token).unwrap();

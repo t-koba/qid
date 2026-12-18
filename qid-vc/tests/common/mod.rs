@@ -1,11 +1,11 @@
 //! Shared OID4VP/OID4VCI integration-test support.
 //!
-//! Both `oid4vp_interop` and `oid4vp_eudi_interop` compile this module into
-//! their own test binary, so each binary uses a subset of the helpers below.
+//! Every OID4VP integration test binary compiles this module into itself, so
+//! each binary uses a subset of the helpers below.
 
 #![cfg(test)]
-// Shared helpers are used piecemeal by the two test binaries; an item unused
-// in one binary is still live in the other.
+// Helpers are shared piecemeal across the test binaries; an item unused in one
+// binary is still live in another.
 #![allow(dead_code)]
 
 use axum::{
@@ -14,10 +14,15 @@ use axum::{
     http::{Method, Request, StatusCode},
 };
 use http_body_util::BodyExt;
-use qid_core::{models::User, state::SharedState, test_helpers, util};
-use qid_crypto::jwk::generate_es256;
+use qid_core::{
+    models::{User, VcCredentialStatusRecord},
+    state::SharedState,
+    test_helpers, util,
+};
+use qid_crypto::{Jwk, LocalSigner, jwk::generate_es256};
 use qid_oauth::endpoints::{TokenIssueClaims, issue_access_token};
 use qid_storage::SqlRepository;
+use std::sync::Arc;
 use tower::ServiceExt;
 use x509_cert::{Certificate, der::Decode};
 
@@ -307,4 +312,69 @@ pub fn oid4vci_proof_jwt(
         "{signing_input}.{sig}",
         sig = B64.encode(signature.to_bytes())
     )
+}
+
+pub struct Fixture {
+    pub issuer_signer: Arc<LocalSigner>,
+    pub holder_signer: LocalSigner,
+    pub holder_jwk: Jwk,
+    pub credential_id: String,
+    pub status_endpoint: String,
+    pub subject: String,
+    pub issued_at: u64,
+    pub expires_at: u64,
+}
+
+pub fn test_x5c() -> Vec<String> {
+    vec![
+        "MIIBszCCAVqgAwIBAgIUIm/owUhxriBTeLA3+V8nLArFH+wwCgYIKoZIzj0EAwIwHzEdMBsGA1UEAwwUdmVyaWZpZXIuZXhhbXBsZS5jb20wHhcNMjYxMjExMTczMTAwWhcNMzYxMjA4MTczMTAwWjAfMR0wGwYDVQQDDBR2ZXJpZmllci5leGFtcGxlLmNvbTBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABDC+R69CwsSeYyysG+AZx9WZsLUlOHirGt5Rn+sLk/Wfl5NH4AT9eA7inc0g8pcT1qEfIhCgFSNi5TDwWK5kp16jdDByMB0GA1UdDgQWBBTCJzMzmDyquUtIEZ/vPZACBEq+uTAfBgNVHSMEGDAWgBTCJzMzmDyquUtIEZ/vPZACBEq+uTAPBgNVHRMBAf8EBTADAQH/MB8GA1UdEQQYMBaCFHZlcmlmaWVyLmV4YW1wbGUuY29tMAoGCCqGSM49BAMCA0cAMEQCIFrKqV+HCsl6A5RG4fLGQT8OmwW893AXBceg0+aySPpyAiAGO9R92XXLi+dBa07lRMQ0XaS7mlMsFe8FEoMeG0TIwA==".to_string(),
+        "MIIBdDCCASagAwIBAgIUSvX7Tf61YFx62hN25n+6nd2jN5YwBQYDK2VwMB8xHTAbBgNVBAMMFHZlcmlmaWVyLmV4YW1wbGUuY29tMB4XDTI2MTIxMTE3MzEwMVoXDTM2MTIwODE3MzEwMVowHzEdMBsGA1UEAwwUdmVyaWZpZXIuZXhhbXBsZS5jb20wKjAFBgMrZXADIQD/+eSOmxZBfSzmrqpyCcqxtaBCV5Rz0svui5nBmxzTAKN0MHIwHQYDVR0OBBYEFO2JGWY8H2k6neYYK7y6FiuHw2gqMB8GA1UdIwQYMBaAFO2JGWY8H2k6neYYK7y6FiuHw2gqMA8GA1UdEwEB/wQFMAMBAf8wHwYDVR0RBBgwFoIUdmVyaWZpZXIuZXhhbXBsZS5jb20wBQYDK2VwA0EAxtwOfKAEF8yyeIMpkJBhbO7eRBF4/0fIPa+TYtAiGhe1nO3JJ6JwKcCdFO0axuKviSnWZuNEvr4wHgjYHm+yBA==".to_string(),
+    ]
+}
+
+pub fn holder_cnf(holder: &Jwk) -> serde_json::Value {
+    let mut map = serde_json::Map::new();
+    map.insert(
+        "kty".to_string(),
+        serde_json::Value::String(holder.kty.clone()),
+    );
+    if let Some(crv) = holder.crv.clone() {
+        map.insert("crv".to_string(), serde_json::Value::String(crv));
+    }
+    if let Some(x) = holder.x.clone() {
+        map.insert("x".to_string(), serde_json::Value::String(x));
+    }
+    if let Some(y) = holder.y.clone() {
+        map.insert("y".to_string(), serde_json::Value::String(y));
+    }
+    serde_json::Value::Object(map)
+}
+
+pub fn salt_for(label: &str) -> String {
+    let hash = util::sha256(format!("response-test-salt-{label}").as_bytes());
+    util::base64_url_encode(&hash[..16])
+}
+
+pub fn form_body(pairs: &[(&str, &str)]) -> String {
+    let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+    for (name, value) in pairs {
+        serializer.append_pair(name, value);
+    }
+    serializer.finish()
+}
+
+pub fn live_status(fixture: &Fixture) -> VcCredentialStatusRecord {
+    VcCredentialStatusRecord {
+        credential_id: fixture.credential_id.clone(),
+        realm_id: "issuer".to_string(),
+        subject: fixture.subject.clone(),
+        issuer: ISSUER.to_string(),
+        status_list_uri: fixture.status_endpoint.clone(),
+        issued_at: fixture.issued_at,
+        expires_at: fixture.expires_at,
+        revoked: false,
+        revocation_reason: None,
+        revoked_at: None,
+        status_list_index: None,
+    }
 }

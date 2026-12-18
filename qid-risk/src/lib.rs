@@ -188,6 +188,7 @@ pub struct RiskEvaluation {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RiskEventRecord {
+    pub realm_id: String,
     pub eval_id: String,
     pub score: u64,
     pub labels: Vec<String>,
@@ -210,11 +211,17 @@ pub fn record_risk_event(record: RiskEventRecord) {
     events.push(record);
 }
 
-/// Get recorded risk events (for admin API).
-pub fn risk_events() -> Vec<RiskEventRecord> {
+/// Get recorded risk events for one realm (for admin API).
+pub fn risk_events(realm_id: &str) -> Vec<RiskEventRecord> {
     RISK_EVENTS
         .lock()
-        .map(|events| events.clone())
+        .map(|events| {
+            events
+                .iter()
+                .filter(|record| record.realm_id == realm_id)
+                .cloned()
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -240,6 +247,7 @@ async fn evaluate<R: Repository>(
     let eval_id = ulid::Ulid::new().to_string();
     let now = qid_core::util::now_seconds();
     let record = RiskEventRecord {
+        realm_id: audit_realm_id.clone(),
         eval_id: eval_id.clone(),
         score: evaluation.score,
         labels: evaluation.labels.clone(),
@@ -1050,6 +1058,41 @@ mod tests {
                 .labels
                 .contains(&"posture-jailbreak-or-root".to_string())
         );
+    }
+
+    #[test]
+    fn risk_events_are_scoped_to_the_requested_realm() {
+        let suffix = ulid::Ulid::new().to_string();
+        let realm = format!("realm-{suffix}");
+        let other_realm = format!("other-realm-{suffix}");
+        let mine = format!("mine-{suffix}");
+        let other = format!("other-{suffix}");
+        record_risk_event(RiskEventRecord {
+            realm_id: realm.clone(),
+            eval_id: mine.clone(),
+            score: 20,
+            labels: vec!["mine".to_string()],
+            outcome: RiskOutcome::Allow,
+            subject: Some("my-subject".to_string()),
+            created_at: 2,
+        });
+        record_risk_event(RiskEventRecord {
+            realm_id: other_realm.clone(),
+            eval_id: other.clone(),
+            score: 75,
+            labels: vec!["other".to_string()],
+            outcome: RiskOutcome::StepUp,
+            subject: Some("other-subject".to_string()),
+            created_at: 1,
+        });
+
+        let mine_events = risk_events(&realm);
+        assert!(mine_events.iter().any(|event| event.eval_id == mine));
+        assert!(!mine_events.iter().any(|event| event.eval_id == other));
+
+        let other_events = risk_events(&other_realm);
+        assert!(other_events.iter().any(|event| event.eval_id == other));
+        assert!(!other_events.iter().any(|event| event.eval_id == mine));
     }
 
     fn risk_adapter_config() -> qid_core::config::QidConfig {

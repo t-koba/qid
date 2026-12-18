@@ -145,7 +145,7 @@ pub(crate) async fn list_risk_events_handler<R: Repository>(
     Query(query): Query<RiskEventQuery>,
 ) -> impl IntoResponse {
     let (_admin, _elevation) = admin_read!(state, &headers, Perm::AuditRead, Some(&realm));
-    let events = qid_risk::risk_events();
+    let events = qid_risk::risk_events(&realm);
     let limit = query.limit.unwrap_or(50).min(200);
     let offset = query.offset.unwrap_or(0);
     let views: Vec<serde_json::Value> = events

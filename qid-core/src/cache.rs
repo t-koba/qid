@@ -1415,13 +1415,14 @@ impl SessionCache {
     }
 
     pub fn put(&mut self, key: String, value: Vec<u8>, ttl_seconds: u64) {
-        self.entries.put(
-            key,
-            SessionCacheEntry {
-                value,
-                expires_at: Instant::now() + Duration::from_secs(ttl_seconds),
-            },
-        );
+        // An unrepresentable deadline must not panic the caller: skip
+        // storing instead, mirroring MemoryCache's overflow rejection.
+        // The cache is transparent, so a skipped put is only a miss.
+        let Some(expires_at) = Instant::now().checked_add(Duration::from_secs(ttl_seconds)) else {
+            return;
+        };
+        self.entries
+            .put(key, SessionCacheEntry { value, expires_at });
     }
 
     pub fn delete(&mut self, key: &str) {
@@ -1434,11 +1435,21 @@ mod tests {
     use super::{
         ASSERTION_SCOPE_OAUTH_JWT_BEARER, ASSERTION_SCOPE_OAUTH_PRIVATE_KEY_JWT,
         ASSERTION_SCOPE_PAR_PRIVATE_KEY_JWT, CacheEntry, CacheExpiryReaper, CacheExpiryState,
-        CacheStore, DpopState, MemoryCache, SharedCache, assertion_replay_key, cache_expiry_reaper,
-        cache_store_id, parse_counter_value,
+        CacheStore, DpopState, MemoryCache, SessionCache, SharedCache, assertion_replay_key,
+        cache_expiry_reaper, cache_store_id, parse_counter_value,
     };
     use std::sync::{Arc, Barrier, Condvar, Mutex, Weak};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn session_cache_put_rejects_unrepresentable_ttl_without_panicking() {
+        let mut cache = SessionCache::new(4);
+        cache.put("too-long".to_string(), b"value".to_vec(), u64::MAX);
+        assert_eq!(cache.get("too-long"), None);
+
+        cache.put("ordinary".to_string(), b"value".to_vec(), 60);
+        assert_eq!(cache.get("ordinary"), Some(b"value".to_vec()));
+    }
 
     #[test]
     fn memory_cache_keeps_zero_ttl_immediately_expired() {

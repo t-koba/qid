@@ -124,7 +124,7 @@ impl PasswordAttemptLimiter {
         email: &str,
         policy: &PasswordPolicy,
     ) -> Option<PasswordAdmission> {
-        self.admit_at(realm, email, policy, qid_http::ratelimit::now_seconds())
+        self.admit_at(realm, email, policy, qid_core::util::now_seconds())
     }
 
     pub(crate) fn admit_at(
@@ -220,7 +220,7 @@ impl PasswordAttemptLimiter {
     /// the realm it belongs to. A stale admission whose window has passed
     /// refunds nothing, and a shared-cache failure keeps the count.
     pub fn succeeded(&self, admission: PasswordAdmission) {
-        self.succeeded_at(admission, qid_http::ratelimit::now_seconds());
+        self.succeeded_at(admission, qid_core::util::now_seconds());
     }
 
     pub(crate) fn succeeded_at(&self, admission: PasswordAdmission, now: u64) {

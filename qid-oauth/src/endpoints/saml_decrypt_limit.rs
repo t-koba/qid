@@ -54,7 +54,7 @@ pub(super) fn enforce<R>(
         &state.saml_decrypt_budgets,
         realm_id,
         saml,
-        qid_http::ratelimit::now_seconds(),
+        qid_core::util::now_seconds(),
     )
 }
 

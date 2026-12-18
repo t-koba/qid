@@ -59,7 +59,7 @@ pub(crate) fn enforce<R>(
         &state.vc_nonce_budgets,
         realm_id,
         vc,
-        qid_http::ratelimit::now_seconds(),
+        qid_core::util::now_seconds(),
     )
 }
 

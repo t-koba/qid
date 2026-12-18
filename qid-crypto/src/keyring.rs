@@ -44,21 +44,6 @@ impl Keyring {
         }
     }
 
-    /// Create a new keyring with explicit rotation config.
-    pub fn with_rotation(name: impl Into<String>, overlap_days: u64, max_age_days: u64) -> Self {
-        Self {
-            name: name.into(),
-            active_kid: String::new(),
-            next_kid: None,
-            previous_kids: Vec::new(),
-            overlap_days,
-            max_age_days,
-            signers: HashMap::new(),
-            jwks: JwkSet::new(Vec::new()),
-            key_created_at: HashMap::new(),
-        }
-    }
-
     pub fn validate(&self) -> QidResult<()> {
         if self.name.trim().is_empty() {
             return Err(QidError::Config {
@@ -107,20 +92,6 @@ impl Keyring {
         })?;
         self.insert_eddsa_key(&kid, &generated.private_pem)?;
         self.active_kid = kid.clone();
-        Ok(kid)
-    }
-
-    /// Generate and add a new EdDSA successor key without changing the active key.
-    ///
-    /// The successor is published in JWKS immediately through [`Keyring::jwks`],
-    /// but signing remains on the current active key until promotion.
-    pub fn generate_next_eddsa(&mut self, kid: impl Into<String>) -> QidResult<String> {
-        let kid = kid.into();
-        let generated = generate_eddsa(&kid).map_err(|e| QidError::Crypto {
-            message: format!("failed to generate EdDSA successor key: {e}"),
-        })?;
-        self.insert_eddsa_key(&kid, &generated.private_pem)?;
-        self.next_kid = Some(kid.clone());
         Ok(kid)
     }
 
@@ -243,11 +214,6 @@ impl Keyring {
             return self.signers.get(kid);
         }
         None
-    }
-
-    /// Set the successor (next) key for rotation.
-    pub fn set_next_kid(&mut self, kid: impl Into<String>) {
-        self.next_kid = Some(kid.into());
     }
 
     /// Perform a rotation step:

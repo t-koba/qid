@@ -159,24 +159,6 @@ pub async fn send_radius_over_tls(config: &RadiusTlsConfig, packet: &[u8]) -> Qi
     Ok(response)
 }
 
-#[cfg(feature = "radius-tls")]
-pub async fn run_radius_over_tls_server<F, Fut>(
-    config: RadiusTlsServerConfig,
-    handle_request: F,
-    shutdown: tokio::sync::oneshot::Receiver<()>,
-) -> QidResult<()>
-where
-    F: Fn(RadiusAccessRequestContext, Vec<u8>) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = QidResult<Option<Vec<u8>>>> + Send,
-{
-    let listener = TcpListener::bind(&config.bind_address)
-        .await
-        .map_err(|error| QidError::Internal {
-            message: format!("RADIUS/TLS bind failed: {error}"),
-        })?;
-    run_radius_over_tls_server_with_listener(config, listener, handle_request, shutdown).await
-}
-
 /// Frame requests from authenticated, pinned clients. The caller supplies the
 /// packet handler for the configured profile; `Ok(None)` sends no reply.
 #[cfg(feature = "radius-tls")]

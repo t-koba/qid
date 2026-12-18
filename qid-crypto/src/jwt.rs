@@ -675,39 +675,6 @@ fn algorithm_from_name(name: &str) -> QidResult<Algorithm> {
     }
 }
 
-/// Sign a JWT with a `b64: false` header per RFC 7797.
-///
-/// The payload is NOT base64-encoded; the signing input is
-/// `base64url(header) + "." + payload`. The key must be a PKCS#8 P-256
-/// private key PEM and the payload must not contain transport-specific
-/// delimiters that would be ambiguous to downstream verifiers.
-pub fn sign_unencoded_jwt(payload: &str, key_pem: &[u8]) -> QidResult<String> {
-    use p256::ecdsa::SigningKey;
-    use p256::ecdsa::signature::Signer;
-    use p256::pkcs8::DecodePrivateKey;
-    let header = serde_json::json!({
-        "alg": "ES256",
-        "b64": false,
-        "crit": ["b64"],
-    });
-    let pem = std::str::from_utf8(key_pem).map_err(|_| QidError::BadRequest {
-        message: "key must be valid UTF-8 PEM".to_string(),
-    })?;
-    let signing_key = SigningKey::from_pkcs8_pem(pem).map_err(|e| QidError::Crypto {
-        message: format!("key parse failed: {e}"),
-    })?;
-    let header_b64 =
-        URL_SAFE_NO_PAD.encode(
-            serde_json::to_string(&header).map_err(|e| QidError::Crypto {
-                message: format!("failed to encode detached JWT header: {e}"),
-            })?,
-        );
-    let signing_input = format!("{header_b64}.{payload}");
-    let signature: p256::ecdsa::Signature = signing_key.sign(signing_input.as_bytes());
-    let sig_b64 = URL_SAFE_NO_PAD.encode(signature.to_bytes());
-    Ok(format!("{signing_input}.{sig_b64}"))
-}
-
 #[cfg(test)]
 mod tests {
 

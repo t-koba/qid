@@ -98,26 +98,6 @@ async fn unconfigured_access_decision() -> RadiusAccessDecision {
     }
 }
 
-/// Handle a single RADIUS Access-Request using the supplied shared secret.
-/// Require a valid Message-Authenticator on every request so a username-based
-/// authorizer never sees attributes an unauthenticated sender can alter, then
-/// return a signed Access-Accept or Access-Reject.
-pub async fn handle_radius_access_request(
-    socket: &tokio::net::UdpSocket,
-    peer: SocketAddr,
-    request_bytes: Vec<u8>,
-    shared_secret: &[u8],
-) -> QidResult<()> {
-    let encoded = handle_radius_access_request_bytes(&request_bytes, shared_secret).await?;
-    socket
-        .send_to(&encoded, peer)
-        .await
-        .map_err(|e| QidError::Internal {
-            message: format!("RADIUS send_to failed: {e}"),
-        })?;
-    Ok(())
-}
-
 pub async fn handle_radius_access_request_with_authorizer(
     socket: &tokio::net::UdpSocket,
     peer: SocketAddr,

@@ -108,15 +108,6 @@ impl QuicListener {
         let bound = self.bind()?;
         bound.serve().await
     }
-
-    /// Bind, then serve until `shutdown` resolves or the endpoint closes.
-    pub async fn listen_with_shutdown(
-        &self,
-        shutdown: tokio::sync::oneshot::Receiver<()>,
-    ) -> QidResult<()> {
-        let bound = self.bind()?;
-        bound.serve_with_shutdown(shutdown).await
-    }
 }
 
 impl BoundQuicListener {

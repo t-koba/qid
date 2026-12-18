@@ -1,6 +1,5 @@
 use base64::Engine;
 use qid_core::error::{QidError, QidResult};
-use sha2::{Digest, Sha256};
 use std::net::UdpSocket;
 
 #[derive(Debug, Clone)]
@@ -82,15 +81,6 @@ pub fn signed_syslog_message(message: &str, private_key_pem: &[u8]) -> QidResult
         })?;
     let sig_b64 = base64::engine::general_purpose::STANDARD.encode(signature.to_bytes());
     Ok(format!("{message} ::SIGNED::{sig_b64}"))
-}
-
-pub fn tsp_request(nonce: &[u8], hash_alg: &str) -> QidResult<String> {
-    let hash = Sha256::digest(nonce);
-    let b64 = base64::engine::general_purpose::STANDARD.encode(hash);
-    Ok(format!(
-        "timeStampToken: hash={b64}, alg={hash_alg}, nonce={}",
-        hex::encode(nonce)
-    ))
 }
 
 #[cfg(test)]

@@ -299,22 +299,6 @@ impl RateLimiter {
         true
     }
 
-    /// Admit a request against an account axis and a tenant axis, returning
-    /// the windows the admission counted in.
-    ///
-    /// Like [`RateLimiter::check_user_tenant`], either both axes count the
-    /// request or neither does. The returned starts let a later release
-    /// refund exactly these windows and never a newer one.
-    pub fn check_user_tenant_reserved(
-        &self,
-        user: Option<&str>,
-        user_limit: AxisLimit,
-        tenant: Option<&str>,
-        tenant_limit: AxisLimit,
-    ) -> Option<LocalPairWindows> {
-        self.check_user_tenant_reserved_at(now_seconds(), user, user_limit, tenant, tenant_limit)
-    }
-
     /// Admit at `now` (Unix seconds), returning the reserved windows.
     pub fn check_user_tenant_reserved_at(
         &self,
@@ -364,27 +348,6 @@ impl RateLimiter {
             user_window_start,
             tenant_window_start,
         })
-    }
-
-    /// Give back one reserved admission, but only when each live window
-    /// still starts where the reservation counted.
-    ///
-    /// A missing, expired, or newer window is left alone, so a stale refund
-    /// never spends a newer window's room.
-    pub fn release_user_tenant_if_window(
-        &self,
-        user: Option<&str>,
-        user_window_start: u64,
-        tenant: Option<&str>,
-        tenant_window_start: u64,
-    ) {
-        self.release_user_tenant_if_window_at(
-            now_seconds(),
-            user,
-            user_window_start,
-            tenant,
-            tenant_window_start,
-        );
     }
 
     /// Refund at `now` (Unix seconds) only when the windows still match.
@@ -569,11 +532,6 @@ impl RateLimiter {
     /// Give back one admission a user axis spent.
     pub fn release_user(&self, user_id: &str) {
         self.release_axis(RateLimitKey::User(user_id.to_string()));
-    }
-
-    /// Give back one admission a tenant axis spent.
-    pub fn release_tenant(&self, tenant: &str) {
-        self.release_axis(RateLimitKey::Tenant(tenant.to_string()));
     }
 
     /// Reset rate limit counters for a specific user (e.g., after successful login).

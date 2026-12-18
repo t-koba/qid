@@ -54,16 +54,6 @@ fn with_bearer_challenge(
     response
 }
 
-/// Build an OAuth-style JSON error response that includes a
-/// `WWW-Authenticate: Bearer` challenge when the status is 401.
-pub fn oauth_error_response_with_bearer(
-    status: StatusCode,
-    error: &str,
-    description: &str,
-) -> Response {
-    oauth_error_response_with_bearer_and_metadata(status, error, description, None)
-}
-
 /// Build a 401 challenge that also carries the RFC 9728 §5
 /// `resource_metadata` pointer so generic clients can discover
 /// protected-resource metadata from the `WWW-Authenticate` response.

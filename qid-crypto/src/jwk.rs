@@ -10,7 +10,6 @@ use p256::{
 use qid_core::error::{QidError, QidResult};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
 
 pub(crate) fn generate_es256_signing_key() -> anyhow::Result<SigningKey> {
     SigningKey::try_generate_from_rng(&mut getrandom::SysRng).map_err(Into::into)
@@ -230,14 +229,6 @@ pub fn jwk_thumbprint(jwk: &Jwk) -> QidResult<String> {
     })?;
     let hash = Sha256::digest(json.as_bytes());
     Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(hash))
-}
-
-/// Compute the JWK Thumbprint URI per RFC 9278.
-pub fn jwk_thumbprint_uri(jwk: &Jwk) -> QidResult<String> {
-    let thumbprint = jwk_thumbprint(jwk)?;
-    Ok(format!(
-        "urn:ietf:params:oauth:jwk-thumbprint:sha-256:{thumbprint}"
-    ))
 }
 
 /// Decode one base64url (no padding) JWK coordinate without describing it.
@@ -473,18 +464,6 @@ pub fn validate_aauth_agent_public_jwk(jwk: &serde_json::Value) -> QidResult<Str
         _ => return Err(invalid()),
     }
     qid_core::aauth::jwk_thumbprint(jwk).ok_or_else(invalid)
-}
-
-/// Compute a key ID from a JWK thumbprint.
-pub fn compute_kid(jwk: &Jwk) -> String {
-    let mut thumbprint = HashMap::new();
-    thumbprint.insert("crv", jwk.crv.clone().unwrap_or_default());
-    thumbprint.insert("kty", jwk.kty.clone());
-    thumbprint.insert("x", jwk.x.clone().unwrap_or_default());
-    thumbprint.insert("y", jwk.y.clone().unwrap_or_default());
-    let json = serde_json::to_string(&thumbprint).unwrap_or_default();
-    let hash = Sha256::digest(json.as_bytes());
-    URL_SAFE_NO_PAD.encode(hash)
 }
 
 #[cfg(test)]

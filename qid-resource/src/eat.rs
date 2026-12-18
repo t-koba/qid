@@ -117,17 +117,6 @@ pub enum EatProfile {
     TagDiscovery,
 }
 
-impl EatProfile {
-    pub fn as_uri(self) -> &'static str {
-        match self {
-            Self::Rats => "tag:ietf.org,2024:rats-eat",
-            Self::Openid4Vci => "tag:openid.net,2024:openid4vci",
-            Self::Openid4Vp => "tag:openid.net,2024:openid4vp",
-            Self::TagDiscovery => "tag:ietf.org,2024:tag-discovery",
-        }
-    }
-}
-
 /// CoSWID (W3C CoSWID) primary entry.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CoswidEntry {
@@ -185,20 +174,6 @@ pub struct SpiffeX509Svid {
     pub federation_chain: Vec<String>,
     pub ttl_seconds: u64,
     pub issued_at: u64,
-}
-
-impl SpiffeX509Svid {
-    /// Encode the SVID document per the SPIFFE Workload API §4.2.
-    pub fn to_spiffe_document(&self) -> serde_json::Value {
-        serde_json::json!({
-            "spiffe_id": self.spiffe_id,
-            "x5c_svid": self.certificate_chain,
-            "x5c_svid_key": self.private_key,
-            "x5c_bundle": self.federation_chain,
-            "ttl": self.ttl_seconds,
-            "iat": self.issued_at,
-        })
-    }
 }
 
 /// SPIFFE JWT SVID document.

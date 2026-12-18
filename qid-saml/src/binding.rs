@@ -786,60 +786,6 @@ pub fn build_saml_logout_response(
     })
 }
 
-#[derive(Debug, Clone)]
-pub struct SamlIssuedLogoutRequest {
-    pub request_id: String,
-    pub xml: String,
-}
-
-pub fn build_saml_logout_request(
-    issuer: &str,
-    destination: &str,
-    name_id: &str,
-    name_id_format: &str,
-    session_indexes: &[String],
-    issued_at: u64,
-) -> QidResult<SamlIssuedLogoutRequest> {
-    if destination.trim().is_empty() {
-        return Err(QidError::BadRequest {
-            message: "SAML LogoutRequest destination is required".to_string(),
-        });
-    }
-    if name_id.trim().is_empty() {
-        return Err(QidError::BadRequest {
-            message: "SAML LogoutRequest NameID is required".to_string(),
-        });
-    }
-    let request_id = saml_id(
-        "logout_req",
-        &format!("{issuer}:{destination}:{name_id}:{issued_at}"),
-    );
-    let issue_instant = saml_time(issued_at);
-    let _destination_value = destination.to_string();
-    let issuer = xml_escape(issuer);
-    let destination = xml_escape(destination);
-    let name_id = xml_escape(name_id);
-    let name_id_format = xml_escape(name_id_format);
-
-    let mut session_indexes_xml = String::new();
-    for session_index in session_indexes {
-        session_indexes_xml.push_str(&format!(
-            r#"<samlp:SessionIndex>{}</samlp:SessionIndex>"#,
-            xml_escape(session_index)
-        ));
-    }
-
-    let xml = format!(
-        r#"<samlp:LogoutRequest xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="{request_id}" Version="2.0" IssueInstant="{issue_instant}" Destination="{destination}">
-  <saml:Issuer>{issuer}</saml:Issuer>
-  <saml:NameID Format="{name_id_format}">{name_id}</saml:NameID>
-  {session_indexes_xml}
-</samlp:LogoutRequest>"#
-    );
-    reject_insecure_saml_xml(&xml)?;
-    Ok(SamlIssuedLogoutRequest { request_id, xml })
-}
-
 pub fn parse_post_binding_authn_request(
     form: &SamlPostBindingForm,
     relay_state_policy: &SamlRelayStatePolicy,
@@ -1202,51 +1148,6 @@ pub fn build_saml_post_response_xml(
         saml_response,
         html,
     }
-}
-
-#[derive(Debug, Clone)]
-pub struct SamlRedirectResponse {
-    pub redirect_url: String,
-}
-
-pub fn build_saml_logout_redirect_request(
-    issued: &SamlIssuedLogoutRequest,
-    destination_url: &str,
-    relay_state: Option<&str>,
-) -> SamlRedirectResponse {
-    let saml_request = base64::engine::general_purpose::STANDARD.encode(issued.xml.as_bytes());
-    let relay_state_param = relay_state
-        .map(|value| format!("&RelayState={}", urlencoding::encode(value)))
-        .unwrap_or_default();
-    let sig_alg = "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256";
-    let redirect_url = format!(
-        "{}?SAMLRequest={}&SigAlg={}{}",
-        destination_url,
-        urlencoding::encode(&saml_request),
-        urlencoding::encode(sig_alg),
-        relay_state_param
-    );
-    SamlRedirectResponse { redirect_url }
-}
-
-pub fn build_saml_logout_redirect_response(
-    issued: &SamlIssuedLogoutResponse,
-    destination_url: &str,
-    relay_state: Option<&str>,
-) -> SamlRedirectResponse {
-    let saml_response = base64::engine::general_purpose::STANDARD.encode(issued.xml.as_bytes());
-    let relay_state_param = relay_state
-        .map(|value| format!("&RelayState={}", urlencoding::encode(value)))
-        .unwrap_or_default();
-    let sig_alg = "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256";
-    let redirect_url = format!(
-        "{}?SAMLResponse={}&SigAlg={}{}",
-        destination_url,
-        urlencoding::encode(&saml_response),
-        urlencoding::encode(sig_alg),
-        relay_state_param
-    );
-    SamlRedirectResponse { redirect_url }
 }
 
 #[cfg(test)]

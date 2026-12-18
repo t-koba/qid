@@ -879,13 +879,6 @@ impl PersonTokenInteraction {
             )),
         }
     }
-
-    /// Pending and inside `[created_at, expires_at)`.
-    pub fn is_pending_at(&self, now: u64) -> bool {
-        self.status == PersonTokenInteractionStatus::Pending
-            && now >= self.created_at
-            && now < self.expires_at
-    }
 }
 
 /// A durable user-consent grant for person-token issuance.

@@ -274,15 +274,6 @@ pub fn deserialize_optional_preserved_string_map<'de, D: Deserializer<'de>>(
         .map(|map| map.map(|map| map.into_iter().map(|(key, value)| (key, value.0)).collect()))
 }
 
-/// Deserialize an optional `BTreeMap<String, Value>` field while preserving
-/// real marker-shaped objects.
-pub fn deserialize_optional_preserved_btree_map<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<BTreeMap<String, serde_json::Value>>, D::Error> {
-    Option::<BTreeMap<String, PreservedValue>>::deserialize(deserializer)
-        .map(|map| map.map(|map| map.into_iter().map(|(key, value)| (key, value.0)).collect()))
-}
-
 /// Return the sole value of a request header, failing closed when the field
 /// set is ambiguous.
 pub fn sole_header_value(

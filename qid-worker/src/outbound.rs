@@ -44,12 +44,6 @@ pub struct ScimOutboundSyncReport {
     pub errors: Vec<String>,
     pub dry_run: bool,
 }
-pub async fn run_scim_outbound_sync_job<R: Repository>(
-    repo: &R,
-    config: ScimOutboundSyncConfig,
-) -> QidResult<ScimOutboundSyncReport> {
-    run_scim_outbound_sync_job_with_options(repo, config, ScimOutboundSyncOptions::default()).await
-}
 pub async fn run_scim_outbound_sync_job_with_options<R: Repository>(
     repo: &R,
     config: ScimOutboundSyncConfig,

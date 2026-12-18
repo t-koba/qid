@@ -17,38 +17,6 @@ use crate::types::LdapDirectoryEntry;
 // The panic hook is process-wide; tests share this replacement lock.
 pub(crate) static PAGED_RESULTS_PANIC_HOOK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Escape a string for safe inclusion in an LDAP search filter
-/// (RFC 4515 §3). Any character outside a conservative allow-list is
-/// rejected outright; the four reserved characters
-/// `\` `*` `(` `)` are escaped with their two-digit hex code. NUL bytes
-/// are always rejected to avoid truncation attacks.
-pub fn escape_ldap_search_filter(input: &str) -> QidResult<String> {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        match ch {
-            '\\' => out.push_str("\\5c"),
-            '*' => out.push_str("\\2a"),
-            '(' => out.push_str("\\28"),
-            ')' => out.push_str("\\29"),
-            '\0' => {
-                return Err(QidError::Internal {
-                    message: "LDAP search filter value contains NUL byte".to_string(),
-                });
-            }
-            c if (c as u32) < 0x20 => {
-                return Err(QidError::Internal {
-                    message: format!(
-                        "LDAP search filter value contains control character U+{:04X}",
-                        c as u32
-                    ),
-                });
-            }
-            c => out.push(c),
-        }
-    }
-    Ok(out)
-}
-
 /// The bind DN to use, preserved as configured.
 pub(crate) fn bind_dn_for(config: &DirectoryConnectionConfig) -> QidResult<Option<String>> {
     let Some(dn) = &config.bind_dn else {

@@ -108,15 +108,6 @@ fn cleanup_expired_bindings_internal(store: &mut HashMap<String, CaptivePortalBi
     store.retain(|_, b| b.expires_at > now);
 }
 
-pub fn cleanup_expired_bindings() -> usize {
-    let mut store = CAPTIVE_PORTAL_BINDINGS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let before = store.len();
-    cleanup_expired_bindings_internal(&mut store);
-    before - store.len()
-}
-
 #[derive(Debug, Deserialize)]
 struct BindRequest {
     src_ip: String,

@@ -33,10 +33,6 @@ pub struct BitstringStatusListCredential {
 }
 
 impl BitstringStatusListCredential {
-    pub fn revocation_list_uri(&self) -> &str {
-        &self.id
-    }
-
     pub fn revocation_purpose(&self) -> bool {
         self.status_purpose == STATUS_PURPOSE_REVOCATION
     }

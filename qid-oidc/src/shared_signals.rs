@@ -1335,51 +1335,6 @@ fn is_known_event_type(event_type: &str) -> bool {
         || SCIM_EVENT_TYPES.contains(&event_type)
 }
 
-/// Verify a Security Event Token (SET) per RFC 8417 §3. The verifier
-/// decodes the JWT structure, checks the `iss`, `jti`, and `iat` claims,
-/// and inspects the event type. The signature is validated with the
-/// supplied JWK using the same `verify_jwt_signature_with_claims` path
-/// as other JWTs in the codebase.
-pub fn verify_security_event_token(
-    token: &str,
-    expected_issuer: &str,
-    public_jwk: &qid_crypto::Jwk,
-    alg: &str,
-) -> QidResult<SecurityEventToken> {
-    let data =
-        verify_jwt_signature_with_claims(token, public_jwk, alg, "qid-ssf", expected_issuer)?;
-    Ok(SecurityEventToken {
-        iss: data.claims.iss.unwrap_or_default(),
-        jti: data.claims.jti.unwrap_or_default(),
-        iat: data.claims.iat.unwrap_or(0) as u64,
-        aud: Audience::primary_string(data.claims.aud),
-        exp: data.claims.exp.map(|v| v as u64),
-        stream_id: data
-            .claims
-            .extra
-            .get("stream_id")
-            .and_then(|value| value.as_str())
-            .map(ToOwned::to_owned),
-        events: data
-            .claims
-            .extra
-            .into_iter()
-            .filter_map(|(k, v)| {
-                if k == "events" {
-                    v.as_object().map(|obj| {
-                        obj.iter()
-                            .map(|(k2, v2)| (k2.clone(), v2.clone()))
-                            .collect::<BTreeMap<_, _>>()
-                    })
-                } else {
-                    None
-                }
-            })
-            .next()
-            .unwrap_or_default(),
-    })
-}
-
 /// Encode a Security Event Token (SET) for delivery to a configured
 /// stream. Useful in tests and in the integration test for out-of-band
 /// delivery.

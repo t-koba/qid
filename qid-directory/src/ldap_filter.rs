@@ -434,12 +434,6 @@ pub fn parse_ldap_filter(input: &str) -> QidResult<LdapFilter> {
     Ok(filter)
 }
 
-/// Validate an RFC 4515 filter string.
-pub fn validate_ldap_filter(input: &str) -> QidResult<()> {
-    parse_ldap_filter(input)?;
-    Ok(())
-}
-
 /// Parse a filter string, re-serialize with proper value escaping.
 /// Provides injection-safe output suitable for use in LDAP search.
 pub fn sanitize_admin_search_filter(filter: &str) -> QidResult<String> {

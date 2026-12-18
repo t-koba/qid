@@ -13,12 +13,13 @@ use qid_core::web::{
 };
 use qid_core::{
     QidError,
+    jwt::parse_jwt_unverified,
     oauth::AuthorizeRequest,
     state::SharedState,
     tenant::RealmId,
     util::{decode_basic_credential_component, decode_form_component},
 };
-use qid_crypto::{Jwk, jwk::matching_jwk_candidates, jwt::verify_jwt_signature_with_jwk};
+use qid_crypto::jwt::verify_registered_jwk_signature;
 use qid_storage::prelude::*;
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -654,90 +655,6 @@ fn extract_assertion_client_id(assertion: &str) -> qid_core::error::QidResult<St
         .ok_or_else(|| QidError::Unauthorized {
             message: "PAR client_assertion missing iss claim".to_string(),
         })
-}
-
-fn parse_jwt_unverified(
-    token: &str,
-) -> qid_core::error::QidResult<(serde_json::Value, serde_json::Value)> {
-    let parts: Vec<&str> = token.split('.').collect();
-    if parts.len() != 3 {
-        return Err(QidError::Unauthorized {
-            message: "invalid JWT format".to_string(),
-        });
-    }
-    let decode = |part: &str, name: &str| {
-        qid_core::jwt::decode_jwt_json_part(part).map_err(|error| QidError::Unauthorized {
-            message: error.into_message(
-                format!("invalid JWT {name} encoding"),
-                format!("invalid JWT {name}"),
-            ),
-        })
-    };
-    let header = decode(parts[0], "header")?;
-    let payload = decode(parts[1], "payload")?;
-    Ok((header, payload))
-}
-
-fn verify_registered_jwk_signature(
-    token: &str,
-    header: &serde_json::Value,
-    jwks: &serde_json::Value,
-    label: &str,
-) -> qid_core::error::QidResult<()> {
-    let alg = header
-        .get("alg")
-        .and_then(|value| value.as_str())
-        .ok_or_else(|| QidError::Unauthorized {
-            message: format!("{label} missing alg header"),
-        })?;
-    if !matches!(alg, "ES256" | "EdDSA" | "RS256") {
-        return Err(QidError::Unauthorized {
-            message: format!("{label} alg is not supported: {alg}"),
-        });
-    }
-    let kid = header.get("kid").and_then(|value| value.as_str());
-    let keys = jwks
-        .get("keys")
-        .and_then(|value| value.as_array())
-        .ok_or_else(|| QidError::Unauthorized {
-            message: format!("{label} client jwks is missing keys"),
-        })?;
-    let candidates = matching_jwk_candidates(keys, kid);
-    if candidates.is_empty() {
-        return Err(QidError::Unauthorized {
-            message: format!("{label} kid is not registered for client"),
-        });
-    }
-    let mut last_error = None;
-    for candidate in candidates {
-        let mut jwk_value = candidate.clone();
-        if let Some(object) = jwk_value.as_object_mut() {
-            object
-                .entry("kid".to_string())
-                .or_insert_with(|| serde_json::Value::String(String::new()));
-        }
-        let jwk: Jwk = match serde_json::from_value(jwk_value) {
-            Ok(jwk) => jwk,
-            Err(err) => {
-                last_error = Some(format!("registered client JWK is invalid: {err}"));
-                continue;
-            }
-        };
-        if jwk.alg.as_deref().is_some_and(|jwk_alg| jwk_alg != alg) {
-            last_error = Some("registered client JWK alg does not match JWT alg".to_string());
-            continue;
-        }
-        match verify_jwt_signature_with_jwk(token, &jwk, alg) {
-            Ok(()) => return Ok(()),
-            Err(err) => last_error = Some(err.message().to_string()),
-        }
-    }
-    Err(QidError::Unauthorized {
-        message: format!(
-            "{label} signature verification failed: {}",
-            last_error.unwrap_or_else(|| "no usable client key".to_string())
-        ),
-    })
 }
 
 fn extract_basic_client_auth(

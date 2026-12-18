@@ -1,5 +1,6 @@
 //! JWT claims and signer abstraction.
 
+use crate::error::{QidError, QidResult};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 pub use jsonwebtoken::TokenData;
 use serde::{Deserialize, Serialize};
@@ -39,6 +40,32 @@ impl JwtJsonError {
 pub fn decode_jwt_json_part(part: &str) -> Result<serde_json::Value, JwtJsonError> {
     let bytes = URL_SAFE_NO_PAD.decode(part.as_bytes())?;
     Ok(crate::web::parse_strict_json_value(&bytes)?)
+}
+
+/// Split a compact JWT into its header and payload JSON without verifying
+/// the signature.
+///
+/// A token that is not three dot-separated segments is rejected as
+/// unauthorized, as is a part that is not base64url-encoded JSON. Callers
+/// must verify the signature and every claim before trusting either value.
+pub fn parse_jwt_unverified(token: &str) -> QidResult<(serde_json::Value, serde_json::Value)> {
+    let parts: Vec<&str> = token.split('.').collect();
+    if parts.len() != 3 {
+        return Err(QidError::Unauthorized {
+            message: "invalid JWT format".to_string(),
+        });
+    }
+    let decode = |part: &str, name: &str| {
+        decode_jwt_json_part(part).map_err(|error| QidError::Unauthorized {
+            message: error.into_message(
+                format!("invalid JWT {name} encoding"),
+                format!("invalid JWT {name}"),
+            ),
+        })
+    };
+    let header = decode(parts[0], "header")?;
+    let payload = decode(parts[1], "payload")?;
+    Ok((header, payload))
 }
 
 /// Pre-check a compact JWT's header before a decoder such as

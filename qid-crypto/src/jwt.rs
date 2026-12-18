@@ -14,7 +14,7 @@ use serde::Serialize;
 use std::collections::HashMap;
 use std::collections::HashSet;
 
-use crate::jwk::Jwk;
+use crate::jwk::{Jwk, matching_jwk_candidates};
 use crate::keyring::{RemoteSignerConfig, RemoteSignerTransport, remote_sign};
 
 /// An access token / refresh token pair.
@@ -497,6 +497,74 @@ pub fn verify_jwt_signature_with_jwk(token: &str, public_jwk: &Jwk, alg: &str) -
         message: format!("JWT signature verification failed: {err}"),
     })?;
     Ok(())
+}
+
+/// Verify a JWT signed by one of a client's registered JWKs.
+///
+/// Candidates are selected by the optional `kid` header, keys whose `alg`
+/// cannot match the JWT are skipped, and each remaining key is tried until
+/// one verifies. Every failure names `label` so the caller can report which
+/// assertion failed.
+pub fn verify_registered_jwk_signature(
+    token: &str,
+    header: &serde_json::Value,
+    jwks: &serde_json::Value,
+    label: &str,
+) -> QidResult<()> {
+    let alg = header
+        .get("alg")
+        .and_then(|value| value.as_str())
+        .ok_or_else(|| QidError::Unauthorized {
+            message: format!("{label} missing alg header"),
+        })?;
+    if !matches!(alg, "ES256" | "EdDSA" | "RS256") {
+        return Err(QidError::Unauthorized {
+            message: format!("{label} alg is not supported: {alg}"),
+        });
+    }
+    let kid = header.get("kid").and_then(|value| value.as_str());
+    let keys = jwks
+        .get("keys")
+        .and_then(|value| value.as_array())
+        .ok_or_else(|| QidError::Unauthorized {
+            message: format!("{label} client jwks is missing keys"),
+        })?;
+    let candidates = matching_jwk_candidates(keys, kid);
+    if candidates.is_empty() {
+        return Err(QidError::Unauthorized {
+            message: format!("{label} kid is not registered for client"),
+        });
+    }
+    let mut last_error = None;
+    for candidate in candidates {
+        let mut jwk_value = candidate.clone();
+        if let Some(object) = jwk_value.as_object_mut() {
+            object
+                .entry("kid".to_string())
+                .or_insert_with(|| serde_json::Value::String(String::new()));
+        }
+        let jwk: Jwk = match serde_json::from_value(jwk_value) {
+            Ok(jwk) => jwk,
+            Err(err) => {
+                last_error = Some(format!("registered client JWK is invalid: {err}"));
+                continue;
+            }
+        };
+        if jwk.alg.as_deref().is_some_and(|jwk_alg| jwk_alg != alg) {
+            last_error = Some("registered client JWK alg does not match JWT alg".to_string());
+            continue;
+        }
+        match verify_jwt_signature_with_jwk(token, &jwk, alg) {
+            Ok(()) => return Ok(()),
+            Err(err) => last_error = Some(err.message().to_string()),
+        }
+    }
+    Err(QidError::Unauthorized {
+        message: format!(
+            "{label} signature verification failed: {}",
+            last_error.unwrap_or_else(|| "no usable client key".to_string())
+        ),
+    })
 }
 
 /// Verify a JWT signature and validate audience, expiration, and issuer claims.

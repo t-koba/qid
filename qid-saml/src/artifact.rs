@@ -55,13 +55,6 @@ pub(crate) struct SamlArtifact {
     pub artifact: String,
 }
 
-fn now_seconds() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-}
-
 fn evict_expired_artifacts(store: &mut HashMap<String, StoredArtifact>, now: u64) {
     if LAST_ARTIFACT_SWEEP.swap(now, std::sync::atomic::Ordering::Relaxed) != now {
         store.retain(|_, entry| entry.expires_at >= now);
@@ -81,7 +74,7 @@ pub(crate) fn store_artifact(
 ) -> QidResult<SamlArtifact> {
     let random_handle = {
         let mut bytes = [0u8; 20];
-        let now = now_seconds();
+        let now = qid_core::util::now_seconds();
         let hash = sha2::Sha256::digest(format!("{now}{}", ulid::Ulid::new()).as_bytes());
         bytes.copy_from_slice(&hash[..20]);
         bytes
@@ -98,7 +91,7 @@ pub(crate) fn store_artifact(
     let mut store = ARTIFACTS.lock().map_err(|_| QidError::Internal {
         message: "SAML artifact store lock is poisoned".to_string(),
     })?;
-    let now = now_seconds();
+    let now = qid_core::util::now_seconds();
     evict_expired_artifacts(&mut store, now);
     let expires_at = now.saturating_add(ttl_seconds);
     store.insert(
@@ -161,7 +154,7 @@ pub(crate) fn resolve_artifact(
         return Err(artifact_denied());
     }
     let entry = store.remove(&handle_hex).ok_or_else(artifact_denied)?;
-    let now = now_seconds();
+    let now = qid_core::util::now_seconds();
     evict_expired_artifacts(&mut store, now);
     if now > entry.expires_at {
         return Err(QidError::BadRequest {

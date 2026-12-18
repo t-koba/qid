@@ -6,7 +6,6 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// A budget whose mechanism is supplied by a protocol crate.
 ///
@@ -47,7 +46,7 @@ impl FailureBudget {
     /// A poisoned lock counts as a spent budget: the failure of the
     /// counter must not open the limit the counter enforces.
     pub fn exhausted(&self, key: &str, limit: u32, window_seconds: u64) -> bool {
-        let now = now_seconds();
+        let now = crate::util::now_seconds();
         let Ok(map) = self.inner.lock() else {
             tracing::error!("failure budget lock poisoned; treating the budget as spent");
             return true;
@@ -64,7 +63,7 @@ impl FailureBudget {
     ///
     /// Returns whether the budget is spent once this failure is counted.
     pub fn record_failure(&self, key: &str, limit: u32, window_seconds: u64) -> bool {
-        let now = now_seconds();
+        let now = crate::util::now_seconds();
         let Ok(mut map) = self.inner.lock() else {
             tracing::error!("failure budget lock poisoned; treating the budget as spent");
             return true;
@@ -99,13 +98,6 @@ fn evict_oldest(map: &mut HashMap<String, WindowEntry>) {
     for (_, key) in oldest.into_iter().take(excess) {
         map.remove(&key);
     }
-}
-
-fn now_seconds() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
 }
 
 #[cfg(test)]

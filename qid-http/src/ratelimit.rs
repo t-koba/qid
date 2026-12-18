@@ -2,7 +2,6 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Maximum number of tracked rate-limit windows across all keys.
 const MAX_RATE_LIMIT_ENTRIES: usize = 100_000;
@@ -254,7 +253,14 @@ impl RateLimiter {
         asn: Option<&str>,
         tenant: Option<&str>,
     ) -> bool {
-        self.check_at(now_seconds(), user_id, ip, device_id, asn, tenant)
+        self.check_at(
+            qid_core::util::now_seconds(),
+            user_id,
+            ip,
+            device_id,
+            asn,
+            tenant,
+        )
     }
 
     /// Admit a request against an account axis and a tenant axis, each
@@ -271,7 +277,7 @@ impl RateLimiter {
         tenant: Option<&str>,
         tenant_limit: AxisLimit,
     ) -> bool {
-        let now = now_seconds();
+        let now = qid_core::util::now_seconds();
         let Ok(mut state) = self.inner.lock() else {
             tracing::error!("rate limiter lock poisoned; denying request");
             metrics::counter!("qid_rate_limit_lock_failures_total").increment(1);
@@ -511,7 +517,7 @@ impl RateLimiter {
     /// its entry, and an axis whose window has passed keeps the count it
     /// had.
     fn release_axis(&self, key: RateLimitKey) {
-        let now = now_seconds();
+        let now = qid_core::util::now_seconds();
         let Ok(mut state) = self.inner.lock() else {
             tracing::error!("rate limiter lock poisoned; keeping the count");
             return;
@@ -552,13 +558,6 @@ impl RateLimiter {
 }
 
 /// Current wall-clock time in seconds since the Unix epoch.
-pub fn now_seconds() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

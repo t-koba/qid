@@ -442,19 +442,28 @@ pub fn evaluate_risk(input: &RiskInput) -> RiskEvaluation {
                 _ => {}
             }
         }
-        match pep_destination_reputation {
-            DestinationReputation::KnownGood => {}
-            DestinationReputation::Unknown => {
-                score += 10;
-                labels.push("pep-unknown-destination".to_string());
-            }
-            DestinationReputation::Suspicious => {
-                score += 35;
-                labels.push("pep-suspicious-destination".to_string());
-            }
-            DestinationReputation::Malicious => {
-                score += 80;
-                labels.push("pep-malicious-destination".to_string());
+        if let Some(pep_reputation) = pep.destination_reputation.as_ref() {
+            let additional = *pep_reputation != input.destination_reputation;
+            match pep_reputation {
+                DestinationReputation::KnownGood => {}
+                DestinationReputation::Unknown => {
+                    if additional {
+                        score += 10;
+                    }
+                    labels.push("pep-unknown-destination".to_string());
+                }
+                DestinationReputation::Suspicious => {
+                    if additional {
+                        score += 35;
+                    }
+                    labels.push("pep-suspicious-destination".to_string());
+                }
+                DestinationReputation::Malicious => {
+                    if additional {
+                        score += 80;
+                    }
+                    labels.push("pep-malicious-destination".to_string());
+                }
             }
         }
     }
@@ -855,6 +864,62 @@ mod tests {
         });
         assert_eq!(tunnel.outcome, RiskOutcome::ForceTunnel);
         assert!(tunnel.pep_force_tunnel);
+    }
+
+    #[test]
+    fn pep_signal_does_not_rescore_destination_reputation() {
+        for (reputation, label) in [
+            (DestinationReputation::Unknown, "pep-unknown-destination"),
+            (
+                DestinationReputation::Suspicious,
+                "pep-suspicious-destination",
+            ),
+            (
+                DestinationReputation::Malicious,
+                "pep-malicious-destination",
+            ),
+        ] {
+            let base = evaluate_risk(&RiskInput {
+                device_trust: DeviceTrustState::Managed,
+                destination_reputation: reputation.clone(),
+                ..RiskInput::default()
+            });
+            let repeated = evaluate_risk(&RiskInput {
+                device_trust: DeviceTrustState::Managed,
+                destination_reputation: reputation.clone(),
+                pep: Some(PepSignal {
+                    destination_reputation: Some(reputation.clone()),
+                    ..PepSignal::default()
+                }),
+                ..RiskInput::default()
+            });
+            assert_eq!(repeated.score, base.score, "{reputation:?}");
+            assert!(
+                repeated.labels.contains(&label.to_string()),
+                "{reputation:?}"
+            );
+        }
+
+        let base = evaluate_risk(&RiskInput {
+            device_trust: DeviceTrustState::Managed,
+            destination_reputation: DestinationReputation::Unknown,
+            ..RiskInput::default()
+        });
+        let omitted = evaluate_risk(&RiskInput {
+            device_trust: DeviceTrustState::Managed,
+            destination_reputation: DestinationReputation::Unknown,
+            pep: Some(PepSignal {
+                edge_name: Some("egress-main".to_string()),
+                ..PepSignal::default()
+            }),
+            ..RiskInput::default()
+        });
+        assert_eq!(omitted.score, base.score);
+        assert!(
+            !omitted
+                .labels
+                .contains(&"pep-unknown-destination".to_string())
+        );
     }
 
     #[test]

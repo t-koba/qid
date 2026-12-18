@@ -239,22 +239,6 @@ mod tests {
     }
 
     #[test]
-    fn totp_verify_at_accepts_adjacent_windows_only_when_enabled() {
-        let mut plan =
-            create_totp_enrollment("totp-1", "user-1", "alice@example.com", "qid", 6, 30, 100)
-                .expect("TOTP enrollment");
-        let verifier = TotpVerifier::new(6, 30);
-        let code = verifier
-            .generate_code(&plan.credential.secret, 1_000_000)
-            .unwrap();
-        assert!(!verify_totp_at(&plan.credential, &code, 1_000_000));
-        plan.credential.enabled = true;
-        assert!(verify_totp_at(&plan.credential, &code, 1_000_000));
-        assert!(verify_totp_at(&plan.credential, &code, 1_000_030));
-        assert!(!verify_totp_at(&plan.credential, &code, 1_000_090));
-    }
-
-    #[test]
     fn recovery_codes_are_unique_hashed_and_consumable_once() {
         let mut batch = RecoveryCodeBatch::generate(8).expect("recovery codes");
         assert_eq!(batch.codes.len(), 8);

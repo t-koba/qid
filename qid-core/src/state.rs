@@ -102,6 +102,28 @@ pub struct SharedState<Repository> {
         Option<std::sync::Arc<dyn crate::notification::NotificationTransport>>,
 }
 
+/// Trim the in-memory decision cache to `cap` entries. Expired entries
+/// are evicted first (they are misses anyway); only if unexpired entries
+/// alone exceed the cap are arbitrary excess entries dropped.
+fn trim_decision_cache(cache: &mut HashMap<String, DecisionCacheEntry>, cap: usize, now: Instant) {
+    if cache.len() <= cap {
+        return;
+    }
+    cache.retain(|_, entry| entry.expires_at > now);
+    if cache.len() <= cap {
+        return;
+    }
+    let mut excess = cache.len() - cap;
+    cache.retain(|_, _| {
+        if excess > 0 {
+            excess -= 1;
+            false
+        } else {
+            true
+        }
+    });
+}
+
 impl<Repository> SharedState<Repository> {
     pub fn new(
         config: QidConfig,
@@ -299,17 +321,7 @@ impl<Repository> SharedState<Repository> {
                     expires_at,
                 },
             );
-            if guard.len() > MAX_DECISION_CACHE_ENTRIES {
-                let mut excess = guard.len().saturating_sub(MAX_DECISION_CACHE_ENTRIES);
-                guard.retain(|_, _| {
-                    if excess > 0 {
-                        excess -= 1;
-                        false
-                    } else {
-                        true
-                    }
-                });
-            }
+            trim_decision_cache(&mut guard, MAX_DECISION_CACHE_ENTRIES, Instant::now());
         }
         Ok(())
     }
@@ -516,6 +528,28 @@ mod tests {
             state.require_realm("missing"),
             Err(QidError::NotFound { resource }) if resource == "realm missing"
         ));
+    }
+
+    #[test]
+    fn trim_decision_cache_evicts_expired_entries_before_fresh_ones() {
+        let now = Instant::now();
+        let entry = |expires_at| DecisionCacheEntry {
+            response_json: serde_json::json!({}),
+            expires_at,
+        };
+        let mut cache: HashMap<String, DecisionCacheEntry> = HashMap::new();
+        cache.insert("expired-1".to_string(), entry(now));
+        cache.insert("expired-2".to_string(), entry(now));
+        for name in ["fresh-1", "fresh-2", "fresh-3", "fresh-4"] {
+            cache.insert(name.to_string(), entry(now + Duration::from_secs(60)));
+        }
+
+        trim_decision_cache(&mut cache, 3, now);
+
+        assert_eq!(cache.len(), 3);
+        assert!(!cache.contains_key("expired-1"));
+        assert!(!cache.contains_key("expired-2"));
+        assert!(cache.keys().all(|key| key.starts_with("fresh-")));
     }
 
     #[test]

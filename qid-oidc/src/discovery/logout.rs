@@ -2,6 +2,7 @@
 
 use super::*;
 use qid_core::models::{Client, Session, TokenFamily};
+use qid_core::util::html_escape;
 use std::collections::HashSet;
 
 const MAX_LOGOUT_PARTICIPANT_RETRIES: usize = 3;
@@ -207,8 +208,8 @@ fn logout_confirmation<R: Repository>(
     let Ok(token) = state.signer.sign_with_typ(&claims, LOGOUT_CONFIRMATION_TYP) else {
         return qid_http::error_response(internal_error("failed to sign logout confirmation"));
     };
-    let action = escape_html_attr(&state.paths.logout);
-    let client = escape_html_attr(client_id);
+    let action = html_escape(&state.paths.logout);
+    let client = html_escape(client_id);
     let page = format!(
         r#"<!doctype html><title>Confirm logout</title>
 <p>Logging out of {client} will end your session.</p>
@@ -514,7 +515,7 @@ pub(super) async fn logout_with_sessions<
                         };
                         attempt_iframes.push_str(&format!(
                             r#"<iframe src="{}" style="display:none;"></iframe>"#,
-                            escape_html_attr(&iframe_src)
+                            html_escape(&iframe_src)
                         ));
                     }
                 }
@@ -650,7 +651,7 @@ pub(super) async fn logout_with_sessions<
         let continue_link = redirect_uri
             .as_deref()
             .map(|uri| {
-                let target = escape_html_attr(uri);
+                let target = html_escape(uri);
                 format!(r#"<p><a href="{target}">Continue</a></p>"#)
             })
             .unwrap_or_default();
@@ -680,7 +681,7 @@ pub(super) async fn logout_with_sessions<
             }
             response
         } else {
-            let target = escape_html_attr(uri);
+            let target = html_escape(uri);
             let html = format!(
                 r#"<!doctype html>
 <html>
@@ -715,14 +716,6 @@ fn frontchannel_iframe_url(uri: &str, issuer: &str) -> Option<String> {
     let mut url = qid_core::oauth::validate_redirect_uri_url(uri).ok()?;
     url.query_pairs_mut().append_pair("iss", issuer);
     Some(url.to_string())
-}
-
-pub(crate) fn escape_html_attr(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
 }
 
 pub(super) async fn backchannel_logout<R: Repository>(

@@ -41,9 +41,10 @@ use request_object::{
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::{bad_request, discovery::escape_html_attr, not_found, unauthorized};
+use crate::{bad_request, not_found, unauthorized};
 
 pub use qid_core::oauth::AuthorizeRequest;
+use qid_core::util::html_escape;
 use qid_oauth::client_metadata;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -981,14 +982,14 @@ fn form_post_response(redirect_uri: &str, params: &[(&str, &str)]) -> Response {
         .map(|(k, v)| {
             format!(
                 r#"<input type="hidden" name="{}" value="{}" />"#,
-                escape_html_attr(k),
-                escape_html_attr(v)
+                html_escape(k),
+                html_escape(v)
             )
         })
         .collect();
     let html = format!(
         r#"<!doctype html><html><body><form method="POST" action="{}">{fields}</form><script>document.forms[0].submit();</script></body></html>"#,
-        escape_html_attr(redirect_uri)
+        html_escape(redirect_uri)
     );
     ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], html).into_response()
 }

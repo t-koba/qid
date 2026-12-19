@@ -25,7 +25,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 mod logout;
-pub(crate) use logout::escape_html_attr;
 #[cfg(test)]
 use logout::{
     BackchannelLogoutRequest, LogoutRequest, backchannel_logout_with_sessions, logout_with_sessions,

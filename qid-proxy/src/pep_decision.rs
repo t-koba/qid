@@ -918,12 +918,19 @@ async fn authzen_evaluate_boxcar<R: Repository>(
     headers: HeaderMap,
     JsonObject(req): JsonObject<AuthZenEvaluationRequest>,
 ) -> Response {
-    authzen_evaluate(&state, &headers, req, EvaluationEndpoint::Boxcar).await
+    // §7.1: an absent or empty evaluations array is the single request.
+    let endpoint = if req.evaluations.as_ref().is_none_or(Vec::is_empty) {
+        EvaluationEndpoint::Single
+    } else {
+        EvaluationEndpoint::Boxcar
+    };
+    authzen_evaluate(&state, &headers, req, endpoint).await
 }
 
-/// Serve one request type per endpoint: the §7.1 single evaluation on
-/// `authzen_evaluation`, the §7.2 boxcar on `authzen_evaluations`. A body of
-/// the other shape is a request error instead of silently changing the
+/// Serve the §7.1 single evaluation on `authzen_evaluation` and the §7.2
+/// boxcar on `authzen_evaluations`, which also serves the single request when
+/// its evaluations array is absent or empty. A non-empty evaluations array on
+/// the singular endpoint is a request error instead of silently changing the
 /// response shape.
 async fn authzen_evaluate<R: Repository>(
     state: &SharedState<R>,
@@ -939,17 +946,16 @@ async fn authzen_evaluate<R: Repository>(
         Err(e) => return qid_http::error_response(e),
     };
     if endpoint == EvaluationEndpoint::Boxcar {
-        if req.evaluations.as_ref().is_none_or(Vec::is_empty) {
-            return qid_http::error_response(QidError::BadRequest {
-                message: "the evaluations endpoint requires a non-empty evaluations array".into(),
-            });
-        }
         return match do_authzen_evaluations(state, &req, &auth).await {
             Ok(resp) => Json(resp).into_response(),
             Err(e) => qid_http::error_response(e),
         };
     }
-    if req.evaluations.is_some() {
+    if req
+        .evaluations
+        .as_ref()
+        .is_some_and(|evaluations| !evaluations.is_empty())
+    {
         return qid_http::error_response(QidError::BadRequest {
             message: "the evaluation endpoint accepts one evaluation, not an evaluations array"
                 .into(),

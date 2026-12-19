@@ -3,6 +3,7 @@
 use crate::jwk::{JwkSet, eddsa_jwk_from_pem, es256_jwk_from_pem, generate_eddsa, generate_es256};
 use crate::jwt::LocalSigner;
 use qid_core::error::{QidError, QidResult};
+use qid_core::util::now_seconds;
 use qid_core::web::parse_strict_json_value;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -19,13 +20,6 @@ pub struct Keyring {
     signers: HashMap<String, LocalSigner>,
     jwks: JwkSet,
     key_created_at: HashMap<String, u64>,
-}
-
-fn now_epoch() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
 }
 
 impl Keyring {
@@ -119,7 +113,7 @@ impl Keyring {
         let jwk = es256_jwk_from_pem(kid, pem).map_err(|e| QidError::Crypto {
             message: format!("failed to derive JWK: {e}"),
         })?;
-        let now = now_epoch();
+        let now = now_seconds();
         self.key_created_at.insert(kid.to_string(), now);
         self.signers.insert(kid.to_string(), signer);
         self.jwks.keys.push(jwk);
@@ -150,7 +144,7 @@ impl Keyring {
         let jwk = eddsa_jwk_from_pem(kid, pem).map_err(|e| QidError::Crypto {
             message: format!("failed to derive JWK: {e}"),
         })?;
-        let now = now_epoch();
+        let now = now_seconds();
         self.key_created_at.insert(kid.to_string(), now);
         self.signers.insert(kid.to_string(), signer);
         self.jwks.keys.push(jwk);
@@ -234,7 +228,7 @@ impl Keyring {
     /// Also cleans up orphaned signers and JWKs for pruned kids that are
     /// no longer active, next, or referenced by `previous_kids`.
     pub fn prune(&mut self) {
-        let cutoff = now_epoch().saturating_sub(self.max_age_days * 86400);
+        let cutoff = now_seconds().saturating_sub(self.max_age_days * 86400);
         self.previous_kids
             .retain(|kid| self.key_created_at.get(kid).is_none_or(|&ts| ts > cutoff));
         let retained: std::collections::HashSet<String> = self

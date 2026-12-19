@@ -7,6 +7,7 @@ use aes_gcm::{
 use argon2::{Algorithm, Argon2, Params, Version};
 use base64::Engine;
 use qid_core::error::{QidError, QidResult};
+use qid_core::util::now_seconds;
 use rand::{RngCore, rngs::OsRng};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -130,7 +131,7 @@ impl KeyProtector for PassphraseProtector {
             ciphertext: base64::engine::general_purpose::STANDARD.encode(ciphertext),
             kid: kid.to_string(),
             alg: alg.to_string(),
-            created_at: now_epoch(),
+            created_at: now_seconds(),
         })
     }
 
@@ -219,13 +220,6 @@ fn decode_b64(value: &str, label: &str) -> QidResult<Vec<u8>> {
         .map_err(|e| QidError::Crypto {
             message: format!("failed to decode {label}: {e}"),
         })
-}
-
-fn now_epoch() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
 }
 
 #[cfg(test)]

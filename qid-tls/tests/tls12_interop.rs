@@ -12,35 +12,12 @@
 use p256::{SecretKey, ecdsa::SigningKey, pkcs8::DecodePrivateKey};
 use qid_tls::tls12::{ServerHandshake, ServerHandshakeConfig, ServerHandshakeState};
 use rustls_pki_types::ServerName;
-use std::io::{self, Read, Write};
+use std::io::Write;
 use std::sync::Arc;
 
-/// In-memory, directional byte pipe: writes append, reads consume from a cursor.
-#[derive(Debug, Default)]
-struct BytePipe {
-    bytes: Vec<u8>,
-    read_at: usize,
-}
+mod support;
 
-impl Read for BytePipe {
-    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
-        let count = output.len().min(self.bytes.len() - self.read_at);
-        output[..count].copy_from_slice(&self.bytes[self.read_at..self.read_at + count]);
-        self.read_at += count;
-        Ok(count)
-    }
-}
-
-impl Write for BytePipe {
-    fn write(&mut self, input: &[u8]) -> io::Result<usize> {
-        self.bytes.extend_from_slice(input);
-        Ok(input.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
+use support::BytePipe;
 
 fn certificates() -> (rcgen::Certificate, rcgen::Certificate, rcgen::KeyPair) {
     let ca_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)

@@ -52,11 +52,11 @@ pub fn pep_decision_routes<R: Repository>(
     let mut router = Router::new()
         .route(
             &paths.authzen_evaluation,
-            post(authzen_evaluate).layer(middleware::from_fn(require_authzen_content_type)),
+            post(authzen_evaluate_single).layer(middleware::from_fn(require_authzen_content_type)),
         )
         .route(
             &paths.authzen_evaluations,
-            post(authzen_evaluate).layer(middleware::from_fn(require_authzen_content_type)),
+            post(authzen_evaluate_boxcar).layer(middleware::from_fn(require_authzen_content_type)),
         )
         .route(
             &paths.authzen_search_subject,
@@ -898,27 +898,62 @@ async fn require_authzen_content_type(request: Request, next: Next) -> Response 
     next.run(request).await
 }
 
-async fn authzen_evaluate<R: Repository>(
+/// The Authorization API 1.0 §10.1 Table 1 request type each endpoint serves.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EvaluationEndpoint {
+    Single,
+    Boxcar,
+}
+
+async fn authzen_evaluate_single<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     headers: HeaderMap,
     JsonObject(req): JsonObject<AuthZenEvaluationRequest>,
-) -> impl IntoResponse {
-    if let Err(e) = require_authzen_json_content_type(&headers) {
+) -> Response {
+    authzen_evaluate(&state, &headers, req, EvaluationEndpoint::Single).await
+}
+
+async fn authzen_evaluate_boxcar<R: Repository>(
+    State(state): State<Arc<SharedState<R>>>,
+    headers: HeaderMap,
+    JsonObject(req): JsonObject<AuthZenEvaluationRequest>,
+) -> Response {
+    authzen_evaluate(&state, &headers, req, EvaluationEndpoint::Boxcar).await
+}
+
+/// Serve one request type per endpoint: the §7.1 single evaluation on
+/// `authzen_evaluation`, the §7.2 boxcar on `authzen_evaluations`. A body of
+/// the other shape is a request error instead of silently changing the
+/// response shape.
+async fn authzen_evaluate<R: Repository>(
+    state: &SharedState<R>,
+    headers: &HeaderMap,
+    req: AuthZenEvaluationRequest,
+    endpoint: EvaluationEndpoint,
+) -> Response {
+    if let Err(e) = require_authzen_json_content_type(headers) {
         return qid_http::error_response(e);
     }
-    let auth = match authenticate_authzen_adapter(&headers, &state) {
+    let auth = match authenticate_authzen_adapter(headers, state) {
         Ok(auth) => auth,
         Err(e) => return qid_http::error_response(e),
     };
-    if req
-        .evaluations
-        .as_ref()
-        .is_some_and(|evaluations| !evaluations.is_empty())
-    {
-        return match do_authzen_evaluations(&state, &req, &auth).await {
+    if endpoint == EvaluationEndpoint::Boxcar {
+        if req.evaluations.as_ref().is_none_or(Vec::is_empty) {
+            return qid_http::error_response(QidError::BadRequest {
+                message: "the evaluations endpoint requires a non-empty evaluations array".into(),
+            });
+        }
+        return match do_authzen_evaluations(state, &req, &auth).await {
             Ok(resp) => Json(resp).into_response(),
             Err(e) => qid_http::error_response(e),
         };
+    }
+    if req.evaluations.is_some() {
+        return qid_http::error_response(QidError::BadRequest {
+            message: "the evaluation endpoint accepts one evaluation, not an evaluations array"
+                .into(),
+        });
     }
     let mut missing = Vec::new();
     if req.subject.is_none() {
@@ -938,7 +973,7 @@ async fn authzen_evaluate<R: Repository>(
             ),
         });
     }
-    match do_authzen_evaluate(&state, &req, &auth).await {
+    match do_authzen_evaluate(state, &req, &auth).await {
         Ok(resp) => Json(resp).into_response(),
         Err(e) => qid_http::error_response(e),
     }

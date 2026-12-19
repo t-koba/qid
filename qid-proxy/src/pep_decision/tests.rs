@@ -2029,12 +2029,12 @@ async fn post_authzen_body_at(
     (status, json)
 }
 
-async fn post_authzen_body(
+async fn post_authzen_boxcar(
     app: axum::Router,
     state: &SharedState<qid_storage::FileRepository>,
     body: &serde_json::Value,
 ) -> (axum::http::StatusCode, serde_json::Value) {
-    post_authzen_body_at(app, state, "/access/v1/evaluation", body).await
+    post_authzen_body_at(app, state, "/access/v1/evaluations", body).await
 }
 
 fn assert_evaluation_identity(eval: &serde_json::Value) {
@@ -2067,7 +2067,7 @@ async fn authzen_boxcar_execute_all_applies_defaults_and_overrides() {
              "resource": {"type": "document", "id": "doc-2"}}
         ]
     });
-    let (status, json) = post_authzen_body(boxcar_app(&state), &state, &body).await;
+    let (status, json) = post_authzen_boxcar(boxcar_app(&state), &state, &body).await;
     assert_eq!(status, StatusCode::OK, "{json}");
     assert!(
         json.get("decision").is_none(),
@@ -2105,7 +2105,7 @@ async fn authzen_boxcar_deny_on_first_deny_truncates_with_marker() {
             {}
         ]
     });
-    let (status, json) = post_authzen_body(boxcar_app(&state), &state, &body).await;
+    let (status, json) = post_authzen_boxcar(boxcar_app(&state), &state, &body).await;
     assert_eq!(status, StatusCode::OK, "{json}");
     let evaluations = json["evaluations"]
         .as_array()
@@ -2134,7 +2134,7 @@ async fn authzen_boxcar_permit_on_first_permit_truncates() {
             {"action": {"name": "document.deny"}}
         ]
     });
-    let (status, json) = post_authzen_body(boxcar_app(&state), &state, &body).await;
+    let (status, json) = post_authzen_boxcar(boxcar_app(&state), &state, &body).await;
     assert_eq!(status, StatusCode::OK, "{json}");
     let evaluations = json["evaluations"]
         .as_array()
@@ -2162,7 +2162,7 @@ async fn authzen_boxcar_per_item_error_keeps_siblings_and_returns_200() {
             {"subject": {"type": "user", "id": "bob@example.com"}}
         ]
     });
-    let (status, json) = post_authzen_body(boxcar_app(&state), &state, &body).await;
+    let (status, json) = post_authzen_boxcar(boxcar_app(&state), &state, &body).await;
     assert_eq!(status, StatusCode::OK, "{json}");
     let evaluations = json["evaluations"]
         .as_array()
@@ -2231,7 +2231,7 @@ async fn authzen_boxcar_rejects_non_array_evaluations() {
         "resource": {"type": "document", "id": "doc-1"},
         "evaluations": {"action": {"name": "document.read"}}
     });
-    let (status, json) = post_authzen_body(boxcar_app(&state), &state, &body).await;
+    let (status, json) = post_authzen_boxcar(boxcar_app(&state), &state, &body).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
     let message = json["error"]
         .as_str()
@@ -2240,25 +2240,50 @@ async fn authzen_boxcar_rejects_non_array_evaluations() {
 }
 
 #[tokio::test]
-async fn authzen_boxcar_empty_evaluations_uses_single_shape() {
+async fn authzen_endpoints_reject_each_others_request_shape() {
     use axum::http::StatusCode;
 
     let fixture = allow_deny_boxcar_state().await;
     let state = fixture.state();
+    let app = boxcar_app(&state);
+    // A boxcar body (even an empty one) belongs to the plural endpoint.
+    for evaluations in [serde_json::json!([]), serde_json::json!([{}])] {
+        let body = serde_json::json!({
+            "subject": {"type": "user", "id": "alice@example.com"},
+            "action": {"name": "document.read"},
+            "resource": {"type": "document", "id": "doc-1"},
+            "evaluations": evaluations
+        });
+        let (status, json) =
+            post_authzen_body_at(app.clone(), &state, "/access/v1/evaluation", &body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        let message = json["error"]
+            .as_str()
+            .unwrap_or_else(|| panic!("expected error string: {json}"));
+        assert!(message.contains("evaluations"), "{json}");
+    }
+    // The single-evaluation body belongs to the singular endpoint.
+    let body = serde_json::json!({
+        "subject": {"type": "user", "id": "alice@example.com"},
+        "action": {"name": "document.read"},
+        "resource": {"type": "document", "id": "doc-1"}
+    });
+    let (status, json) =
+        post_authzen_body_at(app.clone(), &state, "/access/v1/evaluations", &body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+    let message = json["error"]
+        .as_str()
+        .unwrap_or_else(|| panic!("expected error string: {json}"));
+    assert!(message.contains("evaluations"), "{json}");
+    // An empty array is not a boxcar either.
     let body = serde_json::json!({
         "subject": {"type": "user", "id": "alice@example.com"},
         "action": {"name": "document.read"},
         "resource": {"type": "document", "id": "doc-1"},
         "evaluations": []
     });
-    let (status, json) = post_authzen_body(boxcar_app(&state), &state, &body).await;
-    assert_eq!(status, StatusCode::OK, "{json}");
-    assert_eq!(json["decision"], true);
-    assert!(
-        json.get("evaluations").is_none(),
-        "empty boxcar keeps the single-evaluation shape: {json}"
-    );
-    assert_evaluation_identity(&json);
+    let (status, json) = post_authzen_body_at(app, &state, "/access/v1/evaluations", &body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
 }
 
 #[tokio::test]
@@ -2274,7 +2299,7 @@ async fn authzen_boxcar_rejects_unknown_semantic() {
         "options": {"evaluations_semantic": "stop_at_first_deny"},
         "evaluations": [{}]
     });
-    let (status, json) = post_authzen_body(boxcar_app(&state), &state, &body).await;
+    let (status, json) = post_authzen_boxcar(boxcar_app(&state), &state, &body).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
     let message = json["error"]
         .as_str()
@@ -2307,42 +2332,13 @@ async fn authzen_boxcar_rejects_more_than_max_evaluations() {
         "resource": {"type": "document", "id": "doc-1"},
         "evaluations": evaluations
     });
-    let (status, json) = post_authzen_body(boxcar_app(&state), &state, &body).await;
+    let (status, json) = post_authzen_boxcar(boxcar_app(&state), &state, &body).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
     let message = json["error"]
         .as_str()
         .unwrap_or_else(|| panic!("expected error string: {json}"));
     assert!(message.contains('2'), "{json}");
     assert!(message.contains("must not exceed"), "{json}");
-}
-
-#[tokio::test]
-async fn authzen_boxcar_plural_endpoint_accepts_boxcar() {
-    use axum::http::StatusCode;
-
-    let fixture = allow_deny_boxcar_state().await;
-    let state = fixture.state();
-    let body = serde_json::json!({
-        "subject": {"type": "user", "id": "alice@example.com"},
-        "action": {"name": "document.read"},
-        "resource": {"type": "document", "id": "doc-1"},
-        "evaluations": [
-            {},
-            {"action": {"name": "document.deny"}}
-        ]
-    });
-    let (status, json) =
-        post_authzen_body_at(boxcar_app(&state), &state, "/access/v1/evaluations", &body).await;
-    assert_eq!(status, StatusCode::OK, "{json}");
-    let evaluations = json["evaluations"]
-        .as_array()
-        .unwrap_or_else(|| panic!("expected evaluations array: {json}"));
-    assert_eq!(evaluations.len(), 2, "{json}");
-    assert_eq!(evaluations[0]["decision"], true);
-    assert_eq!(evaluations[1]["decision"], false);
-    for eval in evaluations {
-        assert_evaluation_identity(eval);
-    }
 }
 
 #[tokio::test]

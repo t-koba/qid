@@ -481,7 +481,7 @@ pub fn verify_jwt_signature_with_jwk(token: &str, public_jwk: &Jwk, alg: &str) -
             "JWT header JSON parse failed",
         ),
     })?;
-    if let Some(payload_segment) = token.split('.').nth(1) {
+    if let Ok([_, payload_segment, _]) = qid_core::jwt::split_compact_jwt(token) {
         qid_core::jwt::decode_jwt_json_part(payload_segment).map_err(|error| QidError::Crypto {
             message: error.into_message(
                 "JWT payload base64 decode failed",
@@ -583,15 +583,20 @@ pub fn verify_jwt_signature_with_claims(
 ) -> QidResult<TokenData<JwtClaims>> {
     verify_jwt_signature_with_jwk(token, public_jwk, alg)?;
 
-    let parts: Vec<&str> = token.split('.').collect();
-    if parts.len() != 3 {
-        return Err(QidError::Crypto {
-            message: "malformed JWT: expected 3 segments".to_string(),
-        });
-    }
+    let [header_part, payload_part, _] =
+        qid_core::jwt::split_compact_jwt(token).map_err(|error| QidError::Crypto {
+            message: match error {
+                qid_core::jwt::JwtFormatError::NonBase64Url => {
+                    "malformed JWT: non-base64url character".to_string()
+                }
+                qid_core::jwt::JwtFormatError::SegmentCount => {
+                    "malformed JWT: expected 3 segments".to_string()
+                }
+            },
+        })?;
 
     let payload: serde_json::Value =
-        qid_core::jwt::decode_jwt_json_part(parts[1]).map_err(|error| QidError::Crypto {
+        qid_core::jwt::decode_jwt_json_part(payload_part).map_err(|error| QidError::Crypto {
             message: error.into_message(
                 "JWT payload base64 decode failed",
                 "JWT payload JSON parse failed",
@@ -639,8 +644,8 @@ pub fn verify_jwt_signature_with_claims(
         message: format!("JWT claims deserialization failed: {e}"),
     })?;
 
-    let header_value: serde_json::Value =
-        qid_core::jwt::decode_jwt_json_part(parts[0]).map_err(|error| QidError::Crypto {
+    let header_value: serde_json::Value = qid_core::jwt::decode_jwt_json_part(header_part)
+        .map_err(|error| QidError::Crypto {
             message: error.into_message(
                 "JWT header base64 decode failed",
                 "JWT header JSON parse failed",

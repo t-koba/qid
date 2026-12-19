@@ -160,11 +160,8 @@ pub async fn verify_presentation_with_status<R: Repository>(
 ) -> QidResult<PresentationVerification> {
     // The unverified issuer is only an index into the configured trust set.
     // Never follow token-provided key URLs or fall back to the deployment signer.
-    let payload = request
-        .credential
-        .split('.')
-        .nth(1)
-        .ok_or_else(|| crate::bad_request("invalid credential JWT"))?;
+    let [_, payload, _] = qid_core::jwt::split_compact_jwt(&request.credential)
+        .map_err(|_| crate::bad_request("invalid credential JWT"))?;
     let payload: Value = crate::decode_base64url_json(payload, "credential JWT payload")?;
     let issuer = payload
         .get("iss")
@@ -358,19 +355,8 @@ struct PresentationProofConfirmation {
 fn decode_presentation_proof(
     jwt: &str,
 ) -> QidResult<(PresentationProofHeader, PresentationProofClaims)> {
-    let mut parts = jwt.split('.');
-    let Some(header) = parts.next() else {
-        return Err(bad_request("Presentation proof JWT is malformed"));
-    };
-    let Some(payload) = parts.next() else {
-        return Err(bad_request("Presentation proof JWT is malformed"));
-    };
-    if parts.next().is_none() {
-        return Err(bad_request("Presentation proof JWT is malformed"));
-    }
-    if parts.next().is_some() {
-        return Err(bad_request("Presentation proof JWT is malformed"));
-    }
+    let [header, payload, _] = qid_core::jwt::split_compact_jwt(jwt)
+        .map_err(|_| bad_request("Presentation proof JWT is malformed"))?;
     let header = decode_base64url_json(header, "presentation proof header")?;
     let claims = decode_base64url_json(payload, "presentation proof claims")?;
     Ok((header, claims))

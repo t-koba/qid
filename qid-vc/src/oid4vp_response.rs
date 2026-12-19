@@ -430,10 +430,8 @@ fn unverified_status_id(presentation: &str) -> QidResult<String> {
         .next()
         .filter(|segment| !segment.is_empty())
         .ok_or_else(|| bad_request("OID4VP presentation is malformed"))?;
-    let payload_part = issuer_jwt
-        .split('.')
-        .nth(1)
-        .ok_or_else(|| bad_request("OID4VP presentation is malformed"))?;
+    let [_, payload_part, _] = qid_core::jwt::split_compact_jwt(issuer_jwt)
+        .map_err(|_| bad_request("OID4VP presentation is malformed"))?;
     let payload: Value = decode_base64url_json(payload_part, "issuer JWT payload")?;
     let credential_id = payload
         .get("qid_status")

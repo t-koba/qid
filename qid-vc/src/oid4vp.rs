@@ -704,14 +704,14 @@ mod tests {
         // Verifier-side decode also succeeds.
         assert!(signer.decode_signature_only(&token).is_ok());
         // Tampered payload must not verify.
-        let mut parts: Vec<&str> = token.split('.').collect();
+        let [header, payload_part, signature] =
+            qid_core::jwt::split_compact_jwt(&token).expect("token splits");
         let mut payload: serde_json::Value =
-            decode_jwt_json_part(parts[1]).expect("payload decodes");
+            decode_jwt_json_part(payload_part).expect("payload decodes");
         payload["nonce"] = serde_json::json!("attacker-nonce");
         let tampered_payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .encode(serde_json::to_vec(&payload).unwrap());
-        let tampered = format!("{}.{}.{}", parts[0], tampered_payload, parts[2]);
+        let tampered = format!("{header}.{tampered_payload}.{signature}");
         assert!(verify_jwt_signature_with_jwk(&tampered, &key.public_jwk, "ES256").is_err());
-        parts[1] = "";
     }
 }

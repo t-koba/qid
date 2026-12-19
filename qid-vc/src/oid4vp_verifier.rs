@@ -344,21 +344,9 @@ fn verify_dc_sd_jwt_issuer_jwt(
     clock_skew_seconds: u64,
     now_epoch_seconds: u64,
 ) -> QidResult<serde_json::Map<String, Value>> {
-    let mut parts = issuer_jwt.split('.');
-    let header_part = parts
-        .next()
-        .ok_or_else(|| bad_request("OID4VP presentation is malformed"))?;
-    let payload_part = parts
-        .next()
-        .ok_or_else(|| bad_request("OID4VP presentation is malformed"))?;
-    let signature_part = parts
-        .next()
-        .ok_or_else(|| bad_request("OID4VP presentation is malformed"))?;
-    if parts.next().is_some()
-        || header_part.is_empty()
-        || payload_part.is_empty()
-        || signature_part.is_empty()
-    {
+    let [header_part, payload_part, signature_part] = qid_core::jwt::split_compact_jwt(issuer_jwt)
+        .map_err(|_| bad_request("OID4VP presentation is malformed"))?;
+    if header_part.is_empty() || payload_part.is_empty() || signature_part.is_empty() {
         return Err(bad_request("OID4VP presentation is malformed"));
     }
     let header: Value = decode_base64url_json(header_part, "issuer JWT header")?;
@@ -609,21 +597,9 @@ fn verify_dc_sd_jwt_kb_jwt(
     policy: &DcSdJwtOid4VpPolicy,
     now_epoch_seconds: u64,
 ) -> QidResult<()> {
-    let mut parts = kb_jwt.split('.');
-    let header_part = parts
-        .next()
-        .ok_or_else(|| bad_request("key binding JWT is malformed"))?;
-    let payload_part = parts
-        .next()
-        .ok_or_else(|| bad_request("key binding JWT is malformed"))?;
-    let signature_part = parts
-        .next()
-        .ok_or_else(|| bad_request("key binding JWT is malformed"))?;
-    if parts.next().is_some()
-        || header_part.is_empty()
-        || payload_part.is_empty()
-        || signature_part.is_empty()
-    {
+    let [header_part, payload_part, signature_part] = qid_core::jwt::split_compact_jwt(kb_jwt)
+        .map_err(|_| bad_request("key binding JWT is malformed"))?;
+    if header_part.is_empty() || payload_part.is_empty() || signature_part.is_empty() {
         return Err(bad_request("key binding JWT is malformed"));
     }
     let header: Value = decode_base64url_json(header_part, "key binding header")?;

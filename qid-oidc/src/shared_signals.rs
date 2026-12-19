@@ -1320,7 +1320,7 @@ fn set_verification_jwk<'a>(jwks: &'a JwkSet, kid: Option<&str>) -> QidResult<&'
 }
 
 fn unverified_set_stream_id(token: &str) -> Option<String> {
-    let payload = token.split('.').nth(1)?;
+    let [_, payload, _] = qid_core::jwt::split_compact_jwt(token).ok()?;
     let value = qid_core::jwt::decode_jwt_json_part(payload).ok()?;
     value
         .get("stream_id")

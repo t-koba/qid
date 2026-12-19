@@ -137,11 +137,9 @@ fn request_object_string(claims: &serde_json::Value, name: &str) -> Option<Strin
 }
 
 pub(super) fn parse_request_object_payload(request_object: &str) -> QidResult<serde_json::Value> {
-    let parts: Vec<&str> = request_object.split('.').collect();
-    if parts.len() != 3 {
-        return Err(unauthorized("invalid request object format"));
-    }
-    qid_core::jwt::decode_jwt_json_part(parts[1]).map_err(|e| {
+    let [_, payload, _] = qid_core::jwt::split_compact_jwt(request_object)
+        .map_err(|_| unauthorized("invalid request object format"))?;
+    qid_core::jwt::decode_jwt_json_part(payload).map_err(|e| {
         unauthorized(e.into_message(
             "invalid request object payload encoding",
             "invalid request object payload",

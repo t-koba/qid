@@ -796,19 +796,8 @@ fn verify_standard_proof(
     client_id: &str,
     now_epoch_seconds: u64,
 ) -> QidResult<(Jwk, String, String)> {
-    let mut parts = proof_jwt.split('.');
-    let Some(header_part) = parts.next() else {
-        return Err(bad_request("Credential proof JWT is malformed"));
-    };
-    let Some(payload_part) = parts.next() else {
-        return Err(bad_request("Credential proof JWT is malformed"));
-    };
-    if parts.next().is_none() {
-        return Err(bad_request("Credential proof JWT is malformed"));
-    }
-    if parts.next().is_some() {
-        return Err(bad_request("Credential proof JWT is malformed"));
-    }
+    let [header_part, payload_part, _] = qid_core::jwt::split_compact_jwt(proof_jwt)
+        .map_err(|_| bad_request("Credential proof JWT is malformed"))?;
     let header: Value = decode_base64url_json(header_part, "credential proof header")?;
     let payload: Value = decode_base64url_json(payload_part, "credential proof claims")?;
     let header_object = header
@@ -1500,19 +1489,8 @@ struct CredentialProofConfirmation {
 }
 
 fn decode_credential_proof(jwt: &str) -> QidResult<(CredentialProofHeader, CredentialProofClaims)> {
-    let mut parts = jwt.split('.');
-    let Some(header) = parts.next() else {
-        return Err(bad_request("Credential proof JWT is malformed"));
-    };
-    let Some(payload) = parts.next() else {
-        return Err(bad_request("Credential proof JWT is malformed"));
-    };
-    if parts.next().is_none() {
-        return Err(bad_request("Credential proof JWT is malformed"));
-    }
-    if parts.next().is_some() {
-        return Err(bad_request("Credential proof JWT is malformed"));
-    }
+    let [header, payload, _] = qid_core::jwt::split_compact_jwt(jwt)
+        .map_err(|_| bad_request("Credential proof JWT is malformed"))?;
     let header = decode_base64url_json(header, "credential proof header")?;
     let claims = decode_base64url_json(payload, "credential proof claims")?;
     Ok((header, claims))

@@ -1,7 +1,7 @@
 #![cfg(test)]
 
 mod common;
-use common::sql_repo;
+use common::{sql_repo, with_cookie};
 
 use axum::{
     body::Body,
@@ -148,15 +148,6 @@ async fn add_session_in_realm(
     };
     state.repo.create_session(&session).await.unwrap();
     format!("{}={}", cookie_name, session.id)
-}
-
-fn with_cookie(req: Request<Body>, cookie: &str) -> Request<Body> {
-    let (parts, body) = req.into_parts();
-    let mut parts = parts;
-    parts
-        .headers
-        .insert(axum::http::header::COOKIE, cookie.parse().unwrap());
-    Request::from_parts(parts, body)
 }
 
 #[tokio::test]

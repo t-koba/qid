@@ -80,3 +80,16 @@ pub async fn sql_repo(namespace: &str) -> SqlRepository {
         .await
         .expect("connect test repository")
 }
+
+/// Attach a session cookie to a request.
+#[allow(dead_code)] // used by ciam and fedcm; other test binaries include this module too
+pub fn with_cookie(
+    req: axum::http::Request<axum::body::Body>,
+    cookie: &str,
+) -> axum::http::Request<axum::body::Body> {
+    let (mut parts, body) = req.into_parts();
+    parts
+        .headers
+        .insert(axum::http::header::COOKIE, cookie.parse().unwrap());
+    axum::http::Request::from_parts(parts, body)
+}

@@ -628,7 +628,7 @@ async fn resolve_authorize_request<R: Repository>(
         "code_challenge_method",
     )?;
     merge_optional_authorize_param(&mut merged.resource, par_params.resource, "resource")?;
-    merge_optional_json_authorize_param(
+    merge_optional_authorize_param(
         &mut merged.authorization_details,
         par_params.authorization_details,
         "authorization_details",
@@ -661,26 +661,6 @@ async fn resolve_authorize_request<R: Repository>(
     Ok((merged, client))
 }
 
-fn merge_optional_json_authorize_param(
-    target: &mut Option<serde_json::Value>,
-    source: Option<serde_json::Value>,
-    name: &str,
-) -> QidResult<()> {
-    let Some(source) = source else {
-        return Ok(());
-    };
-    match target {
-        Some(current) if current != &source => Err(bad_request(format!(
-            "{name} conflicts with request_uri payload"
-        ))),
-        Some(_) => Ok(()),
-        None => {
-            *target = Some(source);
-            Ok(())
-        }
-    }
-}
-
 fn require_authorize_fields(req: &AuthorizeParameters) -> QidResult<()> {
     if req.client_id.is_empty() {
         return Err(bad_request("client_id required"));
@@ -710,9 +690,9 @@ fn merge_authorize_param(target: &mut String, source: Option<String>, name: &str
     Ok(())
 }
 
-fn merge_optional_authorize_param(
-    target: &mut Option<String>,
-    source: Option<String>,
+fn merge_optional_authorize_param<T: PartialEq>(
+    target: &mut Option<T>,
+    source: Option<T>,
     name: &str,
 ) -> QidResult<()> {
     let Some(source) = source else {

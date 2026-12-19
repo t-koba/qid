@@ -88,7 +88,7 @@ pub(super) async fn merge_request_object<R: Repository>(
         request_object_string(&payload, "resource"),
         "resource",
     )?;
-    merge_optional_json_authorize_param(
+    merge_optional_authorize_param(
         &mut merged.authorization_details,
         payload.get("authorization_details").cloned(),
         "authorization_details",

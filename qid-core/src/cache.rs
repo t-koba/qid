@@ -1216,17 +1216,12 @@ impl DpopState {
         let expires_at = iat
             .saturating_add(JTI_CACHE_TTL_SECS)
             .max(now.saturating_add(JTI_CACHE_TTL_SECS));
-        let inserted = self.cache.set_if_absent(
-            &format!("{}:{jti}", self.replay_namespace),
-            b"1".to_vec(),
-            expires_at.saturating_sub(now).max(1),
-        )?;
-        if !inserted {
-            return Err(QidError::BadRequest {
-                message: "DPoP proof jti already used (replay detected)".to_string(),
-            });
-        }
-        Ok(())
+        self.record_replay_key(
+            jti,
+            expires_at,
+            now,
+            "DPoP proof jti already used (replay detected)",
+        )
     }
 
     /// Record a JWT client-assertion JTI until its verified `exp`.

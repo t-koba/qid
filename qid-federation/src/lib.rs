@@ -311,7 +311,10 @@ fn verify_signed_trust_marks(
                 qid_core::jwt::check_jwt_header(token).map_err(|err| {
                     jwt_error("trust_mark_header_decode_failed", format!("{err}"))
                 })?;
-                let payload_part = token.split('.').nth(1).unwrap_or_default();
+                let [_, payload_part, _] =
+                    qid_core::jwt::split_compact_jwt(token).map_err(|err| {
+                        jwt_error("trust_mark_payload_decode_failed", format!("{err}"))
+                    })?;
                 qid_core::jwt::decode_jwt_json_part(payload_part)
                     .map_err(|err| jwt_error("trust_mark_payload_decode_failed", format!("{err}")))
             })()
@@ -488,7 +491,8 @@ fn decode_unverified(
     // Decode the payload unverified ONLY for routing and link checks.
     // Strict parsing rejects duplicate members before any decoder can
     // select one of two competing values for the same claim.
-    let payload_part = token.split('.').nth(1).unwrap_or_default();
+    let [_, payload_part, _] = qid_core::jwt::split_compact_jwt(token)
+        .map_err(|err| jwt_error("entity_statement_payload_decode_failed", format!("{err}")))?;
     let routing_claims = qid_core::jwt::decode_jwt_json_part(payload_part)
         .map_err(|err| jwt_error("entity_statement_payload_decode_failed", format!("{err}")))?;
     let header = decode_header(token)
@@ -546,7 +550,8 @@ fn verify_jwt_claims_with_jwks(
         .map_err(|err| jwt_error(header_code, format!("{err}")))?;
     // Strict-decode the payload before verification so duplicate members
     // fail closed instead of letting a decoder pick one competing value.
-    let payload_part = token.split('.').nth(1).unwrap_or_default();
+    let [_, payload_part, _] = qid_core::jwt::split_compact_jwt(token)
+        .map_err(|err| jwt_error(payload_code, format!("{err}")))?;
     qid_core::jwt::decode_jwt_json_part(payload_part)
         .map_err(|err| jwt_error(payload_code, format!("{err}")))?;
     let header = decode_header(token).map_err(|err| jwt_error(header_code, format!("{err}")))?;
@@ -869,7 +874,7 @@ fn check_chain_depth(depth: usize, max_depth: usize) -> Result<(), QidError> {
 /// no string `iss`.
 fn trust_mark_jwt_iss(token: &str) -> Option<String> {
     qid_core::jwt::check_jwt_header(token).ok()?;
-    let payload_part = token.split('.').nth(1)?;
+    let [_, payload_part, _] = qid_core::jwt::split_compact_jwt(token).ok()?;
     let claims = qid_core::jwt::decode_jwt_json_part(payload_part).ok()?;
     claims.get("iss")?.as_str().map(str::to_string)
 }

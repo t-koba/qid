@@ -14,38 +14,33 @@ pub(crate) use private_key_jwt::extract_private_key_jwt_at;
 pub use private_key_jwt::{client_assertion_audience_matches, extract_private_key_jwt};
 pub use validate::{validate_dpop_proof, validate_dpop_proof_with_cache};
 
-/// Parse a JWT into its header and payload JSON values without cryptographic verification.
+/// Parse a JWT into its header and payload JSON values without cryptographic
+/// verification.
+///
+/// The compact-format and duplicate-member rules live in [`qid_core::jwt`];
+/// this wrapper only maps them to DPoP's RFC 9449 bad-request contract.
 pub(crate) fn parse_jwt_unverified(
     token: &str,
 ) -> QidResult<(serde_json::Value, serde_json::Value)> {
-    let parts: Vec<&str> = token.split('.').collect();
-    if parts.len() != 3 {
-        return Err(QidError::BadRequest {
-            message: "invalid JWT format: expected 3 dot-separated segments".to_string(),
-        });
-    }
+    use qid_core::jwt::{JwtDecodeError, JwtJsonError, decode_jwt_unverified};
 
-    let header: serde_json::Value =
-        qid_core::jwt::decode_jwt_json_part(parts[0]).map_err(|error| match error {
-            qid_core::jwt::JwtJsonError::Base64(_) => QidError::BadRequest {
-                message: "invalid base64url encoding in JWT header".to_string(),
-            },
-            qid_core::jwt::JwtJsonError::Json(inner) => QidError::BadRequest {
-                message: format!("invalid JSON in JWT header: {inner}"),
-            },
-        })?;
-
-    let payload: serde_json::Value =
-        qid_core::jwt::decode_jwt_json_part(parts[1]).map_err(|error| match error {
-            qid_core::jwt::JwtJsonError::Base64(_) => QidError::BadRequest {
-                message: "invalid base64url encoding in JWT payload".to_string(),
-            },
-            qid_core::jwt::JwtJsonError::Json(inner) => QidError::BadRequest {
-                message: format!("invalid JSON in JWT payload: {inner}"),
-            },
-        })?;
-
-    Ok((header, payload))
+    decode_jwt_unverified(token).map_err(|error| QidError::BadRequest {
+        message: match error {
+            JwtDecodeError::Format(error) => error.to_string(),
+            JwtDecodeError::Header(JwtJsonError::Base64(_)) => {
+                "invalid base64url encoding in JWT header".to_string()
+            }
+            JwtDecodeError::Header(JwtJsonError::Json(inner)) => {
+                format!("invalid JSON in JWT header: {inner}")
+            }
+            JwtDecodeError::Payload(JwtJsonError::Base64(_)) => {
+                "invalid base64url encoding in JWT payload".to_string()
+            }
+            JwtDecodeError::Payload(JwtJsonError::Json(inner)) => {
+                format!("invalid JSON in JWT payload: {inner}")
+            }
+        },
+    })
 }
 
 /// Read the single optional `DPoP` field of a request.
@@ -110,7 +105,7 @@ pub fn extract_dpop_jkt(dpop_header: &str) -> QidResult<String> {
             message: "DPoP header must contain only the compact proof JWT".to_string(),
         });
     }
-    if token.split('.').count() != 3 {
+    if qid_core::jwt::split_compact_jwt(token).is_err() {
         return Err(QidError::BadRequest {
             message: "DPoP header must contain a compact proof JWT".to_string(),
         });

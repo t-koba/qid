@@ -84,18 +84,10 @@ pub fn verify_eat_jwt(
 }
 
 fn jwt_payload(token: &str) -> QidResult<serde_json::Value> {
-    let mut parts = token.split('.');
-    let _header = parts.next().ok_or_else(|| QidError::BadRequest {
-        message: "EAT JWT is malformed".to_string(),
-    })?;
-    let payload = parts.next().ok_or_else(|| QidError::BadRequest {
-        message: "EAT JWT is malformed".to_string(),
-    })?;
-    if parts.next().is_none() || parts.next().is_some() {
-        return Err(QidError::BadRequest {
+    let [_header, payload, _signature] =
+        qid_core::jwt::split_compact_jwt(token).map_err(|_| QidError::BadRequest {
             message: "EAT JWT is malformed".to_string(),
-        });
-    }
+        })?;
     qid_core::jwt::decode_jwt_json_part(payload).map_err(|error| QidError::BadRequest {
         message: error.into_message(
             "EAT JWT payload is not base64url",

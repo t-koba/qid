@@ -32,6 +32,43 @@ impl JwtJsonError {
     }
 }
 
+/// A token does not follow the compact JWT serialization.
+#[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
+pub enum JwtFormatError {
+    /// The token contains a byte outside the compact serialization alphabet:
+    /// only ASCII letters, digits, '-' and '_' may appear between dots.
+    #[error("invalid JWT format: non-base64url character")]
+    NonBase64Url,
+    /// The token does not have exactly three dot-separated segments.
+    #[error("invalid JWT format: expected 3 dot-separated segments")]
+    SegmentCount,
+}
+
+/// Split a compact JWT into its header, payload and signature segments.
+///
+/// The compact serialization is dot-concatenated base64url: only ASCII
+/// letters, digits, '-' and '_' between dots. Braces, quotes, whitespace or
+/// padding would mean someone is handing a JSON serialization or a padded
+/// encoding where a compact JWT is expected, so they are rejected before any
+/// segment is interpreted.
+pub fn split_compact_jwt(token: &str) -> Result<[&str; 3], JwtFormatError> {
+    let mut parts = token.split('.');
+    let header = parts.next().unwrap_or_default();
+    let payload = parts.next().ok_or(JwtFormatError::SegmentCount)?;
+    let signature = parts.next().ok_or(JwtFormatError::SegmentCount)?;
+    if parts.next().is_some() {
+        return Err(JwtFormatError::SegmentCount);
+    }
+    if [header, payload, signature].iter().any(|part| {
+        !part
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    }) {
+        return Err(JwtFormatError::NonBase64Url);
+    }
+    Ok([header, payload, signature])
+}
+
 /// Decode one base64url JSON part of a compact JWT.
 ///
 /// Duplicate object member names are rejected at any depth: plain
@@ -42,6 +79,35 @@ pub fn decode_jwt_json_part(part: &str) -> Result<serde_json::Value, JwtJsonErro
     Ok(crate::web::parse_strict_json_value(&bytes)?)
 }
 
+/// A compact JWT's header or payload could not be decoded.
+#[derive(Debug, Error)]
+pub enum JwtDecodeError {
+    /// The compact serialization itself is malformed.
+    #[error(transparent)]
+    Format(#[from] JwtFormatError),
+    /// The header is not base64url-encoded JSON.
+    #[error("invalid JWT header: {0}")]
+    Header(#[source] JwtJsonError),
+    /// The payload is not base64url-encoded JSON.
+    #[error("invalid JWT payload: {0}")]
+    Payload(#[source] JwtJsonError),
+}
+
+/// Split a compact JWT and strict-decode its header and payload JSON without
+/// verifying the signature.
+///
+/// Duplicate object member names are rejected at any depth in both parts, and
+/// format, header and payload failures stay distinct so each caller can map
+/// them to its own error contract.
+pub fn decode_jwt_unverified(
+    token: &str,
+) -> Result<(serde_json::Value, serde_json::Value), JwtDecodeError> {
+    let [header, payload, _signature] = split_compact_jwt(token)?;
+    let header = decode_jwt_json_part(header).map_err(JwtDecodeError::Header)?;
+    let payload = decode_jwt_json_part(payload).map_err(JwtDecodeError::Payload)?;
+    Ok((header, payload))
+}
+
 /// Split a compact JWT into its header and payload JSON without verifying
 /// the signature.
 ///
@@ -49,35 +115,17 @@ pub fn decode_jwt_json_part(part: &str) -> Result<serde_json::Value, JwtJsonErro
 /// unauthorized, as is a part that is not base64url-encoded JSON. Callers
 /// must verify the signature and every claim before trusting either value.
 pub fn parse_jwt_unverified(token: &str) -> QidResult<(serde_json::Value, serde_json::Value)> {
-    // The compact serialization is dot-concatenated base64url: only ASCII
-    // letters, digits, '-' and '_' between dots. Braces, quotes or whitespace
-    // would mean someone is handing a JSON serialization where a compact JWT
-    // is expected, so they are rejected before any segment is interpreted.
-    if !token
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
-    {
-        return Err(QidError::Unauthorized {
-            message: "invalid JWT format".to_string(),
-        });
-    }
-    let parts: Vec<&str> = token.split('.').collect();
-    if parts.len() != 3 {
-        return Err(QidError::Unauthorized {
-            message: "invalid JWT format".to_string(),
-        });
-    }
-    let decode = |part: &str, name: &str| {
-        decode_jwt_json_part(part).map_err(|error| QidError::Unauthorized {
-            message: error.into_message(
-                format!("invalid JWT {name} encoding"),
-                format!("invalid JWT {name}"),
-            ),
-        })
-    };
-    let header = decode(parts[0], "header")?;
-    let payload = decode(parts[1], "payload")?;
-    Ok((header, payload))
+    decode_jwt_unverified(token).map_err(|error| QidError::Unauthorized {
+        message: match error {
+            JwtDecodeError::Format(_) => "invalid JWT format".to_string(),
+            JwtDecodeError::Header(error) => {
+                error.into_message("invalid JWT header encoding", "invalid JWT header")
+            }
+            JwtDecodeError::Payload(error) => {
+                error.into_message("invalid JWT payload encoding", "invalid JWT payload")
+            }
+        },
+    })
 }
 
 /// Pre-check a compact JWT's header before a decoder such as
@@ -320,6 +368,32 @@ mod tests {
                     Err(QidError::Unauthorized { .. })
                 ),
                 "a token with a non-base64url character must be rejected: {illegal}"
+            );
+        }
+    }
+
+    #[test]
+    fn compact_jwt_split_requires_three_base64url_segments() {
+        assert!(
+            split_compact_jwt("aGVhZGVy.cGF5bG9hZA.c2ln").is_ok(),
+            "three base64url segments must split"
+        );
+        for malformed in ["", "a", "a.b", "a.b.c.d"] {
+            assert!(
+                matches!(
+                    split_compact_jwt(malformed),
+                    Err(JwtFormatError::SegmentCount)
+                ),
+                "wrong segment count must be rejected: {malformed:?}"
+            );
+        }
+        for malformed in ["a.b.c=", "a b.c.d", "a.b.{c}", "a.b.c\"d"] {
+            assert!(
+                matches!(
+                    split_compact_jwt(malformed),
+                    Err(JwtFormatError::NonBase64Url)
+                ),
+                "non-base64url character must be rejected: {malformed:?}"
             );
         }
     }

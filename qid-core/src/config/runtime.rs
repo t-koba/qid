@@ -636,10 +636,6 @@ fn default_http_message_signature_max_age_seconds() -> u64 {
     300
 }
 
-fn default_true() -> bool {
-    true
-}
-
 impl HttpMessageSignaturesConfig {
     pub(crate) fn validate(&self) -> QidResult<()> {
         if self.enabled {

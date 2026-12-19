@@ -2533,7 +2533,6 @@ dependencies = [
  "base64 0.22.1",
  "figment",
  "hmac 0.12.1",
- "idna",
  "jsonwebtoken",
  "lru",
  "mime",
@@ -2552,7 +2551,6 @@ dependencies = [
  "tokio",
  "tracing",
  "ulid",
- "unicode-normalization",
  "url",
  "x509-parser",
  "zeroize",
@@ -2585,7 +2583,6 @@ dependencies = [
  "serde_json",
  "sha1 0.10.7",
  "sha2 0.10.9",
- "thiserror 1.0.69",
  "tokio",
  "zeroize",
 ]
@@ -2630,7 +2627,6 @@ dependencies = [
 name = "qid-network"
 version = "0.1.0"
 dependencies = [
- "hkdf 0.12.4",
  "hmac 0.12.1",
  "md-5 0.10.6",
  "qid-core",
@@ -2652,7 +2648,6 @@ dependencies = [
  "qid-core",
  "serde",
  "serde_json",
- "tracing",
 ]
 
 [[package]]

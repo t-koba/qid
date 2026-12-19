@@ -19,26 +19,7 @@ fn vc_status_record(credential_id: &str) -> VcCredentialStatusRecord {
 #[tokio::test]
 async fn test_password_credential_crud() {
     let repo = sql_repo().await;
-    repo.create_realm(
-        &"tenant-1".into(),
-        &"realm-p".into(),
-        "https://id.example.com/realms/p",
-        None,
-    )
-    .await
-    .unwrap();
-    repo.create_user(&User {
-        id: "user-pwd".to_string(),
-        realm_id: "realm-p".to_string(),
-        email: Some("pwd@example.com".to_string()),
-        email_verified: false,
-        display_name: None,
-        failed_login_attempts: 0,
-        locked_until: None,
-        org: None,
-    })
-    .await
-    .unwrap();
+    realm_and_user(&repo, "realm-p", "user-pwd", Some("pwd@example.com")).await;
     let cred = PasswordCredential {
         user_id: "user-pwd".to_string(),
         hash: "$argon2id$v=19$m=19456,t=2,p=1$testhash".to_string(),
@@ -364,26 +345,7 @@ async fn test_vc_status_list_index_legacy_json_loads_file() {
 #[tokio::test]
 async fn test_session_crud() {
     let repo = sql_repo().await;
-    repo.create_realm(
-        &"tenant-1".into(),
-        &"realm-s".into(),
-        "https://id.example.com/realms/s",
-        None,
-    )
-    .await
-    .unwrap();
-    repo.create_user(&User {
-        id: "user-sess".to_string(),
-        realm_id: "realm-s".to_string(),
-        email: Some("sess@example.com".to_string()),
-        email_verified: false,
-        display_name: None,
-        failed_login_attempts: 0,
-        locked_until: None,
-        org: None,
-    })
-    .await
-    .unwrap();
+    realm_and_user(&repo, "realm-s", "user-sess", Some("sess@example.com")).await;
     let session = Session {
         id: "sess-1".to_string(),
         realm_id: "realm-s".to_string(),
@@ -414,26 +376,7 @@ async fn test_session_crud() {
 #[tokio::test]
 async fn test_authorization_code_crud() {
     let repo = sql_repo().await;
-    repo.create_realm(
-        &"tenant-1".into(),
-        &"realm-ac".into(),
-        "https://id.example.com/realms/ac",
-        None,
-    )
-    .await
-    .unwrap();
-    repo.create_user(&User {
-        id: "user-1".into(),
-        realm_id: "realm-ac".into(),
-        email: None,
-        email_verified: false,
-        display_name: None,
-        failed_login_attempts: 0,
-        locked_until: None,
-        org: None,
-    })
-    .await
-    .unwrap();
+    realm_and_user(&repo, "realm-ac", "user-1", None).await;
     repo.create_client(&sample_cross_realm_client(
         "client-1", "realm-ac", "client-1",
     ))
@@ -495,26 +438,7 @@ async fn test_authorization_code_crud() {
 #[tokio::test]
 async fn test_device_authorization_grant_polling_crud() {
     let repo = sql_repo().await;
-    repo.create_realm(
-        &"tenant-1".into(),
-        &"realm-device".into(),
-        "https://id.example.com/realms/device",
-        None,
-    )
-    .await
-    .unwrap();
-    repo.create_user(&User {
-        id: "user-device".into(),
-        realm_id: "realm-device".into(),
-        email: None,
-        email_verified: false,
-        display_name: None,
-        failed_login_attempts: 0,
-        locked_until: None,
-        org: None,
-    })
-    .await
-    .unwrap();
+    realm_and_user(&repo, "realm-device", "user-device", None).await;
 
     repo.create_client(&sample_cross_realm_client(
         "device-client",
@@ -580,26 +504,7 @@ async fn test_device_authorization_grant_polling_crud() {
 #[tokio::test]
 async fn test_backchannel_authentication_grant_crud() {
     let repo = sql_repo().await;
-    repo.create_realm(
-        &"tenant-1".into(),
-        &"realm-ciba".into(),
-        "https://id.example.com/realms/ciba",
-        None,
-    )
-    .await
-    .unwrap();
-    repo.create_user(&User {
-        id: "user-ciba".into(),
-        realm_id: "realm-ciba".into(),
-        email: None,
-        email_verified: false,
-        display_name: None,
-        failed_login_attempts: 0,
-        locked_until: None,
-        org: None,
-    })
-    .await
-    .unwrap();
+    realm_and_user(&repo, "realm-ciba", "user-ciba", None).await;
 
     repo.create_client(&sample_cross_realm_client(
         "ciba-client",
@@ -709,26 +614,7 @@ fn test_family(
 #[tokio::test]
 async fn test_token_family_crud() {
     let repo = sql_repo().await;
-    repo.create_realm(
-        &"tenant-1".into(),
-        &"realm-tf".into(),
-        "https://id.example.com/realms/tf",
-        None,
-    )
-    .await
-    .unwrap();
-    repo.create_user(&User {
-        id: "user-tf".to_string(),
-        realm_id: "realm-tf".to_string(),
-        email: Some("tf@example.com".to_string()),
-        email_verified: false,
-        display_name: None,
-        failed_login_attempts: 0,
-        locked_until: None,
-        org: None,
-    })
-    .await
-    .unwrap();
+    realm_and_user(&repo, "realm-tf", "user-tf", Some("tf@example.com")).await;
     repo.create_client(&sample_cross_realm_client(
         "client-1", "realm-tf", "client-1",
     ))
@@ -807,26 +693,7 @@ async fn test_token_family_crud() {
 #[tokio::test]
 async fn test_access_token_crud() {
     let repo = sql_repo().await;
-    repo.create_realm(
-        &"tenant-1".into(),
-        &"realm-at".into(),
-        "https://id.example.com/realms/at",
-        None,
-    )
-    .await
-    .unwrap();
-    repo.create_user(&User {
-        id: "user-at".to_string(),
-        realm_id: "realm-at".to_string(),
-        email: Some("at@example.com".to_string()),
-        email_verified: false,
-        display_name: None,
-        failed_login_attempts: 0,
-        locked_until: None,
-        org: None,
-    })
-    .await
-    .unwrap();
+    realm_and_user(&repo, "realm-at", "user-at", Some("at@example.com")).await;
     let token = AccessToken {
         jti: "jti-1".to_string(),
         family_id: None,
@@ -886,26 +753,7 @@ async fn test_access_token_crud() {
 #[tokio::test]
 async fn sql_totp_step_consumption_single_winner() {
     let repo = sql_repo().await;
-    repo.create_realm(
-        &"tenant-1".into(),
-        &"realm-totp".into(),
-        "https://id.example.com/realms/totp",
-        None,
-    )
-    .await
-    .unwrap();
-    repo.create_user(&User {
-        id: "user-totp".to_string(),
-        realm_id: "realm-totp".to_string(),
-        email: None,
-        email_verified: false,
-        display_name: None,
-        failed_login_attempts: 0,
-        locked_until: None,
-        org: None,
-    })
-    .await
-    .unwrap();
+    realm_and_user(&repo, "realm-totp", "user-totp", None).await;
     let credential = TotpCredential {
         id: "totp-1".to_string(),
         user_id: "user-totp".to_string(),
@@ -958,26 +806,7 @@ async fn sql_totp_step_consumption_single_winner() {
 #[tokio::test]
 async fn sql_refresh_rotation_single_winner() {
     let repo = sql_repo().await;
-    repo.create_realm(
-        &"tenant-1".into(),
-        &"realm-race".into(),
-        "https://id.example.com/realms/race",
-        None,
-    )
-    .await
-    .unwrap();
-    repo.create_user(&User {
-        id: "user-race".to_string(),
-        realm_id: "realm-race".to_string(),
-        email: None,
-        email_verified: false,
-        display_name: None,
-        failed_login_attempts: 0,
-        locked_until: None,
-        org: None,
-    })
-    .await
-    .unwrap();
+    realm_and_user(&repo, "realm-race", "user-race", None).await;
     let now = qid_core::util::now_seconds();
     repo.create_client(&sample_cross_realm_client(
         "client-1",
@@ -1014,26 +843,7 @@ async fn sql_refresh_rotation_single_winner() {
 #[tokio::test]
 async fn sql_refresh_rotation_revoked_stays_revoked() {
     let repo = sql_repo().await;
-    repo.create_realm(
-        &"tenant-1".into(),
-        &"realm-rev".into(),
-        "https://id.example.com/realms/rev",
-        None,
-    )
-    .await
-    .unwrap();
-    repo.create_user(&User {
-        id: "user-rev".to_string(),
-        realm_id: "realm-rev".to_string(),
-        email: None,
-        email_verified: false,
-        display_name: None,
-        failed_login_attempts: 0,
-        locked_until: None,
-        org: None,
-    })
-    .await
-    .unwrap();
+    realm_and_user(&repo, "realm-rev", "user-rev", None).await;
     let now = qid_core::util::now_seconds();
     repo.create_client(&sample_cross_realm_client(
         "client-1",

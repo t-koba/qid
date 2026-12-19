@@ -25,6 +25,31 @@ use std::sync::Arc;
 mod support;
 use support::*;
 
+/// Create a realm and its first user. Each test gets its own database, so
+/// the realm's issuer URL only has to be unique and recognizable.
+async fn realm_and_user(repo: &SqlRepository, realm: &str, user: &str, email: Option<&str>) {
+    repo.create_realm(
+        &"tenant-1".into(),
+        &realm.into(),
+        &format!("https://id.example.com/realms/{realm}"),
+        None,
+    )
+    .await
+    .unwrap();
+    repo.create_user(&User {
+        id: user.to_string(),
+        realm_id: realm.to_string(),
+        email: email.map(str::to_string),
+        email_verified: false,
+        display_name: None,
+        failed_login_attempts: 0,
+        locked_until: None,
+        org: None,
+    })
+    .await
+    .unwrap();
+}
+
 #[path = "sql_repository/audit.rs"]
 mod audit;
 #[path = "sql_repository/ciam.rs"]

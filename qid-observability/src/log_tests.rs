@@ -1,5 +1,22 @@
 use super::*;
 
+use std::sync::{Arc, Mutex};
+
+/// Captures tracing-formatted bytes in memory for the writer tests.
+#[derive(Clone)]
+struct Capture(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Capture {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 fn subscriber(
     config: &ObservabilityConfig,
 ) -> anyhow::Result<(impl tracing::Subscriber + Send + Sync, LoggingGuard)> {
@@ -119,21 +136,8 @@ fn non_blocking_writer_drops_when_full_without_blocking() {
 #[tokio::test]
 async fn flush_barrier_reports_drained_lines_in_order() {
     use std::io::Write as _;
-    use std::sync::{Arc, Mutex};
     use std::time::Duration;
     use tracing_subscriber::fmt::MakeWriter as _;
-
-    #[derive(Clone)]
-    struct Capture(Arc<Mutex<Vec<u8>>>);
-    impl std::io::Write for Capture {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
 
     let captured = Arc::new(Mutex::new(Vec::<u8>::new()));
     let writer = super::non_blocking(Capture(captured.clone()), 16);
@@ -224,20 +228,7 @@ async fn flush_barrier_times_out_on_stalled_destination() {
 #[tokio::test]
 async fn shutdown_drains_accepted_lines() {
     use std::io::Write as _;
-    use std::sync::{Arc, Mutex};
     use tracing_subscriber::fmt::MakeWriter as _;
-
-    #[derive(Clone)]
-    struct Capture(Arc<Mutex<Vec<u8>>>);
-    impl std::io::Write for Capture {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
 
     let captured = Arc::new(Mutex::new(Vec::<u8>::new()));
     let writer = super::non_blocking(Capture(captured.clone()), 16);
@@ -345,18 +336,6 @@ mod otlp {
         }
     }
 
-    #[derive(Clone)]
-    struct LogBuffer(Arc<Mutex<Vec<u8>>>);
-    impl Write for LogBuffer {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
     async fn collector(
         mode: CollectorMode,
     ) -> (
@@ -392,7 +371,7 @@ mod otlp {
             config.tracing.endpoint = Some(endpoint.clone());
             config.tracing.service_name = "qid-collector-test".into();
             config.tracing.scheduled_delay_ms = 3_600_000;
-            let buffer = LogBuffer(Arc::new(Mutex::new(Vec::new())));
+            let buffer = Capture(Arc::new(Mutex::new(Vec::new())));
             let writer = buffer.clone();
             let (subscriber, guard) = build_subscriber(
                 &config,

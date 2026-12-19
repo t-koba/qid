@@ -1,5 +1,3 @@
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
 
 use crate::models::{
@@ -215,52 +213,50 @@ enum RuleEvaluation {
     Indeterminate,
 }
 
-fn rule_matches<'a>(
-    rule: &'a Rule,
-    ctx: &'a PolicyContext,
-    rebac: Option<&'a dyn RebacEvaluator>,
-) -> Pin<Box<dyn Future<Output = RuleEvaluation> + Send + 'a>> {
-    Box::pin(async move {
-        // A known false predicate rules out the whole conjunction. Missing
-        // required evidence stays indeterminate so restrictive rules can fail
-        // closed instead of being bypassed by an allow rule or default.
-        let mut indeterminate = false;
-        if ctx.resource_action.is_none() {
-            indeterminate = true;
-        } else if !ctx.action_matches(&rule.action) {
-            return RuleEvaluation::NoMatch;
-        }
+async fn rule_matches(
+    rule: &Rule,
+    ctx: &PolicyContext,
+    rebac: Option<&dyn RebacEvaluator>,
+) -> RuleEvaluation {
+    // A known false predicate rules out the whole conjunction. Missing
+    // required evidence stays indeterminate so restrictive rules can fail
+    // closed instead of being bypassed by an allow rule or default.
+    let mut indeterminate = false;
+    if ctx.resource_action.is_none() {
+        indeterminate = true;
+    } else if !ctx.action_matches(&rule.action) {
+        return RuleEvaluation::NoMatch;
+    }
 
-        if let Some(ref host_pattern) = rule.resource_host {
-            match ctx.resource_host.as_deref() {
-                Some(_) if ctx.host_matches(host_pattern) => {}
-                Some(_) => return RuleEvaluation::NoMatch,
-                None => indeterminate = true,
-            }
+    if let Some(ref host_pattern) = rule.resource_host {
+        match ctx.resource_host.as_deref() {
+            Some(_) if ctx.host_matches(host_pattern) => {}
+            Some(_) => return RuleEvaluation::NoMatch,
+            None => indeterminate = true,
         }
+    }
 
-        for condition in &rule.conditions {
-            match condition_matches(condition, ctx) {
-                Some(true) => {}
-                Some(false) => return RuleEvaluation::NoMatch,
-                None => indeterminate = true,
-            }
+    for condition in &rule.conditions {
+        match condition_matches(condition, ctx) {
+            Some(true) => {}
+            Some(false) => return RuleEvaluation::NoMatch,
+            None => indeterminate = true,
         }
+    }
 
-        if let Some(ref expr) = rule.expression {
-            match evaluate_expression(expr, ctx, rebac).await {
-                Some(true) => {}
-                Some(false) => return RuleEvaluation::NoMatch,
-                None => indeterminate = true,
-            }
+    if let Some(ref expr) = rule.expression {
+        match evaluate_expression(expr, ctx, rebac).await {
+            Some(true) => {}
+            Some(false) => return RuleEvaluation::NoMatch,
+            None => indeterminate = true,
         }
+    }
 
-        if indeterminate {
-            RuleEvaluation::Indeterminate
-        } else {
-            RuleEvaluation::Match
-        }
-    })
+    if indeterminate {
+        RuleEvaluation::Indeterminate
+    } else {
+        RuleEvaluation::Match
+    }
 }
 
 #[cfg(test)]

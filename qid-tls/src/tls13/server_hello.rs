@@ -208,6 +208,7 @@ pub fn parse(body: &[u8]) -> Result<(ServerHello<'_>, Negotiated<'_>), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::extension;
 
     // RFC 8448 §3 ServerHello body: 90-byte message minus its four-byte header.
     const RFC8448_BODY: &str = concat!(
@@ -223,13 +224,6 @@ mod tests {
 
     fn rfc8448_body() -> Vec<u8> {
         hex::decode(RFC8448_BODY).unwrap()
-    }
-
-    fn extension(kind: u16, body: &[u8]) -> Vec<u8> {
-        let mut wire = kind.to_be_bytes().to_vec();
-        wire.extend_from_slice(&u16::try_from(body.len()).unwrap().to_be_bytes());
-        wire.extend_from_slice(body);
-        wire
     }
 
     fn body_with_extensions(extensions: &[u8]) -> Vec<u8> {

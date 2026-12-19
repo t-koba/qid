@@ -118,13 +118,7 @@ pub fn parse<'a>(body: &'a [u8], params: ParseParams<'_>) -> Result<Vec<Extensio
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn extension(kind: u16, body: &[u8]) -> Vec<u8> {
-        let mut wire = kind.to_be_bytes().to_vec();
-        wire.extend_from_slice(&(body.len() as u16).to_be_bytes());
-        wire.extend_from_slice(body);
-        wire
-    }
+    use crate::test_support::extension;
 
     fn body(parts: &[Vec<u8>]) -> Vec<u8> {
         let extensions: Vec<u8> = parts.iter().flatten().copied().collect();

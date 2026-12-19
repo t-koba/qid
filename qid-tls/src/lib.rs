@@ -3,3 +3,6 @@
 
 pub mod tls12;
 pub mod tls13;
+
+#[cfg(test)]
+mod test_support;

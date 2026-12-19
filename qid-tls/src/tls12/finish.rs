@@ -185,6 +185,7 @@ mod tests {
     use super::super::status::{OcspResponse, wrap_handshake_message};
     use super::super::{ServerFirstFlight, ServerFirstFlightInput, build_server_first_flight};
     use super::*;
+    use crate::test_support::extension;
     use p256::ecdsa::SigningKey;
     use p256::elliptic_curve::sec1::ToSec1Point;
 
@@ -193,14 +194,6 @@ mod tests {
     const SIGNING_SCALAR: [u8; 32] = [0x22; 32];
     const CLIENT_RANDOM: [u8; 32] = [0xA1; 32];
     const SERVER_RANDOM: [u8; 32] = [0xB2; 32];
-
-    fn extension(ext_type: u16, data: &[u8]) -> Vec<u8> {
-        let mut encoded = Vec::with_capacity(4 + data.len());
-        encoded.extend_from_slice(&ext_type.to_be_bytes());
-        encoded.extend_from_slice(&(data.len() as u16).to_be_bytes());
-        encoded.extend_from_slice(data);
-        encoded
-    }
 
     fn client_message(extensions: &[u8]) -> Vec<u8> {
         let mut body = vec![0x03, 0x03];

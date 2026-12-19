@@ -450,6 +450,7 @@ impl TlsPokClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::p256_spki as spki;
     use crate::tls13::certificate_verify::{self, CertificateVerifySender, SignatureScheme};
     use crate::tls13::external_psk::import_external_psk;
     use crate::tls13::key_schedule::{self, HandshakeSecrets};
@@ -460,7 +461,6 @@ mod tests {
     use crate::tls13::transcript;
     use p256::ecdsa::signature::Signer;
     use p256::elliptic_curve::sec1::ToSec1Point;
-    use p256::pkcs8::EncodePublicKey;
     use p256::{SecretKey, ecdsa};
 
     const SESSION_ID: &[u8] = b"qid-session";
@@ -490,14 +490,6 @@ mod tests {
 
     fn secret(bytes: &[u8; 32]) -> SecretKey {
         SecretKey::from_slice(bytes).expect("valid P-256 scalar")
-    }
-
-    fn spki(key: &SecretKey) -> Vec<u8> {
-        key.public_key()
-            .to_public_key_der()
-            .expect("encode P-256 SPKI")
-            .as_bytes()
-            .to_vec()
     }
 
     fn share(key: &SecretKey) -> Vec<u8> {

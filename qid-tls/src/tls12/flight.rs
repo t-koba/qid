@@ -324,6 +324,7 @@ fn sign_server_key_exchange(
 mod tests {
     use super::super::{STATUS_REQUEST, STATUS_REQUEST_V2};
     use super::*;
+    use crate::test_support::extension;
     use p256::ecdsa::signature::hazmat::PrehashVerifier;
 
     const CLIENT_RANDOM: [u8; 32] = [0xA1; 32];
@@ -332,14 +333,6 @@ mod tests {
 
     fn u24(len: usize) -> [u8; 3] {
         [(len >> 16) as u8, (len >> 8) as u8, len as u8]
-    }
-
-    fn extension(ext_type: u16, data: &[u8]) -> Vec<u8> {
-        let mut encoded = Vec::with_capacity(4 + data.len());
-        encoded.extend_from_slice(&ext_type.to_be_bytes());
-        encoded.extend_from_slice(&(data.len() as u16).to_be_bytes());
-        encoded.extend_from_slice(data);
-        encoded
     }
 
     fn client_message(extensions: &[u8]) -> Vec<u8> {

@@ -526,13 +526,13 @@ impl ClientHandshake {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::p256_spki as spki;
     use crate::tls13::external_psk::import_external_psk;
     use crate::tls13::psk_extension::{
         CERT_WITH_EXTERN_PSK_TYPE, EARLY_DATA_TYPE, KEY_SHARE_TYPE, PRE_SHARED_KEY_TYPE,
     };
     use crate::tls13::tls_pok;
     use p256::ecdsa::signature::{Signer, Verifier};
-    use p256::pkcs8::EncodePublicKey;
 
     const SESSION_ID: &[u8] = b"qid-session";
 
@@ -574,14 +574,6 @@ mod tests {
 
     fn secret(bytes: &[u8; 32]) -> SecretKey {
         SecretKey::from_slice(bytes).expect("valid P-256 scalar")
-    }
-
-    fn spki(key: &SecretKey) -> Vec<u8> {
-        key.public_key()
-            .to_public_key_der()
-            .expect("encode P-256 SPKI")
-            .as_bytes()
-            .to_vec()
     }
 
     fn share(key: &SecretKey) -> Vec<u8> {

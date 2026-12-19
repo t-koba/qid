@@ -32,9 +32,8 @@ use qid_storage::{ScimCreate, prelude::Repository};
 enum Resource {
     User,
     Group,
-    // Device members are valid SCIM references, but this Bulk endpoint does
-    // not expose Device operations, so no same-request Device alias can match.
     Device,
+    EventSubscription,
 }
 
 impl Resource {
@@ -42,13 +41,18 @@ impl Resource {
         match path {
             "/Users" | "Users" => Some((Self::User, None)),
             "/Groups" | "Groups" => Some((Self::Group, None)),
-            _ => path
-                .strip_prefix("/Users/")
-                .map(|id| (Self::User, Some(id)))
-                .or_else(|| {
-                    path.strip_prefix("/Groups/")
-                        .map(|id| (Self::Group, Some(id)))
-                }),
+            "/Devices" | "Devices" => Some((Self::Device, None)),
+            "/EventSubscriptions" | "EventSubscriptions" => Some((Self::EventSubscription, None)),
+            _ => [
+                ("/Users/", Self::User),
+                ("/Groups/", Self::Group),
+                ("/Devices/", Self::Device),
+                ("/EventSubscriptions/", Self::EventSubscription),
+            ]
+            .into_iter()
+            .find_map(|(prefix, resource)| {
+                path.strip_prefix(prefix).map(|id| (resource, Some(id)))
+            }),
         }
     }
 
@@ -57,6 +61,7 @@ impl Resource {
             Self::User => "/Users",
             Self::Group => "/Groups",
             Self::Device => "/Devices",
+            Self::EventSubscription => "/EventSubscriptions",
         }
     }
 }
@@ -552,9 +557,12 @@ impl Prepared {
                 let projection = Projection::for_write(&req.custom);
                 Ok(Self::User(build_user(state, id, req)?, projection))
             }
-            Resource::Device => Err(QidError::BadRequest {
-                message: "SCIM Bulk Device operations are not supported".into(),
-            }),
+            // Devices and EventSubscriptions reference no other resource, so
+            // they can never join a dependency cohort; they are created one
+            // at a time by the dispatcher.
+            Resource::Device | Resource::EventSubscription => {
+                unreachable!("auxiliary resources cannot depend on another Bulk operation")
+            }
         }
     }
 

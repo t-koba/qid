@@ -9,10 +9,14 @@ use qid_core::{
     config::ScimProtocolConfig, error::QidError, state::SharedState, util::urn_lexically_eq,
     web::parse_strict_json_value,
 };
-use qid_storage::prelude::*;
+use qid_storage::{
+    ScimDeleteCondition, ScimDeleteOutcome, ScimDeviceRecord, ScimEventSubscriptionRecord,
+    prelude::*,
+};
 use serde_json::Value;
 use std::{error::Error, sync::Arc};
 
+use super::auxiliary::{AuxiliaryResource, create_record, delete_record, mutate_record};
 use super::custom::{self, Projection};
 use super::groups::{
     create_group_record, delete_group_record, patch_group_record, replace_group_record,
@@ -218,13 +222,33 @@ async fn apply_bulk_operation<R: Repository>(
         ("PATCH", p) if p.starts_with("/Groups/") => "patch_group",
         ("DELETE", p) if p.starts_with("/Users/") => "delete_user",
         ("DELETE", p) if p.starts_with("/Groups/") => "delete_group",
+        ("POST", "/Devices") | ("POST", "Devices") => "create_device",
+        ("PUT", p) if p.starts_with("/Devices/") => "replace_device",
+        ("PATCH", p) if p.starts_with("/Devices/") => "patch_device",
+        ("DELETE", p) if p.starts_with("/Devices/") => "delete_device",
+        ("POST", "/EventSubscriptions") | ("POST", "EventSubscriptions") => {
+            "create_event_subscription"
+        }
+        ("PUT", p) if p.starts_with("/EventSubscriptions/") => "replace_event_subscription",
+        ("PATCH", p) if p.starts_with("/EventSubscriptions/") => "patch_event_subscription",
+        ("DELETE", p) if p.starts_with("/EventSubscriptions/") => "delete_event_subscription",
         _ => "unknown",
     }
     .to_string();
     metrics::counter!("qid_scim_operations_total", "operation" => operation_name.clone())
         .increment(1);
     if method == "POST"
-        && matches!(path.as_str(), "/Users" | "Users" | "/Groups" | "Groups")
+        && matches!(
+            path.as_str(),
+            "/Users"
+                | "Users"
+                | "/Groups"
+                | "Groups"
+                | "/Devices"
+                | "Devices"
+                | "/EventSubscriptions"
+                | "EventSubscriptions"
+        )
         && op.version.is_some()
     {
         return bulk_error(
@@ -430,6 +454,26 @@ async fn apply_bulk_operation<R: Repository>(
                 Err(e) => bulk_write_error(Some(&method), op.bulk_id, e),
             }
         }
+        ("POST", "/Devices" | "Devices") => {
+            auxiliary_create::<R, ScimDeviceRecord>(state, context_realm, op, base).await
+        }
+        ("PUT" | "PATCH", path) if path.starts_with("/Devices/") => {
+            auxiliary_update::<R, ScimDeviceRecord>(state, context_realm, op, path, base).await
+        }
+        ("DELETE", path) if path.starts_with("/Devices/") => {
+            auxiliary_delete::<R, ScimDeviceRecord>(state, context_realm, op, path, base).await
+        }
+        ("POST", "/EventSubscriptions" | "EventSubscriptions") => {
+            auxiliary_create::<R, ScimEventSubscriptionRecord>(state, context_realm, op, base).await
+        }
+        ("PUT" | "PATCH", path) if path.starts_with("/EventSubscriptions/") => {
+            auxiliary_update::<R, ScimEventSubscriptionRecord>(state, context_realm, op, path, base)
+                .await
+        }
+        ("DELETE", path) if path.starts_with("/EventSubscriptions/") => {
+            auxiliary_delete::<R, ScimEventSubscriptionRecord>(state, context_realm, op, path, base)
+                .await
+        }
         _ => bulk_error(
             Some(&method),
             op.bulk_id,
@@ -522,6 +566,100 @@ async fn check_group_preconditions<R: Repository>(
         version,
         &location,
     )))
+}
+
+fn auxiliary_id(path: &str) -> &str {
+    path.strip_prefix('/')
+        .and_then(|rest| rest.split_once('/'))
+        .map(|(_, id)| id)
+        .unwrap_or_default()
+}
+
+async fn auxiliary_create<R: Repository, T: AuxiliaryResource>(
+    state: &SharedState<R>,
+    context_realm: Option<&str>,
+    op: BulkOperation,
+    base: &str,
+) -> Value {
+    let method = op.method.to_ascii_uppercase();
+    let Some(data) = op.data else {
+        return bulk_error(Some(&method), op.bulk_id, "400", "data required");
+    };
+    match create_record::<R, T>(state, data, context_realm).await {
+        Ok(record) => {
+            let location = resource_location(&format!("{base}/{}", T::COLLECTION), record.id());
+            let (_, response) = record.render(&location);
+            bulk_success(method, op.bulk_id, "201", Some(location), Some(response))
+        }
+        Err(error) => bulk_write_error(Some(&method), op.bulk_id, error),
+    }
+}
+
+async fn auxiliary_update<R: Repository, T: AuxiliaryResource>(
+    state: &SharedState<R>,
+    context_realm: Option<&str>,
+    op: BulkOperation,
+    path: &str,
+    base: &str,
+) -> Value {
+    let method = op.method.to_ascii_uppercase();
+    let id = auxiliary_id(path);
+    let Some(data) = op.data else {
+        return bulk_error(Some(&method), op.bulk_id, "400", "data required");
+    };
+    let location = resource_location(&format!("{base}/{}", T::COLLECTION), id);
+    match mutate_record::<R, T>(
+        state,
+        id,
+        method == "PUT",
+        data,
+        context_realm,
+        op.version.as_deref(),
+        &location,
+    )
+    .await
+    {
+        Ok(result) => {
+            let (_, response) = result.resource.render(&location);
+            bulk_success(method, op.bulk_id, "200", Some(location), Some(response))
+        }
+        Err(error) => bulk_write_error(Some(&method), op.bulk_id, error),
+    }
+}
+
+async fn auxiliary_delete<R: Repository, T: AuxiliaryResource>(
+    state: &SharedState<R>,
+    context_realm: Option<&str>,
+    op: BulkOperation,
+    path: &str,
+    base: &str,
+) -> Value {
+    let method = op.method.to_ascii_uppercase();
+    let id = auxiliary_id(path);
+    let location = resource_location(&format!("{base}/{}", T::COLLECTION), id);
+    let condition = op.version.map(|version| {
+        Box::new(move |current: &T| {
+            response::check_resource_version(&version, &current.render(&location).0)
+        }) as ScimDeleteCondition<'_, T>
+    });
+    match delete_record::<R, T>(state, id, context_realm, condition).await {
+        Ok(ScimDeleteOutcome::Deleted) => bulk_success(method, op.bulk_id, "204", None, None),
+        Ok(ScimDeleteOutcome::NotFound) => {
+            bulk_error(Some(&method), op.bulk_id, "404", "SCIM resource not found")
+        }
+        Ok(ScimDeleteOutcome::PreconditionFailed(detail)) => {
+            bulk_error(Some(&method), op.bulk_id, "412", detail)
+        }
+        Err(error) => {
+            let status = error.status_code().to_string();
+            bulk_error(
+                Some(&method),
+                op.bulk_id,
+                &status,
+                &bulk_error_detail(&error),
+            )
+        }
+    }
 }
 
 fn normalize_bulk_path(path: &str) -> (String, Option<String>) {

@@ -861,8 +861,13 @@ status and use a generic SCIM Error detail rather than exposing backend messages
 bring a create forward; cycles among Group members or Enterprise User managers
 are created together or not at all. Failed cycles publish no aliases and
 return no successful creates. Results are returned in request order. Bulk
-resource operations remain limited to Users and Groups; a Device-typed Group
-member cannot resolve a User or Group `bulkId` alias.
+resource operations cover Users, Groups, Devices and EventSubscriptions. A
+Group member's `type` constrains which create alias it resolves (`User`,
+`Group` or `Device`); an untyped member resolves any created resource. Devices
+and EventSubscriptions reference no other resource, so they are created one at
+a time in dependency order and never join a cycle. PUT, PATCH and DELETE
+address them by ID or by a same-request `bulkId` alias in the path, and a
+supplied `version` is rechecked under the store lock.
 
 ### User extensions and write validation
 

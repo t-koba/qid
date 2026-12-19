@@ -26,20 +26,19 @@ pub use response::negotiation::scim_auth_error_response;
 
 use axum::{
     Router,
-    extract::{Extension, OriginalUri, Path, Request, State, rejection::PathRejection},
-    http::{HeaderMap, Method, StatusCode, header},
+    extract::Request,
+    http::{Method, StatusCode, header},
     middleware::{self, Next},
-    response::{IntoResponse, Response},
+    response::Response,
     routing::{any, get, post},
 };
 use qid_core::state::SharedState;
 use qid_core::web::is_json_media_type;
 use qid_http::sole_header_value;
-use qid_storage::{ScimDeleteOutcome, ScimDeviceRecord, ScimEventSubscriptionRecord, prelude::*};
+use qid_storage::{ScimDeviceRecord, ScimEventSubscriptionRecord, prelude::*};
 use std::sync::Arc;
 
-use inbound::auxiliary::AuxiliaryResource;
-use response::{parent_path, resource_location, versioned_scim_resource};
+use response::versioned_scim_resource;
 
 pub(crate) const ENTERPRISE_USER_SCHEMA: &str =
     "urn:ietf:params:scim:schemas:extension:enterprise:2.0:User";
@@ -125,7 +124,8 @@ pub fn scim_routes_at<R: Repository>(base_path: &str) -> Router<Arc<SharedState<
         // RFC 9944: Device schema endpoint.
         .route(
             &scim_path(&base_path, "/Devices"),
-            get(inbound::auxiliary::list::<R, ScimDeviceRecord>).post(create_device::<R>),
+            get(inbound::auxiliary::list::<R, ScimDeviceRecord>)
+                .post(inbound::auxiliary::create::<R, ScimDeviceRecord>),
         )
         .route(
             &scim_path(&base_path, "/Devices/.search"),
@@ -136,13 +136,13 @@ pub fn scim_routes_at<R: Repository>(base_path: &str) -> Router<Arc<SharedState<
             get(inbound::auxiliary::get::<R, ScimDeviceRecord>)
                 .put(inbound::auxiliary::update::<R, ScimDeviceRecord>)
                 .patch(inbound::auxiliary::update::<R, ScimDeviceRecord>)
-                .delete(delete_device::<R>),
+                .delete(inbound::auxiliary::delete::<R, ScimDeviceRecord>),
         )
         // qid-defined EventSubscription resource.
         .route(
             &scim_path(&base_path, "/EventSubscriptions"),
             get(inbound::auxiliary::list::<R, ScimEventSubscriptionRecord>)
-                .post(create_event_subscription::<R>),
+                .post(inbound::auxiliary::create::<R, ScimEventSubscriptionRecord>),
         )
         .route(
             &scim_path(&base_path, "/EventSubscriptions/.search"),
@@ -153,7 +153,7 @@ pub fn scim_routes_at<R: Repository>(base_path: &str) -> Router<Arc<SharedState<
             get(inbound::auxiliary::get::<R, ScimEventSubscriptionRecord>)
                 .put(inbound::auxiliary::update::<R, ScimEventSubscriptionRecord>)
                 .patch(inbound::auxiliary::update::<R, ScimEventSubscriptionRecord>)
-                .delete(delete_event_subscription::<R>),
+                .delete(inbound::auxiliary::delete::<R, ScimEventSubscriptionRecord>),
         )
         .layer(middleware::from_fn(require_json_media_type));
     let fallthrough: Router<Arc<SharedState<R>>> = Router::new()
@@ -225,89 +225,6 @@ fn scim_path(base_path: &str, suffix: &str) -> String {
     format!("{base_path}{suffix}")
 }
 
-async fn create_device<R: Repository>(
-    State(state): State<Arc<SharedState<R>>>,
-    OriginalUri(uri): OriginalUri,
-    context: Option<Extension<ScimRequestContext>>,
-    inbound::ScimJson(raw): inbound::ScimJson<serde_json::Value>,
-) -> impl IntoResponse {
-    let projection = match ScimDeviceRecord::selection(uri.query()) {
-        Ok(value) => value,
-        Err(error) => return inbound::scim_validation_error(error),
-    };
-    let req = match inbound::parse_create_device(raw) {
-        Ok(req) => req,
-        Err(error) => return inbound::scim_validation_error(error),
-    };
-    let metadata = req.metadata.unwrap_or_default();
-    let device = ScimDeviceRecord {
-        id: req
-            .id
-            .filter(|id| !id.is_empty())
-            .unwrap_or_else(|| ulid::Ulid::new().to_string()),
-        realm_id: inbound::realm_opt(context.as_ref().map(|ext| &ext.0), req.realm)
-            .unwrap_or_else(inbound::default_realm),
-        active: req.active,
-        external_id: req.external_id,
-        display_name: req.display_name,
-        mud_url: req.mud_url,
-        manufacturer: metadata.manufacturer,
-        model: metadata.model,
-        os: metadata.os,
-        os_version: metadata.os_version,
-        last_seen: metadata.last_seen,
-    };
-    if let Err(error) = state.repo.create_scim_device(&device).await {
-        return inbound::scim_create_error(error, "Device");
-    }
-    let location = resource_location(uri.path(), &device.id);
-    device.write_response(StatusCode::CREATED, &location, projection)
-}
-
-async fn delete_device<R: Repository>(
-    State(state): State<Arc<SharedState<R>>>,
-    OriginalUri(uri): OriginalUri,
-    context: Option<Extension<ScimRequestContext>>,
-    headers: HeaderMap,
-    path: Result<Path<String>, PathRejection>,
-) -> impl IntoResponse {
-    let Some(id) = inbound::scim_path(path) else {
-        return inbound::malformed_scim_path_response();
-    };
-    let realm = context.as_ref().map(|ext| ext.0.realm_id.as_str());
-    if headers.contains_key(header::IF_MATCH) {
-        let location = resource_location(parent_path(uri.path()), &id);
-        let result = state
-            .repo
-            .delete_scim_device_if(
-                &id,
-                realm,
-                Box::new(move |device| {
-                    let etag = scim_device_response(device, &location).0;
-                    response::check_if_match(&headers, &etag)
-                }),
-            )
-            .await;
-        return conditional_auxiliary_delete_response(result);
-    }
-    match state.repo.delete_scim_device(&id, realm).await {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
-        Ok(false) => inbound::scim_not_found_error(),
-        Err(error) => inbound::scim_resource_error(error),
-    }
-}
-
-fn conditional_auxiliary_delete_response(
-    result: qid_core::error::QidResult<ScimDeleteOutcome>,
-) -> Response {
-    match result {
-        Ok(ScimDeleteOutcome::Deleted) => StatusCode::NO_CONTENT.into_response(),
-        Ok(ScimDeleteOutcome::NotFound) => inbound::scim_not_found_error(),
-        Ok(ScimDeleteOutcome::PreconditionFailed(detail)) => response::precondition_failed(detail),
-        Err(error) => inbound::scim_resource_error(error),
-    }
-}
-
 pub(crate) fn scim_device_response(
     device: &ScimDeviceRecord,
     location: &str,
@@ -350,77 +267,6 @@ pub(crate) fn scim_device_response(
     }
     resource.insert("schemas".to_owned(), serde_json::json!(schemas));
     versioned_scim_resource(serde_json::Value::Object(resource), "Device", location)
-}
-
-async fn create_event_subscription<R: Repository>(
-    State(state): State<Arc<SharedState<R>>>,
-    OriginalUri(uri): OriginalUri,
-    context: Option<Extension<ScimRequestContext>>,
-    inbound::ScimJson(raw): inbound::ScimJson<serde_json::Value>,
-) -> impl IntoResponse {
-    let projection = match ScimEventSubscriptionRecord::selection(uri.query()) {
-        Ok(value) => value,
-        Err(error) => return inbound::scim_validation_error(error),
-    };
-    let req = match inbound::parse_create_event_subscription(raw) {
-        Ok(req) => req,
-        Err(error) => return inbound::scim_validation_error(error),
-    };
-    let realm_id = inbound::realm_opt(context.as_ref().map(|ext| &ext.0), req.realm)
-        .unwrap_or_else(inbound::default_realm);
-    if let Err(error) = validate_realm_callback(&state.config, &realm_id, &req.callback_url) {
-        return inbound::scim_validation_error(error);
-    }
-    let sub = ScimEventSubscriptionRecord {
-        id: req
-            .id
-            .filter(|id| !id.is_empty())
-            .unwrap_or_else(|| ulid::Ulid::new().to_string()),
-        realm_id,
-        callback_url: req.callback_url,
-        event_types: req.event_types,
-        enabled: req.enabled,
-        // Server-owned: a client-supplied `createdAt` is ignored.
-        created_at: qid_core::util::now_seconds(),
-    };
-    if let Err(error) = state.repo.create_scim_event_subscription(&sub).await {
-        return inbound::scim_create_error(error, "EventSubscription");
-    }
-    let location = resource_location(uri.path(), &sub.id);
-    sub.write_response(StatusCode::CREATED, &location, projection)
-}
-
-async fn delete_event_subscription<R: Repository>(
-    State(state): State<Arc<SharedState<R>>>,
-    OriginalUri(uri): OriginalUri,
-    context: Option<Extension<ScimRequestContext>>,
-    headers: HeaderMap,
-    path: Result<Path<String>, PathRejection>,
-) -> impl IntoResponse {
-    let Some(id) = inbound::scim_path(path) else {
-        return inbound::malformed_scim_path_response();
-    };
-    let realm = context.as_ref().map(|ext| ext.0.realm_id.as_str());
-    if headers.contains_key(header::IF_MATCH) {
-        let location = resource_location(parent_path(uri.path()), &id);
-        let result = state
-            .repo
-            .delete_scim_event_subscription_if(
-                &id,
-                realm,
-                Box::new(move |subscription| {
-                    let etag = event_subscription_response(subscription, &location).0;
-                    response::check_if_match(&headers, &etag)
-                }),
-            )
-            .await;
-        return conditional_auxiliary_delete_response(result);
-    }
-    match state.repo.delete_scim_event_subscription(&id, realm).await {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
-        Ok(false) => inbound::scim_not_found_error(),
-        Err(error) => inbound::scim_resource_error(error),
-    }
 }
 
 fn validate_realm_callback(

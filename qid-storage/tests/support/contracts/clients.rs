@@ -828,39 +828,6 @@ where
             .expect("create client for access delete contract failed");
     }
 
-    fn access_token(jti: &str, client: &Client, user_id: &str) -> AccessToken {
-        AccessToken {
-            jti: jti.into(),
-            family_id: None,
-            user_id: user_id.into(),
-            client_id: client.client_id.clone(),
-            client_registration_id: Some(client.id.clone()),
-            realm_id: client.realm_id.clone(),
-            scopes: vec!["read".into()],
-            audience: Vec::new(),
-            resource: Vec::new(),
-            authorization_details: None,
-            cnf: None,
-            auth_time: None,
-            acr: None,
-            amr: Vec::new(),
-            nonce: None,
-            sender_constraint: None,
-            pairwise_subject: None,
-            token_format: TokenFormat::Jwt,
-            expires_at: 9_999_999_999,
-            revoked: false,
-            issued_at: 100,
-        }
-    }
-    async fn revoked<R: TokenRepository>(repo: &R, jti: &str) -> bool {
-        repo.get_access_token(jti)
-            .await
-            .expect("get access token failed")
-            .expect("access token must remain stored for audit history")
-            .revoked
-    }
-
     let old_token = access_token(
         "client-delete-access-old-token",
         &old,
@@ -1006,39 +973,6 @@ where
         repo.create_client(client)
             .await
             .expect("create client for fenced access delete contract failed");
-    }
-
-    fn access_token(jti: &str, client: &Client, user_id: &str) -> AccessToken {
-        AccessToken {
-            jti: jti.into(),
-            family_id: None,
-            user_id: user_id.into(),
-            client_id: client.client_id.clone(),
-            client_registration_id: Some(client.id.clone()),
-            realm_id: client.realm_id.clone(),
-            scopes: vec!["read".into()],
-            audience: Vec::new(),
-            resource: Vec::new(),
-            authorization_details: None,
-            cnf: None,
-            auth_time: None,
-            acr: None,
-            amr: Vec::new(),
-            nonce: None,
-            sender_constraint: None,
-            pairwise_subject: None,
-            token_format: TokenFormat::Jwt,
-            expires_at: 9_999_999_999,
-            revoked: false,
-            issued_at: 100,
-        }
-    }
-    async fn revoked<R: TokenRepository>(repo: &R, jti: &str) -> bool {
-        repo.get_access_token(jti)
-            .await
-            .expect("get access token failed")
-            .expect("access token must remain stored for audit history")
-            .revoked
     }
 
     let old_token = access_token(
@@ -1559,4 +1493,37 @@ where
             "{name} pending grants must stay live after deletion"
         );
     }
+}
+
+fn access_token(jti: &str, client: &Client, user_id: &str) -> AccessToken {
+    AccessToken {
+        jti: jti.into(),
+        family_id: None,
+        user_id: user_id.into(),
+        client_id: client.client_id.clone(),
+        client_registration_id: Some(client.id.clone()),
+        realm_id: client.realm_id.clone(),
+        scopes: vec!["read".into()],
+        audience: Vec::new(),
+        resource: Vec::new(),
+        authorization_details: None,
+        cnf: None,
+        auth_time: None,
+        acr: None,
+        amr: Vec::new(),
+        nonce: None,
+        sender_constraint: None,
+        pairwise_subject: None,
+        token_format: TokenFormat::Jwt,
+        expires_at: 9_999_999_999,
+        revoked: false,
+        issued_at: 100,
+    }
+}
+async fn revoked<R: TokenRepository>(repo: &R, jti: &str) -> bool {
+    repo.get_access_token(jti)
+        .await
+        .expect("get access token failed")
+        .expect("access token must remain stored for audit history")
+        .revoked
 }

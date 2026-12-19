@@ -1,5 +1,7 @@
 #[path = "support/admin_assurance.rs"]
 mod admin_assurance;
+#[path = "support/test_signer.rs"]
+mod test_signer;
 
 use anyhow::Context;
 use qid_core::{
@@ -10,7 +12,6 @@ use qid_core::{
         ProtocolConfig, QidConfig, RealmConfig, ServerConfig, ServerPaths, SessionConfig,
         StorageConfig,
     },
-    jwt::{JwtClaims, Signer, TokenData},
     models::{PasswordCredential, User},
     tenant::RealmId,
     throttle::FailureBudget,
@@ -23,34 +24,7 @@ use qid_session::{
 use qid_storage::{FileRepository, prelude::*};
 use serde_json::json;
 use std::sync::Arc;
-
-struct TestSigner;
-
-impl Signer for TestSigner {
-    fn sign(&self, _claims: &JwtClaims) -> anyhow::Result<String> {
-        Ok("test-token".to_string())
-    }
-
-    fn sign_with_typ(&self, _claims: &JwtClaims, _typ: &str) -> anyhow::Result<String> {
-        Ok("test-token".to_string())
-    }
-
-    fn decode_signature_only(&self, _token: &str) -> anyhow::Result<TokenData<JwtClaims>> {
-        anyhow::bail!("test signer does not decode tokens")
-    }
-
-    fn decode_with_aud(
-        &self,
-        _token: &str,
-        _expected_audience: &str,
-    ) -> anyhow::Result<TokenData<JwtClaims>> {
-        anyhow::bail!("test signer does not decode tokens")
-    }
-
-    fn algorithm(&self) -> &'static str {
-        "HS256"
-    }
-}
+use test_signer::TestSigner;
 
 fn config() -> QidConfig {
     QidConfig {

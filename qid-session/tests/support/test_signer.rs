@@ -1,4 +1,4 @@
-//! Signer stand-in shared by the TOTP integration tests.
+//! Signer stand-in shared by the session integration tests.
 
 pub struct TestSigner;
 

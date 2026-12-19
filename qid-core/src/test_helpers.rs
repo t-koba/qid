@@ -86,3 +86,34 @@ pub fn sample_cross_realm_client(id: &str, realm_id: &str, client_id: &str) -> C
         require_pushed_authorization_requests: false,
     }
 }
+
+use crate::jwt::{JwtClaims, Signer, TokenData};
+
+/// A [`Signer`] that mints an opaque token and refuses to decode.
+pub struct TestSigner;
+
+impl Signer for TestSigner {
+    fn sign(&self, _claims: &JwtClaims) -> anyhow::Result<String> {
+        Ok("test-token".to_string())
+    }
+
+    fn sign_with_typ(&self, _claims: &JwtClaims, _typ: &str) -> anyhow::Result<String> {
+        Ok("test-token".to_string())
+    }
+
+    fn decode_signature_only(&self, _token: &str) -> anyhow::Result<TokenData<JwtClaims>> {
+        anyhow::bail!("test signer does not decode tokens")
+    }
+
+    fn decode_with_aud(
+        &self,
+        _token: &str,
+        _expected_audience: &str,
+    ) -> anyhow::Result<TokenData<JwtClaims>> {
+        anyhow::bail!("test signer does not decode tokens")
+    }
+
+    fn algorithm(&self) -> &'static str {
+        "HS256"
+    }
+}

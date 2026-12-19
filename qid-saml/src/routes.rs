@@ -1175,10 +1175,7 @@ fn artifact_error_soap(in_response_to: &str, issuer: &str, error_message: String
 
 #[cfg(test)]
 mod tests {
-    use qid_core::{
-        config::SamlServiceProviderConfig,
-        jwt::{JwtClaims, Signer, TokenData},
-    };
+    use qid_core::config::SamlServiceProviderConfig;
 
     fn sp_with_formats(formats: &[&str]) -> SamlServiceProviderConfig {
         SamlServiceProviderConfig {
@@ -1240,33 +1237,7 @@ mod tests {
         );
     }
 
-    pub(super) struct TestSigner;
-
-    impl Signer for TestSigner {
-        fn sign(&self, _claims: &JwtClaims) -> anyhow::Result<String> {
-            Ok("test-token".to_string())
-        }
-
-        fn sign_with_typ(&self, _claims: &JwtClaims, _typ: &str) -> anyhow::Result<String> {
-            Ok("test-token".to_string())
-        }
-
-        fn decode_signature_only(&self, _token: &str) -> anyhow::Result<TokenData<JwtClaims>> {
-            anyhow::bail!("test signer does not decode tokens")
-        }
-
-        fn decode_with_aud(
-            &self,
-            _token: &str,
-            _expected_audience: &str,
-        ) -> anyhow::Result<TokenData<JwtClaims>> {
-            anyhow::bail!("test signer does not decode tokens")
-        }
-
-        fn algorithm(&self) -> &'static str {
-            "HS256"
-        }
-    }
+    pub(super) use qid_core::test_helpers::TestSigner;
 }
 
 #[cfg(test)]

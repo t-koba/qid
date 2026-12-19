@@ -856,6 +856,19 @@ pub mod redis_cache {
         }
     }
 
+    /// Decode one counter generation from the reservation script reply.
+    fn counter_generation(item: &Value) -> crate::error::QidResult<super::Ulid> {
+        let text = match item {
+            Value::BulkString(bytes) => std::str::from_utf8(bytes).ok(),
+            Value::SimpleString(text) => Some(text.as_str()),
+            _ => None,
+        };
+        text.and_then(|text| super::Ulid::from_string(text).ok())
+            .ok_or_else(|| crate::error::QidError::Internal {
+                message: "redis cache pair reservation returned an unexpected reply".to_string(),
+            })
+    }
+
     impl SharedCache for RedisCache {
         fn get(&self, key: &str) -> Option<Vec<u8>> {
             let mut conn = self.lock_ignoring_poison();
@@ -1054,67 +1067,21 @@ return {1, a_w, b_w}
                     message: format!("redis cache pair reservation failed: {e}"),
                 })?;
             match result {
-                Value::Array(items) => {
-                    match items.as_slice() {
-                        [Value::Int(0)] => Ok(None),
-                        [Value::Int(1), first, second] => {
-                            let first_text = match first {
-                            Value::BulkString(bytes) => std::str::from_utf8(bytes).map_err(|_| {
-                                crate::error::QidError::Internal {
-                                    message: "redis cache pair reservation returned an unexpected reply"
-                                        .to_string(),
-                                }
-                            })?,
-                            Value::SimpleString(text) => text.as_str(),
-                            _ => {
-                                return Err(crate::error::QidError::Internal {
-                                    message: "redis cache pair reservation returned an unexpected reply"
-                                        .to_string(),
-                                });
-                            }
-                        };
-                            let second_text = match second {
-                            Value::BulkString(bytes) => std::str::from_utf8(bytes).map_err(|_| {
-                                crate::error::QidError::Internal {
-                                    message: "redis cache pair reservation returned an unexpected reply"
-                                        .to_string(),
-                                }
-                            })?,
-                            Value::SimpleString(text) => text.as_str(),
-                            _ => {
-                                return Err(crate::error::QidError::Internal {
-                                    message: "redis cache pair reservation returned an unexpected reply"
-                                        .to_string(),
-                                });
-                            }
-                        };
-                            let first_generation =
-                                super::Ulid::from_string(first_text).map_err(|_| {
-                                    crate::error::QidError::Internal {
-                                    message:
-                                        "redis cache pair reservation returned an unexpected reply"
-                                            .to_string(),
-                                }
-                                })?;
-                            let second_generation =
-                                super::Ulid::from_string(second_text).map_err(|_| {
-                                    crate::error::QidError::Internal {
-                                    message:
-                                        "redis cache pair reservation returned an unexpected reply"
-                                            .to_string(),
-                                }
-                                })?;
-                            Ok(Some(super::CounterPairWindows {
-                                first_generation,
-                                second_generation,
-                            }))
-                        }
-                        _ => Err(crate::error::QidError::Internal {
-                            message: "redis cache pair reservation returned an unexpected reply"
-                                .to_string(),
-                        }),
+                Value::Array(items) => match items.as_slice() {
+                    [Value::Int(0)] => Ok(None),
+                    [Value::Int(1), first, second] => {
+                        let first_generation = counter_generation(first)?;
+                        let second_generation = counter_generation(second)?;
+                        Ok(Some(super::CounterPairWindows {
+                            first_generation,
+                            second_generation,
+                        }))
                     }
-                }
+                    _ => Err(crate::error::QidError::Internal {
+                        message: "redis cache pair reservation returned an unexpected reply"
+                            .to_string(),
+                    }),
+                },
                 _ => Err(crate::error::QidError::Internal {
                     message: "redis cache pair reservation returned an unexpected reply"
                         .to_string(),

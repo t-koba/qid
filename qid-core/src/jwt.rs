@@ -49,6 +49,18 @@ pub fn decode_jwt_json_part(part: &str) -> Result<serde_json::Value, JwtJsonErro
 /// unauthorized, as is a part that is not base64url-encoded JSON. Callers
 /// must verify the signature and every claim before trusting either value.
 pub fn parse_jwt_unverified(token: &str) -> QidResult<(serde_json::Value, serde_json::Value)> {
+    // The compact serialization is dot-concatenated base64url: only ASCII
+    // letters, digits, '-' and '_' between dots. Braces, quotes or whitespace
+    // would mean someone is handing a JSON serialization where a compact JWT
+    // is expected, so they are rejected before any segment is interpreted.
+    if !token
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    {
+        return Err(QidError::Unauthorized {
+            message: "invalid JWT format".to_string(),
+        });
+    }
     let parts: Vec<&str> = token.split('.').collect();
     if parts.len() != 3 {
         return Err(QidError::Unauthorized {
@@ -286,6 +298,30 @@ mod tests {
             ),
             "bad base64url must keep its own error category"
         );
+    }
+
+    #[test]
+    fn compact_jwt_parser_accepts_only_base64url_segments() {
+        let header = encoded(r#"{"alg":"ES256"}"#);
+        let payload = encoded(r#"{"sub":"a"}"#);
+        assert!(
+            parse_jwt_unverified(&format!("{header}.{payload}.signature")).is_ok(),
+            "a compact JWT made of base64url segments must parse"
+        );
+        for illegal in [
+            format!("{header}.{payload}.{{signature}}"),
+            format!("{header}.{payload}.\"signature\""),
+            format!("{header} {payload}.signature"),
+            format!("{header}.{payload}.signature="),
+        ] {
+            assert!(
+                matches!(
+                    parse_jwt_unverified(&illegal),
+                    Err(QidError::Unauthorized { .. })
+                ),
+                "a token with a non-base64url character must be rejected: {illegal}"
+            );
+        }
     }
 
     #[test]

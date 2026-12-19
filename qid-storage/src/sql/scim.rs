@@ -1172,15 +1172,6 @@ impl ScimRepository for SqlRepository {
         Ok(count.max(0) as usize)
     }
 
-    async fn update_scim_user(&self, user: &ScimUser) -> QidResult<()> {
-        self.mutate_scim_user(
-            &user.id,
-            Box::new(|_| Ok(ScimMutation::Replace(user.clone()))),
-        )
-        .await
-        .map(|_| ())
-    }
-
     async fn mutate_scim_user(
         &self,
         id: &str,
@@ -1313,15 +1304,6 @@ impl ScimRepository for SqlRepository {
             .await
             .map_err(storage_to_qid_error)?;
         Ok(row.map(Into::into))
-    }
-
-    async fn update_scim_group(&self, group: &ScimGroup) -> QidResult<()> {
-        self.mutate_scim_group(
-            &group.id,
-            Box::new(|_| Ok(ScimMutation::Replace(group.clone()))),
-        )
-        .await
-        .map(|_| ())
     }
 
     async fn mutate_scim_group(

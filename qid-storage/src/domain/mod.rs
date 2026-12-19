@@ -367,3 +367,12 @@ pub(crate) fn refresh_deadline(t: u64) -> QidResult<i64> {
         message: "invalid refresh deadline".into(),
     })
 }
+
+pub(crate) fn validate_iga_access_request_status(status: &str) -> QidResult<()> {
+    match status {
+        "auto_approved" | "approval_required" | "approved" | "rejected" => Ok(()),
+        _ => Err(qid_core::error::QidError::BadRequest {
+            message: "IGA access request status is not supported".to_string(),
+        }),
+    }
+}

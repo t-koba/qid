@@ -131,7 +131,7 @@ impl IgaRepository for SqlRepository {
         id: &str,
         status: &str,
     ) -> QidResult<()> {
-        validate_iga_access_request_status(status)?;
+        crate::domain::validate_iga_access_request_status(status)?;
         sqlx::query("UPDATE iga_access_requests SET status = $1 WHERE tenant_id = $2 AND id = $3")
             .bind(status)
             .bind(tenant_id)
@@ -640,14 +640,5 @@ impl IgaRepository for SqlRepository {
             .await
             .map_err(storage_to_qid_error)?;
         Ok(())
-    }
-}
-
-fn validate_iga_access_request_status(status: &str) -> QidResult<()> {
-    match status {
-        "auto_approved" | "approval_required" | "approved" | "rejected" => Ok(()),
-        _ => Err(qid_core::error::QidError::BadRequest {
-            message: "IGA access request status is not supported".to_string(),
-        }),
     }
 }

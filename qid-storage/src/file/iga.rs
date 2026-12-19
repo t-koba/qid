@@ -101,7 +101,7 @@ impl IgaRepository for FileRepository {
         id: &str,
         status: &str,
     ) -> QidResult<()> {
-        validate_iga_access_request_status(status)?;
+        crate::domain::validate_iga_access_request_status(status)?;
         let mut store = self.store.write().await;
         if let Some(request) = store.iga_access_requests.get_mut(id)
             && request.tenant_id == tenant_id
@@ -465,15 +465,6 @@ impl IgaRepository for FileRepository {
         }
         drop(store);
         self.save().await
-    }
-}
-
-fn validate_iga_access_request_status(status: &str) -> QidResult<()> {
-    match status {
-        "auto_approved" | "approval_required" | "approved" | "rejected" => Ok(()),
-        _ => Err(qid_core::error::QidError::BadRequest {
-            message: "IGA access request status is not supported".to_string(),
-        }),
     }
 }
 

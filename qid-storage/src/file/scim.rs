@@ -851,15 +851,6 @@ impl ScimRepository for FileRepository {
         Ok(self.store.read().await.scim_users.realm_count(&realm_id.0))
     }
 
-    async fn update_scim_user(&self, user: &ScimUser) -> QidResult<()> {
-        self.mutate_scim_user(
-            &user.id,
-            Box::new(|_| Ok(ScimMutation::Replace(user.clone()))),
-        )
-        .await
-        .map(|_| ())
-    }
-
     async fn mutate_scim_user(
         &self,
         id: &str,
@@ -978,15 +969,6 @@ impl ScimRepository for FileRepository {
 
     async fn get_scim_group(&self, id: &str) -> QidResult<Option<ScimGroup>> {
         Ok(self.map_get(|store| store.scim_groups.get(id)).await)
-    }
-
-    async fn update_scim_group(&self, group: &ScimGroup) -> QidResult<()> {
-        self.mutate_scim_group(
-            &group.id,
-            Box::new(|_| Ok(ScimMutation::Replace(group.clone()))),
-        )
-        .await
-        .map(|_| ())
     }
 
     async fn mutate_scim_group(

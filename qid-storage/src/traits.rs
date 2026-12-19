@@ -1125,7 +1125,14 @@ pub trait ScimRepository: Send + Sync + 'static {
     async fn count_scim_users(&self, realm_id: &RealmId) -> QidResult<usize> {
         Ok(self.list_scim_users(realm_id).await?.len())
     }
-    async fn update_scim_user(&self, user: &ScimUser) -> QidResult<()>;
+    async fn update_scim_user(&self, user: &ScimUser) -> QidResult<()> {
+        self.mutate_scim_user(
+            &user.id,
+            Box::new(|_| Ok(ScimMutation::Replace(user.clone()))),
+        )
+        .await
+        .map(|_| ())
+    }
     /// Delete only within the expected realm, or unrestricted when absent. Missing/mismatched rows return None.
     async fn delete_scim_user(&self, id: &str, realm: Option<&str>) -> QidResult<Option<ScimUser>> {
         self.mutate_scim_user(
@@ -1192,7 +1199,14 @@ pub trait ScimRepository: Send + Sync + 'static {
         Ok(self.list_scim_groups(realm_id).await?.len())
     }
     async fn get_scim_group(&self, id: &str) -> QidResult<Option<ScimGroup>>;
-    async fn update_scim_group(&self, group: &ScimGroup) -> QidResult<()>;
+    async fn update_scim_group(&self, group: &ScimGroup) -> QidResult<()> {
+        self.mutate_scim_group(
+            &group.id,
+            Box::new(|_| Ok(ScimMutation::Replace(group.clone()))),
+        )
+        .await
+        .map(|_| ())
+    }
     /// Delete only within the expected realm, or unrestricted when absent. Missing/mismatched rows return None.
     async fn delete_scim_group(
         &self,

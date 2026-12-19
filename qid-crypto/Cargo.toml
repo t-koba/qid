@@ -40,12 +40,10 @@ data-encoding = { workspace = true }
 hex = { workspace = true }
 getrandom = { version = "0.4", features = ["sys_rng"] }
 rsa = { workspace = true }
-thiserror = { workspace = true }
 tokio = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
-insta = { workspace = true }
 proptest = { workspace = true }
 
 [lints]

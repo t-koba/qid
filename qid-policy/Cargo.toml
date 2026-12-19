@@ -19,10 +19,8 @@ qid-core = { workspace = true }
 metrics = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-tracing = { workspace = true }
 
 [dev-dependencies]
-insta = { workspace = true }
 tokio = { workspace = true, features = ["rt", "macros"] }
 
 [lints]

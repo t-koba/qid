@@ -30,7 +30,6 @@ opentelemetry = { version = "0.28", optional = true, default-features = false, f
 opentelemetry_sdk = { version = "0.28", optional = true, default-features = false, features = ["trace", "rt-tokio", "experimental_trace_batch_span_processor_with_async_runtime"] }
 opentelemetry-otlp = { version = "0.28", optional = true, default-features = false, features = ["trace", "grpc-tonic", "tls-roots"] }
 qid-core = { workspace = true }
-rand = { workspace = true }
 rsa = { workspace = true, features = ["pkcs1v15"] }
 serde = { workspace = true }
 serde_json = { workspace = true }

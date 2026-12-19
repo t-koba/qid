@@ -1362,17 +1362,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "console"
-version = "0.16.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e96a4956774c13c126a8b5af4daa79384f4d826534c95a02d76afb39e2ab64e3"
-dependencies = [
- "encode_unicode",
- "libc",
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "const-oid"
 version = "0.9.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1894,12 +1883,6 @@ name = "email_address"
 version = "0.2.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e079f19b08ca6239f47f8ba8509c11cf3ea30095831f7fed61441475edd8c449"
-
-[[package]]
-name = "encode_unicode"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "34aa73646ffb006b8f5147f3dc182bd4bcb190227ce861fc4a4844bf8e3cb2c0"
 
 [[package]]
 name = "encoding_rs"
@@ -2786,19 +2769,6 @@ checksum = "4250ce6452e92010fdf7268ccc5d14faa80bb12fc741938534c58f16804e03c7"
 dependencies = [
  "block-padding",
  "hybrid-array",
-]
-
-[[package]]
-name = "insta"
-version = "1.48.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "86f0f8fee8c926415c58d6ae43a08523a26faccb2323f5e6b644fe7dd4ef6b82"
-dependencies = [
- "console",
- "once_cell",
- "serde",
- "similar",
- "tempfile",
 ]
 
 [[package]]
@@ -4070,8 +4040,6 @@ dependencies = [
  "base64 0.22.1",
  "figment",
  "hmac 0.12.1",
- "idna",
- "insta",
  "jsonwebtoken 9.3.1",
  "lru",
  "mime",
@@ -4093,7 +4061,6 @@ dependencies = [
  "tokio",
  "tracing",
  "ulid",
- "unicode-normalization",
  "url",
  "x509-parser 0.17.0",
  "zeroize",
@@ -4117,7 +4084,6 @@ dependencies = [
  "hex",
  "hkdf 0.12.4",
  "hmac 0.12.1",
- "insta",
  "jsonwebtoken 9.3.1",
  "p256",
  "pbkdf2 0.12.2",
@@ -4130,7 +4096,6 @@ dependencies = [
  "serde_json",
  "sha1 0.10.7",
  "sha2 0.10.9",
- "thiserror 1.0.69",
  "tokio",
  "zeroize",
 ]
@@ -4178,7 +4143,6 @@ dependencies = [
  "qid-crypto",
  "qid-http",
  "qid-storage",
- "reqwest 0.12.28",
  "serde",
  "serde_json",
  "tokio",
@@ -4194,8 +4158,6 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.22.1",
- "bergshamra-dsig",
- "bergshamra-keys",
  "http-body-util",
  "jsonwebtoken 9.3.1",
  "krb5",
@@ -4302,12 +4264,9 @@ name = "qid-network"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
- "base64 0.22.1",
  "der 0.7.10",
- "hkdf 0.12.4",
  "hmac 0.12.1",
  "md-5 0.10.6",
- "p256",
  "qid-core",
  "quinn",
  "rcgen",
@@ -4334,8 +4293,6 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.22.1",
- "bergshamra-dsig",
- "bergshamra-keys",
  "hmac 0.12.1",
  "http-body-util",
  "metrics",
@@ -4396,7 +4353,6 @@ dependencies = [
  "opentelemetry-proto",
  "opentelemetry_sdk",
  "qid-core",
- "rand 0.8.8",
  "rsa",
  "serde",
  "serde_json",
@@ -4419,7 +4375,6 @@ dependencies = [
  "base64 0.22.1",
  "ciborium",
  "ed25519-dalek",
- "hmac 0.12.1",
  "http-body-util",
  "jsonwebtoken 9.3.1",
  "metrics",
@@ -4436,7 +4391,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "thiserror 1.0.69",
  "tokio",
  "tower 0.5.3",
  "tracing",
@@ -4461,13 +4415,11 @@ name = "qid-policy"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "insta",
  "metrics",
  "qid-core",
  "serde",
  "serde_json",
  "tokio",
- "tracing",
 ]
 
 [[package]]
@@ -4477,7 +4429,6 @@ dependencies = [
  "anyhow",
  "async-trait",
  "axum",
- "jsonwebtoken 9.3.1",
  "metrics",
  "qid-core",
  "qid-crypto",
@@ -4493,7 +4444,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "thiserror 1.0.69",
  "tokio",
  "tower 0.5.3",
  "tracing",
@@ -4544,7 +4494,6 @@ dependencies = [
  "axum",
  "qid-core",
  "qid-crypto",
- "qid-http",
  "qid-storage",
  "serde",
  "serde_json",
@@ -4808,7 +4757,6 @@ dependencies = [
  "qid-policy",
  "qid-risk",
  "qid-storage",
- "serde",
  "serde_json",
  "sqlx",
  "tokio",
@@ -4862,7 +4810,6 @@ dependencies = [
  "ring",
  "rustls",
  "rustls-pki-types",
- "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
@@ -5866,12 +5813,6 @@ name = "simdutf8"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
-
-[[package]]
-name = "similar"
-version = "2.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bbbb5d9659141646ae647b42fe094daf6c6192d1620870b449d9557f748b2daa"
 
 [[package]]
 name = "simple_asn1"

@@ -1,22 +1,7 @@
 use super::super::persistence_tests::{TestFile, fail_after_rename, pause_next_write};
 use super::*;
+use crate::test_support::{delivery, session, token_family};
 use std::time::Duration;
-
-fn session(id: &str, realm_id: &str) -> Session {
-    Session {
-        id: id.into(),
-        realm_id: realm_id.into(),
-        user_id: "user-1".into(),
-        auth_time: 10,
-        acr: None,
-        amr: Vec::new(),
-        idle_expires_at: 1_000,
-        absolute_expires_at: 1_000,
-        revoked: false,
-        created_at: 10,
-        cnf: None,
-    }
-}
 
 async fn create_session_family_owner(repo: &FileRepository, session_id: &str) {
     repo.create_realm(
@@ -49,55 +34,6 @@ async fn create_session_family_owner(repo: &FileRepository, session_id: &str) {
     repo.create_session(&session(session_id, "realm-1"))
         .await
         .unwrap();
-}
-
-fn token_family(id: &str, session_id: &str) -> qid_core::models::TokenFamily {
-    qid_core::models::TokenFamily {
-        id: id.into(),
-        user_id: "user-1".into(),
-        client_id: "client-registration-1".into(),
-        client_registration_id: Some("registration-1".into()),
-        realm_id: "realm-1".into(),
-        current_refresh_hash: format!("refresh-{id}"),
-        scopes: vec!["openid".into()],
-        auth_time: Some(10),
-        acr: None,
-        amr: vec!["pwd".into()],
-        audience: Vec::new(),
-        resource: Vec::new(),
-        authorization_details: None,
-        sender_constraint: None,
-        issued_at: 100,
-        refresh_expires_at: Some(200),
-        session_id: Some(session_id.into()),
-        pairwise_subject: Some("pairwise-user-1".into()),
-        revoked: false,
-        userinfo_verified_claims: None,
-    }
-}
-
-fn delivery(
-    id: &str,
-    session_id: &str,
-    registration_id: &str,
-    expires_at: u64,
-) -> OidcLogoutDeliveryRecord {
-    OidcLogoutDeliveryRecord {
-        id: id.into(),
-        realm_id: "realm-1".into(),
-        session_id: session_id.into(),
-        client_registration_id: registration_id.into(),
-        client_id: format!("client-{registration_id}"),
-        callback_uri: format!("https://{registration_id}.example/logout"),
-        issuer: "https://issuer.example".into(),
-        jti: format!("jti-{id}"),
-        issued_at: 100,
-        expires_at,
-        available_at: 100,
-        attempts: 0,
-        lease_until: None,
-        lease_token: None,
-    }
 }
 
 #[tokio::test]

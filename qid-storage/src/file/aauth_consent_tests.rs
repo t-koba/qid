@@ -1,5 +1,6 @@
 use super::*;
 use crate::AnyRepository;
+use crate::test_support::account;
 use qid_core::aauth::{
     PersonTokenConsentDecision, PersonTokenConsentDecisionOutcome, PersonTokenInteraction,
     PersonTokenInteractionStatus, consent_grant_expiry,
@@ -9,19 +10,6 @@ use sqlx::Connection;
 const ISSUER: &str = "https://ps.example.com";
 const RESOURCE: &str = "https://api.example.com";
 const OTHER_RESOURCE: &str = "https://other.example.com";
-
-fn account(id: &str, realm: &str) -> User {
-    User {
-        id: id.into(),
-        realm_id: realm.into(),
-        email: None,
-        email_verified: false,
-        display_name: None,
-        failed_login_attempts: 0,
-        locked_until: None,
-        org: None,
-    }
-}
 
 fn enrollment_for(user: &str) -> qid_core::aauth::AgentEnrollment {
     qid_core::aauth::AgentEnrollment {

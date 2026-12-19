@@ -1,23 +1,11 @@
 use super::*;
 use crate::AnyRepository;
+use crate::test_support::account;
 use qid_core::aauth::AgentEnrollment;
 use sqlx::Connection;
 
 const ISSUER: &str = "https://ps.example.com";
 const OTHER_ISSUER: &str = "https://other.example.com";
-
-fn account(id: &str, realm: &str) -> User {
-    User {
-        id: id.into(),
-        realm_id: realm.into(),
-        email: None,
-        email_verified: false,
-        display_name: None,
-        failed_login_attempts: 0,
-        locked_until: None,
-        org: None,
-    }
-}
 
 fn enrollment() -> AgentEnrollment {
     AgentEnrollment {

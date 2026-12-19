@@ -25,6 +25,8 @@ mod push_tests;
 mod saml;
 mod scim_filter;
 mod sql;
+#[cfg(test)]
+mod test_support;
 pub mod traits;
 
 pub use file::{FileFlushMode, FileRepository, migrate_legacy_file_store};

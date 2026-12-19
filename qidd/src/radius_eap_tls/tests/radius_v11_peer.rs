@@ -25,6 +25,7 @@ use tokio::{
     time::{sleep, timeout},
 };
 
+use super::support::write_identity;
 use super::*;
 
 const UDP_SECRET: &str = "radius-v11-peer-udp-test";
@@ -249,12 +250,6 @@ fn assert_cold_start_proxy_state_mismatch(log: &str) -> anyhow::Result<()> {
         token > u8::MAX as u32 && token != request_id,
         "cold-start request ID ({request_id}) should differ from negotiated response Token ({token:#010x})"
     );
-    Ok(())
-}
-
-fn write_identity(dir: &Path, name: &str, Identity(cert, key): &Identity) -> anyhow::Result<()> {
-    fs::write(dir.join(format!("{name}.pem")), cert.pem())?;
-    fs::write(dir.join(format!("{name}-key.pem")), key.serialize_pem())?;
     Ok(())
 }
 

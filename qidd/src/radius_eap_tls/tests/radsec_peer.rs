@@ -11,6 +11,7 @@ use tokio::{
 };
 use tokio_rustls::{TlsAcceptor, TlsConnector, server::TlsStream};
 
+use super::support::write_identity;
 use super::*;
 
 const UDP_SECRET: &str = "radsec-peer-udp-test";
@@ -127,12 +128,6 @@ async fn independent_radsec_peer() -> anyhow::Result<()> {
     );
     println!("unpinned outer leaf: qidd refused the leaf after mutual TLS, before RADIUS");
     crate::stop_network_aaa_listeners(listeners).await;
-    Ok(())
-}
-
-fn write_identity(dir: &Path, name: &str, Identity(cert, key): &Identity) -> anyhow::Result<()> {
-    fs::write(dir.join(format!("{name}.pem")), cert.pem())?;
-    fs::write(dir.join(format!("{name}-key.pem")), key.serialize_pem())?;
     Ok(())
 }
 

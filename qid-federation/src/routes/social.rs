@@ -308,6 +308,37 @@ mod tests {
 
     use super::super::transaction::test_support as tx_test;
 
+    /// A completed login through `corp-social` links only that provider's
+    /// identity and records the login audit events.
+    async fn assert_single_corp_login(fixture: &tx_test::Fixture, realm: &RealmId) {
+        assert_eq!(fixture.repo.list_users(realm).await.unwrap().len(), 1);
+        assert!(
+            fixture
+                .repo
+                .get_ciam_identity_link_by_external_subject(realm, "corp-social", "user-123")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            fixture
+                .repo
+                .get_ciam_identity_link_by_external_subject(realm, "other-social", "user-123")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            fixture
+                .repo
+                .list_audit_events(Some(realm), 100)
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
     /// Drive a callback URL path through the production federation router so
     /// URL parsing and route matching are exercised, not bypassed.
     async fn callback_via_router(
@@ -618,32 +649,7 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["provider"], "corp-social");
-        assert_eq!(fixture.repo.list_users(&realm).await.unwrap().len(), 1);
-        assert!(
-            fixture
-                .repo
-                .get_ciam_identity_link_by_external_subject(&realm, "corp-social", "user-123")
-                .await
-                .unwrap()
-                .is_some()
-        );
-        assert!(
-            fixture
-                .repo
-                .get_ciam_identity_link_by_external_subject(&realm, "other-social", "user-123")
-                .await
-                .unwrap()
-                .is_none()
-        );
-        assert_eq!(
-            fixture
-                .repo
-                .list_audit_events(Some(&realm), 100)
-                .await
-                .unwrap()
-                .len(),
-            2
-        );
+        assert_single_corp_login(&fixture, &realm).await;
 
         server.abort();
     }
@@ -959,32 +965,7 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["provider"], "corp-social");
-        assert_eq!(fixture.repo.list_users(&realm).await.unwrap().len(), 1);
-        assert!(
-            fixture
-                .repo
-                .get_ciam_identity_link_by_external_subject(&realm, "corp-social", "user-123")
-                .await
-                .unwrap()
-                .is_some()
-        );
-        assert!(
-            fixture
-                .repo
-                .get_ciam_identity_link_by_external_subject(&realm, "other-social", "user-123")
-                .await
-                .unwrap()
-                .is_none()
-        );
-        assert_eq!(
-            fixture
-                .repo
-                .list_audit_events(Some(&realm), 100)
-                .await
-                .unwrap()
-                .len(),
-            2
-        );
+        assert_single_corp_login(&fixture, &realm).await;
 
         server.abort();
     }

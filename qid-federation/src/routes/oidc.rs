@@ -497,6 +497,7 @@ async fn oidc_inbound_callback_inner<R: Repository>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::callback_headers;
     use axum::{
         Router,
         extract::State as AxumState,
@@ -769,14 +770,6 @@ mod tests {
         tx_test::assert_no_identity_effects(&fixture, "corp-oidc").await;
 
         server.abort();
-    }
-
-    fn callback_headers(cookie: Option<&str>) -> HeaderMap {
-        let mut headers = HeaderMap::new();
-        if let Some(cookie) = cookie {
-            headers.insert(header::COOKIE, cookie.parse().unwrap());
-        }
-        headers
     }
 
     /// Retarget shared fixtures at specific inbound provider kinds without

@@ -1418,3 +1418,6 @@ fn coded_error_parts(error: &QidError) -> (&str, &str) {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod test_support;

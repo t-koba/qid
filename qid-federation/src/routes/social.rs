@@ -300,7 +300,7 @@ async fn social_login_callback_inner<R: Repository>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::http::{HeaderMap, header};
+    use crate::test_support::callback_headers;
     use http_body_util::BodyExt;
     use qid_core::tenant::RealmId;
     use serde_json::Value;
@@ -340,14 +340,6 @@ mod tests {
             .expect("body")
             .to_bytes();
         (status, serde_json::from_slice(&body).expect("json body"))
-    }
-
-    fn callback_headers(cookie: Option<&str>) -> HeaderMap {
-        let mut headers = HeaderMap::new();
-        if let Some(cookie) = cookie {
-            headers.insert(header::COOKIE, cookie.parse().unwrap());
-        }
-        headers
     }
 
     async fn callback(

@@ -5,7 +5,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use qid_core::oauth::is_supported_grant_type;
+use qid_core::oauth::{bearer_token, is_supported_grant_type};
 use qid_core::web::JsonObject;
 use qid_core::{
     error::{QidError, QidResult},
@@ -842,14 +842,9 @@ async fn authenticate_dcr_management_client<R: Repository>(
 }
 
 fn extract_bearer_token(headers: &HeaderMap) -> QidResult<Option<&str>> {
-    let Some(value) = qid_http::sole_header_value(headers, &axum::http::header::AUTHORIZATION)
-        .map_err(|_| QidError::Unauthorized {
-            message: "ambiguous Authorization header".to_string(),
-        })?
-    else {
-        return Ok(None);
-    };
-    Ok(super::bearer_token_from_value(value).ok())
+    bearer_token(headers).map_err(|_| QidError::Unauthorized {
+        message: "ambiguous Authorization header".to_string(),
+    })
 }
 
 fn validate_dcr_registration_access_token<R: Repository>(

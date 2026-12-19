@@ -11,7 +11,7 @@ use qid_core::{
     error::{ErrorCode, QidError, QidResult},
     jwt::{Audience, JwtClaims},
     models::{Client, ClientType, TokenFormat},
-    oauth::require_sender_constraint,
+    oauth::{BearerCredentialError, bearer_credential, require_sender_constraint},
     state::SharedState,
 };
 use qid_http::ratelimit::{RateLimitConfig, RateLimiter};
@@ -163,24 +163,13 @@ pub fn extract_bearer_token(headers: &HeaderMap) -> QidResult<&str> {
 /// Shared by required Bearer intake and optional initial-access-token intake
 /// so both reject malformed credentials identically.
 pub fn bearer_token_from_value(value: &str) -> QidResult<&str> {
-    let value = value.trim();
-    let Some((scheme, token)) = value.split_once(' ') else {
-        return Err(QidError::Unauthorized {
-            message: "Authorization header must use the Bearer scheme".to_string(),
-        });
-    };
-    if !scheme.eq_ignore_ascii_case("Bearer") {
-        return Err(QidError::Unauthorized {
-            message: "Authorization header must use the Bearer scheme".to_string(),
-        });
-    }
-    let token = token.trim();
-    if token.is_empty() || token.contains(' ') {
-        return Err(QidError::Unauthorized {
-            message: "Bearer access token is malformed".to_string(),
-        });
-    }
-    Ok(token)
+    bearer_credential(value).map_err(|error| QidError::Unauthorized {
+        message: match error {
+            BearerCredentialError::Scheme => "Authorization header must use the Bearer scheme",
+            BearerCredentialError::Malformed => "Bearer access token is malformed",
+        }
+        .to_string(),
+    })
 }
 
 fn accepts_introspection_jwt(headers: &HeaderMap) -> bool {

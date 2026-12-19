@@ -9,9 +9,13 @@ use crate::{
     models::Client,
     web::sole_header_value,
 };
-use axum::http::{HeaderMap, header};
+use axum::http::{
+    HeaderMap,
+    header::{self, AsHeaderName},
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+use std::fmt::Display;
 
 /// Supported OAuth/OIDC authorization parameters, shared by the authorization
 /// endpoint and PAR intake/storage.
@@ -163,20 +167,50 @@ pub fn is_loopback_host(host: Option<url::Host<&str>>) -> bool {
     }
 }
 
-/// Extract a single well-formed `Bearer` token from the Authorization header.
-pub fn bearer_token(headers: &HeaderMap) -> QidResult<Option<&str>> {
-    let Some(value) = sole_header_value(headers, &header::AUTHORIZATION)? else {
-        return Ok(None);
-    };
+/// Why one header field value is not a usable `Bearer` credential.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BearerCredentialError {
+    /// The value does not begin with the `Bearer` scheme (case-insensitive).
+    Scheme,
+    /// The token is empty or contains embedded spaces.
+    Malformed,
+}
+
+/// Parse one header field value as a `Bearer` credential.
+///
+/// This owns the credential syntax only: callers keep their own policy for a
+/// missing, ambiguous or malformed header, either ignoring it or failing with
+/// their own error contract.
+pub fn bearer_credential(value: &str) -> Result<&str, BearerCredentialError> {
     let value = value.trim();
     let Some((scheme, token)) = value.split_once(' ') else {
-        return Ok(None);
+        return Err(BearerCredentialError::Scheme);
     };
     if !scheme.eq_ignore_ascii_case("Bearer") {
-        return Ok(None);
+        return Err(BearerCredentialError::Scheme);
     }
     let token = token.trim();
-    Ok((!token.is_empty() && !token.contains(' ')).then_some(token))
+    if token.is_empty() || token.contains(' ') {
+        return Err(BearerCredentialError::Malformed);
+    }
+    Ok(token)
+}
+
+/// Extract the sole value of `name` and parse it as a `Bearer` credential,
+/// treating a malformed value as absent.
+pub fn bearer_token_from(
+    headers: &HeaderMap,
+    name: impl AsHeaderName + Display + Copy,
+) -> QidResult<Option<&str>> {
+    let Some(value) = sole_header_value(headers, name)? else {
+        return Ok(None);
+    };
+    Ok(bearer_credential(value).ok())
+}
+
+/// Extract a single well-formed `Bearer` token from the Authorization header.
+pub fn bearer_token(headers: &HeaderMap) -> QidResult<Option<&str>> {
+    bearer_token_from(headers, &header::AUTHORIZATION)
 }
 
 /// Validate OAuth Rich Authorization Requests authorization details.
@@ -545,12 +579,14 @@ fn validate_scopes_per_target(
 #[cfg(test)]
 mod tests {
     use super::{
-        RedirectUriError, client_registration_matches, reject_sender_constrained_bearer_token,
+        BearerCredentialError, RedirectUriError, bearer_credential, bearer_token_from,
+        client_registration_matches, reject_sender_constrained_bearer_token,
         validate_authorization_details, validate_redirect_uri,
     };
     use crate::config::{
         OAuthProtocolConfig, OAuthResourceServerConfig, ProtocolConfig, RealmConfig,
     };
+    use axum::http::{HeaderMap, HeaderValue};
 
     #[test]
     fn validates_authorization_details_shape() {
@@ -568,6 +604,35 @@ mod tests {
             validate_authorization_details(&serde_json::json!([{ "actions": ["read"] }])).is_err()
         );
         assert!(validate_authorization_details(&serde_json::json!([{ "type": " " }])).is_err());
+    }
+
+    #[test]
+    fn bearer_credential_owns_token_syntax_and_named_header_intake() {
+        assert_eq!(bearer_credential("Bearer token"), Ok("token"));
+        assert_eq!(bearer_credential(" bearer   token "), Ok("token"));
+        assert_eq!(
+            bearer_credential("Basic token"),
+            Err(BearerCredentialError::Scheme)
+        );
+        assert_eq!(
+            bearer_credential("Bearer"),
+            Err(BearerCredentialError::Scheme)
+        );
+        assert_eq!(
+            bearer_credential("Bearer   "),
+            Err(BearerCredentialError::Scheme)
+        );
+        assert_eq!(
+            bearer_credential("Bearer a b"),
+            Err(BearerCredentialError::Malformed)
+        );
+
+        let mut headers = HeaderMap::new();
+        assert_eq!(bearer_token_from(&headers, "x-test").unwrap(), None);
+        headers.insert("x-test", HeaderValue::from_static("Bearer one"));
+        assert_eq!(bearer_token_from(&headers, "x-test").unwrap(), Some("one"));
+        headers.append("x-test", HeaderValue::from_static("Bearer two"));
+        assert!(bearer_token_from(&headers, "x-test").is_err());
     }
 
     #[test]

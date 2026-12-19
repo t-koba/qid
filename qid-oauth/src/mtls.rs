@@ -57,7 +57,7 @@ pub fn extract_mtls_x5t_s256<R: Repository>(
         return Ok(None);
     }
 
-    let token = bearer_token_from_header(headers, MTLS_ADAPTER_AUTHORIZATION_HEADER)
+    let token = qid_core::oauth::bearer_token_from(headers, MTLS_ADAPTER_AUTHORIZATION_HEADER)
         .map_err(|_| QidError::Unauthorized {
             message: "ambiguous PEP mTLS metadata adapter authorization".to_string(),
         })?
@@ -117,21 +117,4 @@ fn authenticated_native_thumbprint<R: Repository>(
             message: "invalid native mTLS peer metadata".to_string(),
         }),
     }
-}
-
-fn bearer_token_from_header<'a>(
-    headers: &'a HeaderMap,
-    name: &'static str,
-) -> QidResult<Option<&'a str>> {
-    let Some(value) = qid_http::sole_header_value(headers, name)? else {
-        return Ok(None);
-    };
-    let Some((scheme, token)) = value.trim().split_once(' ') else {
-        return Ok(None);
-    };
-    if !scheme.eq_ignore_ascii_case("Bearer") {
-        return Ok(None);
-    }
-    let token = token.trim();
-    Ok((!token.is_empty() && !token.contains(' ')).then_some(token))
 }

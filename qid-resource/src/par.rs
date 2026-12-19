@@ -14,7 +14,7 @@ use qid_core::web::{
 use qid_core::{
     QidError,
     jwt::parse_jwt_unverified,
-    oauth::AuthorizeRequest,
+    oauth::{AuthorizeRequest, bearer_token_from},
     state::SharedState,
     tenant::RealmId,
     util::{decode_basic_credential_component, decode_form_component},
@@ -517,13 +517,12 @@ fn extract_par_mtls_x5t_s256<R: Repository>(
     headers: &HeaderMap,
     state: &SharedState<R>,
 ) -> qid_core::error::QidResult<Option<String>> {
-    let token = bearer_header(
-        headers,
-        &header::HeaderName::from_static("x-qid-pep-adapter-authorization"),
-    )?
-    .ok_or_else(|| QidError::Unauthorized {
-        message: "PAR mTLS requires authenticated PEP mTLS metadata".to_string(),
-    })?;
+    let token =
+        bearer_token_from(headers, "x-qid-pep-adapter-authorization")?.ok_or_else(|| {
+            QidError::Unauthorized {
+                message: "PAR mTLS requires authenticated PEP mTLS metadata".to_string(),
+            }
+        })?;
     let authenticated_thumbprint = qid_core::oauth::pep_mtls_adapter_thumbprint(
         token,
         state.signer.as_ref(),
@@ -546,23 +545,6 @@ fn extract_par_mtls_x5t_s256<R: Repository>(
         });
     }
     Ok(Some(x5t_s256.to_string()))
-}
-
-fn bearer_header<'a>(
-    headers: &'a HeaderMap,
-    name: &header::HeaderName,
-) -> qid_core::error::QidResult<Option<&'a str>> {
-    let Some(value) = qid_http::sole_header_value(headers, name)? else {
-        return Ok(None);
-    };
-    let Some((scheme, token)) = value.trim().split_once(' ') else {
-        return Ok(None);
-    };
-    if !scheme.eq_ignore_ascii_case("Bearer") {
-        return Ok(None);
-    }
-    let token = token.trim();
-    Ok((!token.is_empty() && !token.contains(' ')).then_some(token))
 }
 
 fn verify_par_mtls_thumbprint(

@@ -304,6 +304,51 @@ curl -fsS http://127.0.0.1:8443/jwks
 curl -fsS http://127.0.0.1:8443/realms/dev/.well-known/openid-configuration
 ```
 
+Log in through the authorization code flow. Register a client with a redirect
+URI first; file storage admits one process, so run this while qidd is stopped.
+The generated dev realm configures a resource server, so token requests name
+one:
+
+```sh
+cargo run --bin qidc -- --config target/qid-dev/qid.yaml client create \
+  --realm dev --client-id login-demo --secret login-demo-secret \
+  --redirect-uri http://127.0.0.1:9999/callback --client-type confidential
+
+# Password login for a seeded user (the password is in users.seed.json). The
+# CSRF check compares Origin with the host actually served and the public
+# scheme, not with server.public_base_url.
+curl -c /tmp/qid.jar -H 'content-type: application/json' \
+  -H 'origin: https://127.0.0.1:8443' \
+  -d '{"email":"alice@example.com","password":"<seed password>"}' \
+  http://127.0.0.1:8443/api/v1/dev/auth/password
+
+# Authorize with PKCE; the printed redirect URL carries the code.
+verifier=$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=')
+challenge=$(printf %s "$verifier" | openssl dgst -sha256 -binary | openssl base64 | tr '+/' '-_' | tr -d '=')
+curl -b /tmp/qid.jar -G -o /dev/null -w '%{redirect_url}\n' \
+  --data-urlencode client_id=login-demo \
+  --data-urlencode redirect_uri=http://127.0.0.1:9999/callback \
+  --data-urlencode response_type=code \
+  --data-urlencode scope=api \
+  --data-urlencode resource=urn:qid:pep:qpx:edge/dev-egress \
+  --data-urlencode code_challenge="$challenge" \
+  --data-urlencode code_challenge_method=S256 \
+  http://127.0.0.1:8443/oauth2/authorize
+
+# Exchange the code; the client authenticates with client_secret_basic.
+curl -u login-demo:login-demo-secret \
+  -H 'content-type: application/x-www-form-urlencoded' \
+  -d grant_type=authorization_code -d code=<code> \
+  -d redirect_uri=http://127.0.0.1:9999/callback \
+  -d code_verifier="$verifier" \
+  -d resource=urn:qid:pep:qpx:edge/dev-egress \
+  http://127.0.0.1:8443/oauth2/token
+```
+
+The dev resource server lists only the `api` scope. A request that also asks
+for `openid` (to receive an ID token) needs `openid` added to that server's
+`scopes` in the generated `qid.yaml`.
+
 ## Sister-Product Smoke
 
 ```sh

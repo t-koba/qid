@@ -293,7 +293,6 @@ mod otlp {
         common::v1::any_value::Value,
     };
     use std::{
-        io::Write,
         sync::{Arc, Mutex},
         time::Duration,
     };

@@ -9,6 +9,10 @@
 //! refused proof never reaches verification, the step claim, enrolment
 //! activation or session creation.
 
+#[path = "support/test_signer.rs"]
+mod test_signer;
+use test_signer::TestSigner;
+
 use anyhow::Context;
 use axum::{
     Router,
@@ -25,41 +29,6 @@ use qid_storage::{FileRepository, prelude::*};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use tower::ServiceExt;
-
-struct TestSigner;
-
-impl qid_core::jwt::Signer for TestSigner {
-    fn sign(&self, _claims: &qid_core::jwt::JwtClaims) -> anyhow::Result<String> {
-        Ok("test-token".to_string())
-    }
-
-    fn sign_with_typ(
-        &self,
-        _claims: &qid_core::jwt::JwtClaims,
-        _typ: &str,
-    ) -> anyhow::Result<String> {
-        Ok("test-token".to_string())
-    }
-
-    fn decode_signature_only(
-        &self,
-        _token: &str,
-    ) -> anyhow::Result<qid_core::jwt::TokenData<qid_core::jwt::JwtClaims>> {
-        anyhow::bail!("test signer does not decode tokens")
-    }
-
-    fn decode_with_aud(
-        &self,
-        _token: &str,
-        _aud: &str,
-    ) -> anyhow::Result<qid_core::jwt::TokenData<qid_core::jwt::JwtClaims>> {
-        anyhow::bail!("test signer does not decode tokens")
-    }
-
-    fn algorithm(&self) -> &'static str {
-        "HS256"
-    }
-}
 
 async fn setup(
     max_failed_attempts: u32,

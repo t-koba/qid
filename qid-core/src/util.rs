@@ -289,6 +289,30 @@ pub fn constant_time_eq<T: AsRef<[u8]>, U: AsRef<[u8]>>(left: T, right: U) -> bo
     left.as_ref().ct_eq(right.as_ref()).into()
 }
 
+/// Escape the characters that carry meaning in HTML text and in
+/// double-quoted attribute values.
+pub fn html_escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+#[cfg(test)]
+mod html_escape_tests {
+    use super::html_escape;
+
+    #[test]
+    fn escapes_html_metacharacters() {
+        assert_eq!(
+            html_escape("<a href=\"x&y\">"),
+            "&lt;a href=&quot;x&amp;y&quot;&gt;"
+        );
+        assert_eq!(html_escape("plain"), "plain");
+    }
+}
+
 #[cfg(test)]
 mod hex_tests {
     use super::{hex_encode_lower, sha256_hex};

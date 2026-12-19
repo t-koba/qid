@@ -1,4 +1,5 @@
 use super::*;
+use qid_core::util::html_escape;
 
 // ---------------------------------------------------------------------------
 // Browser consent pages (step 5b user interaction on the Person Server host).
@@ -73,14 +74,6 @@ fn html_response(status: StatusCode, page: String) -> Response {
         HeaderValue::from_static("text/html; charset=utf-8"),
     );
     (status, headers, page).into_response()
-}
-
-fn html_escape(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
 }
 
 /// Generic error page mirroring the JSON problem body: the machine `error`

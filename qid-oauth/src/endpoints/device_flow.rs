@@ -10,6 +10,7 @@ use qid_core::{
     models::{Client, ClientType, DeviceAuthorizationGrant},
     state::SharedState,
     tenant::RealmId,
+    util::html_escape,
 };
 use qid_storage::prelude::*;
 use rand::RngCore;
@@ -308,14 +309,6 @@ pub async fn device_verification_page<R: Repository>(
         None => verification_code_entry_page(&state.paths.device_verification),
     };
     ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], page).into_response()
-}
-
-fn html_escape(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
 }
 
 fn verification_code_entry_page(verification_path: &str) -> String {

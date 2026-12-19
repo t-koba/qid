@@ -7,7 +7,9 @@ use crate::{
     error::{QidError, QidResult},
     jwt::JwtClaims,
     models::Client,
+    web::sole_header_value,
 };
+use axum::http::{HeaderMap, header};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -151,13 +153,30 @@ pub fn validate_redirect_uri_url(redirect_uri: &str) -> Result<url::Url, Redirec
     Err(RedirectUriError::InsecureScheme)
 }
 
-fn is_loopback_host(host: Option<url::Host<&str>>) -> bool {
+/// Whether a URL host is a loopback address (`localhost`, `127.0.0.0/8`, `::1`).
+pub fn is_loopback_host(host: Option<url::Host<&str>>) -> bool {
     match host {
         Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
         Some(url::Host::Ipv4(addr)) => addr.octets()[0] == 127,
         Some(url::Host::Ipv6(addr)) => addr == std::net::Ipv6Addr::LOCALHOST,
         None => false,
     }
+}
+
+/// Extract a single well-formed `Bearer` token from the Authorization header.
+pub fn bearer_token(headers: &HeaderMap) -> QidResult<Option<&str>> {
+    let Some(value) = sole_header_value(headers, &header::AUTHORIZATION)? else {
+        return Ok(None);
+    };
+    let value = value.trim();
+    let Some((scheme, token)) = value.split_once(' ') else {
+        return Ok(None);
+    };
+    if !scheme.eq_ignore_ascii_case("Bearer") {
+        return Ok(None);
+    }
+    let token = token.trim();
+    Ok((!token.is_empty() && !token.contains(' ')).then_some(token))
 }
 
 /// Validate OAuth Rich Authorization Requests authorization details.

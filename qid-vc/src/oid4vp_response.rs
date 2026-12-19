@@ -56,7 +56,7 @@ use std::sync::Arc;
 
 use crate::oid4vp::OID4VP_DCQL_CREDENTIAL_ID;
 use crate::oid4vp_result::{
-    NewOid4VpResult, commit_failed_oid4vp_result, commit_verified_oid4vp_result,
+    NewOid4VpResult, commit_failed_oid4vp_result, commit_verified_oid4vp_result, no_store,
 };
 use crate::oid4vp_session::peek_oid4vp_session;
 use crate::oid4vp_verifier::{DcSdJwtOid4VpPolicy, verify_dc_sd_jwt_oid4vp_presentation};
@@ -124,18 +124,6 @@ fn configured_direct_post_body_limit<R: Repository>(state: &SharedState<R>) -> Q
         .filter_map(|realm| realm.protocols.vc.verifier.max_presentation_bytes)
         .max()
         .ok_or_else(|| bad_request("OID4VP verifier is not configured"))
-}
-
-fn no_store(mut response: Response) -> Response {
-    response.headers_mut().insert(
-        header::CACHE_CONTROL,
-        axum::http::HeaderValue::from_static("no-store"),
-    );
-    response.headers_mut().insert(
-        header::PRAGMA,
-        axum::http::HeaderValue::from_static("no-cache"),
-    );
-    response
 }
 
 async fn accept_direct_post<R: Repository>(

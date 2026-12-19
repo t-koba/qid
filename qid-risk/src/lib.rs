@@ -4,7 +4,7 @@
 use axum::{
     Json, Router,
     extract::State,
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, StatusCode},
     response::IntoResponse,
     routing::post,
 };
@@ -12,6 +12,7 @@ use qid_core::web::JsonObject;
 use qid_core::{
     error::{QidError, QidResult},
     models::AuditEvent,
+    oauth::bearer_token,
     state::SharedState,
 };
 use qid_storage::prelude::*;
@@ -328,21 +329,6 @@ fn authenticate_risk_adapter<R: Repository>(
                 .to_string(),
         }),
     }
-}
-
-fn bearer_token(headers: &HeaderMap) -> QidResult<Option<&str>> {
-    let Some(value) = qid_http::sole_header_value(headers, &header::AUTHORIZATION)? else {
-        return Ok(None);
-    };
-    let value = value.trim();
-    let Some((scheme, token)) = value.split_once(' ') else {
-        return Ok(None);
-    };
-    if !scheme.eq_ignore_ascii_case("Bearer") {
-        return Ok(None);
-    }
-    let token = token.trim();
-    Ok((!token.is_empty() && !token.contains(' ')).then_some(token))
 }
 
 fn unauthorized_response(error: QidError) -> axum::response::Response {
@@ -725,6 +711,7 @@ impl Default for RiskInput {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::http::header;
 
     fn location(latitude: f64, longitude: f64) -> GeoPoint {
         GeoPoint {

@@ -9,7 +9,9 @@
 //! closed; `cache_ttl_seconds` of zero disables caching and misses never use a
 //! refresh cooldown because each callback already fetches the current set.
 
-use qid_core::{QidError, state::SharedState, web::parse_strict_json_value};
+use qid_core::{
+    QidError, oauth::is_loopback_host, state::SharedState, web::parse_strict_json_value,
+};
 use qid_storage::prelude::*;
 use std::time::Duration;
 
@@ -44,15 +46,6 @@ fn jwks_refresh_key(
 /// Digest binding a cached JWKS value to the `jwks_uri` it was fetched from.
 pub(crate) fn jwks_uri_digest(jwks_uri: &str) -> String {
     qid_core::util::sha256_hex(jwks_uri)
-}
-
-fn is_loopback_host(host: Option<url::Host<&str>>) -> bool {
-    match host {
-        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
-        Some(url::Host::Ipv4(addr)) => addr.octets()[0] == 127,
-        Some(url::Host::Ipv6(addr)) => addr == std::net::Ipv6Addr::LOCALHOST,
-        None => false,
-    }
 }
 
 /// Validate a configured remote JWKS URL.

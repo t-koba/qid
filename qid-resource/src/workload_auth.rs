@@ -1,8 +1,6 @@
-use axum::http::{HeaderMap, header};
+use axum::http::HeaderMap;
 use qid_core::{
-    error::{QidError, QidResult},
-    models::WorkloadIdentity,
-    state::SharedState,
+    error::QidError, models::WorkloadIdentity, oauth::bearer_token, state::SharedState,
     tenant::RealmId,
 };
 use qid_storage::prelude::*;
@@ -180,19 +178,4 @@ async fn load_workload_identity<R: Repository>(
                 message: "workload identity is not registered in this realm".to_string(),
             })
         })
-}
-
-fn bearer_token(headers: &HeaderMap) -> QidResult<Option<&str>> {
-    let Some(value) = qid_http::sole_header_value(headers, &header::AUTHORIZATION)? else {
-        return Ok(None);
-    };
-    let value = value.trim();
-    let Some((scheme, token)) = value.split_once(' ') else {
-        return Ok(None);
-    };
-    if !scheme.eq_ignore_ascii_case("Bearer") {
-        return Ok(None);
-    }
-    let token = token.trim();
-    Ok((!token.is_empty() && !token.contains(' ')).then_some(token))
 }

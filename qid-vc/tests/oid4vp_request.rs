@@ -12,10 +12,11 @@ use qid_oauth::endpoints::{TokenIssueClaims, issue_access_token};
 use qid_storage::{SqlRepository, prelude::*};
 use qid_vc::{create_oid4vp_session, peek_oid4vp_session, take_oid4vp_session};
 use std::sync::Arc;
-use tokio::sync::OnceCell;
 use tower::ServiceExt;
 
 mod common;
+
+use common::TestDb;
 
 const REQUEST_AUDIENCE: &str = "api://qid/vc-verifier-request";
 const OTHER_AUDIENCE: &str = "api://qid/other";
@@ -23,44 +24,6 @@ const REQUEST_URI_BASE: &str = "https://id.example.com/vc/v1/verifier/request";
 const CLIENT_ID: &str = "x509_san_dns:verifier.example.com";
 const RESPONSE_URI: &str = "https://verifier.example.com/direct_post";
 const VCT: &str = "https://id.example.com/vc/v1/types/qid_identity/v1";
-
-struct TestDb {
-    repo: SqlRepository,
-    dir: tempfile::TempDir,
-}
-
-impl TestDb {
-    async fn new() -> Self {
-        static SCHEMA: OnceCell<Vec<u8>> = OnceCell::const_new();
-        let schema = SCHEMA
-            .get_or_init(|| async {
-                let dir = tempfile::tempdir().unwrap();
-                let path = dir.path().join("schema.db");
-                let repo = SqlRepository::connect(&format!("sqlite:{}", path.display()))
-                    .await
-                    .unwrap();
-                let migration = repo.migrate().await;
-                repo.close().await;
-                migration.unwrap();
-                let bytes = std::fs::read(path).unwrap();
-                dir.close().unwrap();
-                bytes
-            })
-            .await;
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("test.db");
-        std::fs::write(&path, schema).unwrap();
-        let repo = SqlRepository::connect(&format!("sqlite:{}", path.display()))
-            .await
-            .unwrap();
-        Self { repo, dir }
-    }
-
-    async fn close(self) {
-        self.repo.close().await;
-        self.dir.close().unwrap();
-    }
-}
 
 fn verifier_config_with_ttl(ttl: u64) -> qid_core::config::QidConfig {
     let mut config = test_helpers::test_config();

@@ -22,9 +22,11 @@ use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
-use tempfile::TempDir;
-use tokio::sync::OnceCell;
 use tower::ServiceExt;
+
+mod common;
+
+use common::TestDb;
 
 #[path = "credential_endpoint/dc_sd_jwt.rs"]
 mod dc_sd_jwt;
@@ -39,54 +41,6 @@ async fn test_jwks(
     State(state): State<Arc<SharedState<SqlRepository>>>,
 ) -> Json<serde_json::Value> {
     Json(state.jwks.clone())
-}
-
-struct TestDb {
-    repo: SqlRepository,
-    dir: TempDir,
-}
-
-impl TestDb {
-    async fn new() -> Self {
-        // Retain only bytes, not a pool or path tied to the first test's runtime.
-        static SCHEMA: OnceCell<Vec<u8>> = OnceCell::const_new();
-        let schema = SCHEMA
-            .get_or_init(|| async {
-                let dir = tempfile::tempdir().unwrap();
-                let path = dir.path().join("schema.db");
-                let repo = SqlRepository::connect(&format!("sqlite:{}", path.display()))
-                    .await
-                    .unwrap();
-                let migration = repo.migrate().await;
-                repo.close().await;
-                migration.unwrap();
-                for suffix in ["-wal", "-shm", "-journal"] {
-                    let mut sidecar = path.as_os_str().to_os_string();
-                    sidecar.push(suffix);
-                    assert!(
-                        !std::path::Path::new(&sidecar).try_exists().unwrap(),
-                        "closed SQLite schema template retained sidecar {suffix}"
-                    );
-                }
-                let bytes = std::fs::read(path).unwrap();
-                dir.close().unwrap();
-                bytes
-            })
-            .await;
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("test.db");
-        std::fs::write(&path, schema).unwrap();
-        let repo = SqlRepository::connect(&format!("sqlite:{}", path.display()))
-            .await
-            .unwrap();
-        Self { repo, dir }
-    }
-
-    async fn close(self) {
-        // Clones in router state share this pool; close it after all requests/tasks.
-        self.repo.close().await;
-        self.dir.close().unwrap();
-    }
 }
 
 fn vc_keyring(realm: &str, name: &str) -> qid_core::config::KeyringConfig {
@@ -125,7 +79,7 @@ fn vc_config() -> qid_core::config::QidConfig {
 }
 
 async fn setup() -> (Router, Arc<SharedState<SqlRepository>>, User, TestDb) {
-    let db = TestDb::new().await;
+    let db = TestDb::new_with_sidecar_check().await;
     let repo = Arc::new(db.repo.clone());
     repo.create_realm(
         &"tenant-1".into(),

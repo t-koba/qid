@@ -26,12 +26,11 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU64, Ordering},
 };
-use tokio::sync::OnceCell;
 use tower::ServiceExt;
 
 mod common;
 
-use common::Fixture;
+use common::{Fixture, TestDb};
 
 const REQUEST_AUDIENCE: &str = "api://qid/vc-verifier-request";
 const OTHER_AUDIENCE: &str = "api://qid/other";
@@ -42,44 +41,6 @@ const VCT: &str = "https://id.example.com/vc/v1/types/qid_identity/v1";
 const ISSUER: &str = "https://id.example.com/realms/issuer";
 const FORM: &str = "application/x-www-form-urlencoded";
 const QUERY_ID: &str = "qid_identity";
-
-struct TestDb {
-    repo: SqlRepository,
-    dir: tempfile::TempDir,
-}
-
-impl TestDb {
-    async fn new() -> Self {
-        static SCHEMA: OnceCell<Vec<u8>> = OnceCell::const_new();
-        let schema = SCHEMA
-            .get_or_init(|| async {
-                let dir = tempfile::tempdir().unwrap();
-                let path = dir.path().join("schema.db");
-                let repo = SqlRepository::connect(&format!("sqlite:{}", path.display()))
-                    .await
-                    .unwrap();
-                let migration = repo.migrate().await;
-                repo.close().await;
-                migration.unwrap();
-                let bytes = std::fs::read(path).unwrap();
-                dir.close().unwrap();
-                bytes
-            })
-            .await;
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("test.db");
-        std::fs::write(&path, schema).unwrap();
-        let repo = SqlRepository::connect(&format!("sqlite:{}", path.display()))
-            .await
-            .unwrap();
-        Self { repo, dir }
-    }
-
-    async fn close(self) {
-        self.repo.close().await;
-        self.dir.close().unwrap();
-    }
-}
 
 /// Test-only [`SharedCache`] wrapper with a deterministic virtual TTL clock.
 ///

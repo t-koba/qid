@@ -56,7 +56,7 @@ use axum::{
     http::{Method, Request, StatusCode},
 };
 use common::{
-    CLIENT_ID, HolderKeys, REQUEST_URI_BASE, RESPONSE_URI, ephemeral_holder,
+    CLIENT_ID, HolderKeys, REQUEST_URI_BASE, RESPONSE_URI, TestDb, ephemeral_holder,
     ephemeral_verifier_chain, fetch_c_nonce, issue_holder_credential_token, issue_request_token,
     oid4vci_proof_jwt, verifier_config,
 };
@@ -67,49 +67,10 @@ use qid_storage::{SqlRepository, prelude::*};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::OnceCell;
 use tower::ServiceExt;
 
 const DC_SD_JWT_CONFIGURATION_ID: &str = "qid_identity_dc_sd_jwt";
 const NONCE_URI: &str = "/vc/v1/nonce/realms/issuer";
-
-struct TestDb {
-    repo: SqlRepository,
-    dir: tempfile::TempDir,
-}
-
-impl TestDb {
-    async fn new() -> Self {
-        static SCHEMA: OnceCell<Vec<u8>> = OnceCell::const_new();
-        let schema = SCHEMA
-            .get_or_init(|| async {
-                let dir = tempfile::tempdir().unwrap();
-                let path = dir.path().join("schema.db");
-                let repo = SqlRepository::connect(&format!("sqlite:{path}", path = path.display()))
-                    .await
-                    .unwrap();
-                let migration = repo.migrate().await;
-                repo.close().await;
-                migration.unwrap();
-                let bytes = std::fs::read(path).unwrap();
-                dir.close().unwrap();
-                bytes
-            })
-            .await;
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("test.db");
-        std::fs::write(&path, schema).unwrap();
-        let repo = SqlRepository::connect(&format!("sqlite:{path}", path = path.display()))
-            .await
-            .unwrap();
-        Self { repo, dir }
-    }
-
-    async fn close(self) {
-        self.repo.close().await;
-        self.dir.close().unwrap();
-    }
-}
 
 /// Private P-256 JWK (`kty`/`crv`/`x`/`y` plus `d`) for the EUDI harness's
 /// Nimbus `ECKey.parse`. Derived from the same ephemeral holder key; the

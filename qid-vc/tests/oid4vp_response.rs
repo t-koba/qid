@@ -17,18 +17,16 @@ use qid_core::{
     test_helpers, util,
 };
 use qid_crypto::{LocalSigner, jwk::generate_es256};
-use qid_oauth::endpoints::{TokenIssueClaims, issue_access_token};
 use qid_storage::{SqlRepository, prelude::*};
 use qid_vc::peek_oid4vp_session;
 use rand::RngCore;
 use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::sync::OnceCell;
 use tower::ServiceExt;
 
 mod common;
 
-use common::Fixture;
+use common::{Fixture, TestDb, issue_request_token};
 
 const REQUEST_AUDIENCE: &str = "api://qid/vc-verifier-request";
 const REQUEST_URI_BASE: &str = "https://id.example.com/vc/v1/verifier/request";
@@ -38,44 +36,6 @@ const VCT: &str = "https://id.example.com/vc/v1/types/qid_identity/v1";
 const ISSUER: &str = "https://id.example.com/realms/issuer";
 const FORM: &str = "application/x-www-form-urlencoded";
 const QUERY_ID: &str = "qid_identity";
-
-struct TestDb {
-    repo: SqlRepository,
-    dir: tempfile::TempDir,
-}
-
-impl TestDb {
-    async fn new() -> Self {
-        static SCHEMA: OnceCell<Vec<u8>> = OnceCell::const_new();
-        let schema = SCHEMA
-            .get_or_init(|| async {
-                let dir = tempfile::tempdir().unwrap();
-                let path = dir.path().join("schema.db");
-                let repo = SqlRepository::connect(&format!("sqlite:{}", path.display()))
-                    .await
-                    .unwrap();
-                let migration = repo.migrate().await;
-                repo.close().await;
-                migration.unwrap();
-                let bytes = std::fs::read(path).unwrap();
-                dir.close().unwrap();
-                bytes
-            })
-            .await;
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("test.db");
-        std::fs::write(&path, schema).unwrap();
-        let repo = SqlRepository::connect(&format!("sqlite:{}", path.display()))
-            .await
-            .unwrap();
-        Self { repo, dir }
-    }
-
-    async fn close(self) {
-        self.repo.close().await;
-        self.dir.close().unwrap();
-    }
-}
 
 fn verifier_config(max_presentation_bytes: usize) -> qid_core::config::QidConfig {
     let mut config = test_helpers::test_config();
@@ -199,38 +159,6 @@ async fn setup(
     let state = Arc::new(state);
     let app = qid_vc::vc_routes::<SqlRepository>().with_state(state.clone());
     (app, state, verifier_user, fixture, db)
-}
-
-async fn issue_request_token(state: &SharedState<SqlRepository>, user: &User) -> String {
-    let (access_token, _) = issue_access_token(
-        state,
-        "https://id.example.com",
-        user,
-        "verifier-client",
-        &user.realm_id,
-        &["openid".to_string()],
-        TokenIssueClaims {
-            authorization_code: None,
-            access_token: None,
-            access_expires_at: None,
-            session_id: None,
-            verified_claims: None,
-            audience: Some(&[REQUEST_AUDIENCE.to_string()]),
-            resource: None,
-            authorization_details: None,
-            cnf: None,
-            auth_time: Some(util::now_seconds()),
-            acr: None,
-            amr: Some(&["pwd".to_string()]),
-            nonce: None,
-            act: None,
-        },
-        None,
-        None,
-    )
-    .await
-    .unwrap();
-    access_token
 }
 
 fn claim_value(name: &str, subject: &str) -> serde_json::Value {

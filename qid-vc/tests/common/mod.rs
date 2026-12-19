@@ -23,6 +23,7 @@ use qid_crypto::{Jwk, LocalSigner, jwk::generate_es256};
 use qid_oauth::endpoints::{TokenIssueClaims, issue_access_token};
 use qid_storage::SqlRepository;
 use std::sync::Arc;
+use tokio::sync::OnceCell;
 use tower::ServiceExt;
 use x509_cert::{Certificate, der::Decode};
 
@@ -376,5 +377,69 @@ pub fn live_status(fixture: &Fixture) -> VcCredentialStatusRecord {
         revocation_reason: None,
         revoked_at: None,
         status_list_index: None,
+    }
+}
+
+/// Per-test SQLite database seeded from a migrated schema template.
+///
+/// This module is compiled into every test binary, so each binary migrates
+/// the schema once through its own `OnceCell` while every `TestDb` keeps an
+/// isolated database file.
+pub struct TestDb {
+    pub repo: SqlRepository,
+    dir: tempfile::TempDir,
+}
+
+impl TestDb {
+    pub async fn new() -> Self {
+        Self::with_schema_sidecar_check(false).await
+    }
+
+    /// Credential-endpoint tests additionally assert that closing the schema
+    /// template leaves no SQLite sidecar files behind.
+    pub async fn new_with_sidecar_check() -> Self {
+        Self::with_schema_sidecar_check(true).await
+    }
+
+    async fn with_schema_sidecar_check(check_sidecars: bool) -> Self {
+        static SCHEMA: OnceCell<Vec<u8>> = OnceCell::const_new();
+        let schema = SCHEMA
+            .get_or_init(|| async {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("schema.db");
+                let repo = SqlRepository::connect(&format!("sqlite:{}", path.display()))
+                    .await
+                    .unwrap();
+                let migration = repo.migrate().await;
+                repo.close().await;
+                migration.unwrap();
+                if check_sidecars {
+                    for suffix in ["-wal", "-shm", "-journal"] {
+                        let mut sidecar = path.as_os_str().to_os_string();
+                        sidecar.push(suffix);
+                        assert!(
+                            !std::path::Path::new(&sidecar).try_exists().unwrap(),
+                            "closed SQLite schema template retained sidecar {suffix}"
+                        );
+                    }
+                }
+                let bytes = std::fs::read(path).unwrap();
+                dir.close().unwrap();
+                bytes
+            })
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.db");
+        std::fs::write(&path, schema).unwrap();
+        let repo = SqlRepository::connect(&format!("sqlite:{}", path.display()))
+            .await
+            .unwrap();
+        Self { repo, dir }
+    }
+
+    /// Clones in router state share this pool; close it after all requests/tasks.
+    pub async fn close(self) {
+        self.repo.close().await;
+        self.dir.close().unwrap();
     }
 }

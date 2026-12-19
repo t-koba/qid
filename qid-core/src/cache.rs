@@ -9,7 +9,7 @@ use lru::LruCache;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::num::NonZeroUsize;
-use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use ulid::Ulid;
 
@@ -393,6 +393,16 @@ impl MemoryCache {
         Self { store }
     }
 
+    fn lock(&self) -> QidResult<MutexGuard<'_, CacheStore>> {
+        self.store.lock().map_err(|error| QidError::Internal {
+            message: format!("memory cache lock poisoned: {error}"),
+        })
+    }
+
+    fn lock_ignoring_poison(&self) -> MutexGuard<'_, CacheStore> {
+        self.store.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
     fn update_deadline_if_changed(&self, store: &CacheStore, previous: Option<Instant>) {
         let next = store.next_expiration();
         if previous != next {
@@ -415,7 +425,7 @@ impl Default for MemoryCache {
 
 impl SharedCache for MemoryCache {
     fn get(&self, key: &str) -> Option<Vec<u8>> {
-        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        let mut store = self.lock_ignoring_poison();
         let previous = store.next_expiration();
         store.remove_expired(Instant::now());
         let value = store.entries.get(key).map(|entry| entry.value.clone());
@@ -430,9 +440,7 @@ impl SharedCache for MemoryCache {
             .ok_or_else(|| QidError::Internal {
                 message: "memory cache TTL exceeds the monotonic clock range".to_string(),
             })?;
-        let mut store = self.store.lock().map_err(|error| QidError::Internal {
-            message: format!("memory cache lock poisoned: {error}"),
-        })?;
+        let mut store = self.lock()?;
         let previous = store.next_expiration();
         store.remove_expired(now);
         store.insert(key.to_string(), CacheEntry { value, expires_at });
@@ -447,9 +455,7 @@ impl SharedCache for MemoryCache {
             .ok_or_else(|| QidError::Internal {
                 message: "memory cache TTL exceeds the monotonic clock range".to_string(),
             })?;
-        let mut store = self.store.lock().map_err(|error| QidError::Internal {
-            message: format!("memory cache lock poisoned: {error}"),
-        })?;
+        let mut store = self.lock()?;
         let previous = store.next_expiration();
         store.remove_expired(now);
         if store.entries.contains_key(key) {
@@ -462,7 +468,7 @@ impl SharedCache for MemoryCache {
     }
 
     fn delete(&self, key: &str) {
-        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        let mut store = self.lock_ignoring_poison();
         let previous = store.next_expiration();
         store.remove_expired(Instant::now());
         store.remove(key);
@@ -470,7 +476,7 @@ impl SharedCache for MemoryCache {
     }
 
     fn take(&self, key: &str) -> Option<Vec<u8>> {
-        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        let mut store = self.lock_ignoring_poison();
         let previous = store.next_expiration();
         store.remove_expired(Instant::now());
         let value = store.remove(key).map(|entry| entry.value);
@@ -497,9 +503,7 @@ impl SharedCache for MemoryCache {
             .ok_or_else(|| QidError::Internal {
                 message: "memory cache TTL exceeds the monotonic clock range".to_string(),
             })?;
-        let mut store = self.store.lock().map_err(|error| QidError::Internal {
-            message: format!("memory cache lock poisoned: {error}"),
-        })?;
+        let mut store = self.lock()?;
         let previous = store.next_expiration();
         store.remove_expired(now);
         let take_live = store.entries.contains_key(take_key);
@@ -549,9 +553,7 @@ impl SharedCache for MemoryCache {
             }));
         }
         let now_instant = Instant::now();
-        let mut store = self.store.lock().map_err(|error| QidError::Internal {
-            message: format!("memory cache lock poisoned: {error}"),
-        })?;
+        let mut store = self.lock()?;
         let previous = store.next_expiration();
         // TTL is authoritative: only the monotonic expiry decides liveness.
         // No caller wall clock is consulted.
@@ -668,9 +670,7 @@ impl SharedCache for MemoryCache {
         if window_seconds == 0 {
             return Ok(());
         }
-        let mut store = self.store.lock().map_err(|error| QidError::Internal {
-            message: format!("memory cache lock poisoned: {error}"),
-        })?;
+        let mut store = self.lock()?;
         let previous = store.next_expiration();
         store.remove_expired(Instant::now());
         if first_key == second_key {
@@ -775,7 +775,7 @@ pub mod redis_cache {
     use super::SharedCache;
     use redis::{Client, Commands, Connection, RedisError, Value};
     use std::num::NonZeroU32;
-    use std::sync::Mutex;
+    use std::sync::{Mutex, MutexGuard};
 
     /// Redis-backed cache implementing `SharedCache`.
     pub struct RedisCache {
@@ -789,6 +789,18 @@ pub mod redis_cache {
             Ok(Self {
                 conn: Mutex::new(conn),
             })
+        }
+
+        fn lock(&self) -> crate::error::QidResult<MutexGuard<'_, Connection>> {
+            self.conn
+                .lock()
+                .map_err(|e| crate::error::QidError::Internal {
+                    message: format!("redis cache lock poisoned: {e}"),
+                })
+        }
+
+        fn lock_ignoring_poison(&self) -> MutexGuard<'_, Connection> {
+            self.conn.lock().unwrap_or_else(|e| e.into_inner())
         }
 
         /// Opt-in local-AOF durability qualification; not used by `SharedCache`.
@@ -846,7 +858,7 @@ pub mod redis_cache {
 
     impl SharedCache for RedisCache {
         fn get(&self, key: &str) -> Option<Vec<u8>> {
-            let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let mut conn = self.lock_ignoring_poison();
             // `Option<Vec<u8>>` keeps a missing key (`Nil` -> `None`) distinct
             // from a stored empty value (`Some(empty)`); transport or server
             // errors stay `None` via `ok()` so callers fail closed.
@@ -854,12 +866,7 @@ pub mod redis_cache {
         }
 
         fn set(&self, key: &str, value: Vec<u8>, ttl_seconds: u64) -> crate::error::QidResult<()> {
-            let mut conn = self
-                .conn
-                .lock()
-                .map_err(|e| crate::error::QidError::Internal {
-                    message: format!("redis cache lock poisoned: {e}"),
-                })?;
+            let mut conn = self.lock()?;
             if ttl_seconds == 0 {
                 // Zero TTL stays immediately expired: remove the key so a
                 // subsequent get observes nothing, preserving the prior
@@ -883,12 +890,7 @@ pub mod redis_cache {
             value: Vec<u8>,
             ttl_seconds: u64,
         ) -> crate::error::QidResult<bool> {
-            let mut conn = self
-                .conn
-                .lock()
-                .map_err(|e| crate::error::QidError::Internal {
-                    message: format!("redis cache lock poisoned: {e}"),
-                })?;
+            let mut conn = self.lock()?;
             redis::cmd("SET")
                 .arg(key)
                 .arg(value)
@@ -903,12 +905,12 @@ pub mod redis_cache {
         }
 
         fn delete(&self, key: &str) {
-            let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let mut conn = self.lock_ignoring_poison();
             let _: Result<(), _> = conn.del(key);
         }
 
         fn take(&self, key: &str) -> Option<Vec<u8>> {
-            let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let mut conn = self.lock_ignoring_poison();
             redis::Script::new(
                 r"local v = redis.call('GET', KEYS[1]); if v then redis.call('DEL', KEYS[1]); return v; else return false; end",
             )
@@ -931,12 +933,7 @@ pub mod redis_cache {
                     message: "redis cache atomic replace keys must differ".to_string(),
                 });
             }
-            let mut conn = self
-                .conn
-                .lock()
-                .map_err(|e| crate::error::QidError::Internal {
-                    message: format!("redis cache lock poisoned: {e}"),
-                })?;
+            let mut conn = self.lock()?;
             // Result write precedes session consumption so a write failure
             // cannot burn the session. The script is atomic: no other client
             // interleaves between the match check and the two writes.
@@ -992,12 +989,7 @@ return 1
                     second_generation: second_candidate,
                 }));
             }
-            let mut conn = self
-                .conn
-                .lock()
-                .map_err(|e| crate::error::QidError::Internal {
-                    message: format!("redis cache lock poisoned: {e}"),
-                })?;
+            let mut conn = self.lock()?;
             let script = redis::Script::new(
                 r#"
 local function parse(v)
@@ -1141,12 +1133,7 @@ return {1, a_w, b_w}
             if window_seconds == 0 {
                 return Ok(());
             }
-            let mut conn = self
-                .conn
-                .lock()
-                .map_err(|e| crate::error::QidError::Internal {
-                    message: format!("redis cache lock poisoned: {e}"),
-                })?;
+            let mut conn = self.lock()?;
             let script = redis::Script::new(
                 r#"
 local function refund(key, expected)

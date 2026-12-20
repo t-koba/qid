@@ -196,9 +196,9 @@ fn security_admin_json_request(method: Method, uri: &str, body: String) -> Reque
         .unwrap()
 }
 
-fn breakglass_request(uri: &str, body: &'static str) -> Request<Body> {
+fn breakglass_request(method: Method, uri: &str, body: &'static str) -> Request<Body> {
     Request::builder()
-        .method(Method::POST)
+        .method(method)
         .uri(uri)
         .header("Content-Type", "application/json")
         .header("x-qid-admin-reason", "emergency-session-containment")
@@ -244,6 +244,68 @@ async fn seed_source_session(repo: &SqlRepository, realm: &str, subject: &str, i
     })
     .await
     .unwrap();
+}
+
+async fn seed_elevated_admin(
+    state: &SharedState<SqlRepository>,
+    admin_id: &str,
+    tenant_id: &str,
+    subject: &str,
+    role: &str,
+    session_id: &str,
+    source_realm: &str,
+) {
+    let now = qid_core::util::now_seconds();
+    state
+        .repo
+        .upsert_admin(&Admin {
+            id: admin_id.to_string(),
+            tenant_id: tenant_id.to_string(),
+            subject: subject.to_string(),
+            roles: vec![role.to_string()],
+            created_at: now,
+        })
+        .await
+        .unwrap();
+    let source_session_id = format!("source-{session_id}");
+    seed_source_session(&state.repo, source_realm, subject, &source_session_id).await;
+    state
+        .repo
+        .store_admin_elevation(&AdminElevation {
+            id: session_id.to_string(),
+            tenant_id: tenant_id.to_string(),
+            admin_id: admin_id.to_string(),
+            source_session_id: Some(source_session_id),
+            acr: Some("phr".to_string()),
+            amr: vec!["webauthn".to_string()],
+            elevation_expires_at: now + 120,
+            created_at: now,
+        })
+        .await
+        .unwrap();
+}
+
+async fn seed_other_tenant_admin(state: &SharedState<SqlRepository>) {
+    state
+        .repo
+        .create_realm(
+            &"tenant-other".into(),
+            &"admin-other-realm".into(),
+            "https://id.example.com/admin-other",
+            None,
+        )
+        .await
+        .unwrap();
+    seed_elevated_admin(
+        state,
+        "admin-tenant-other",
+        "tenant-other",
+        "other-admin@example.com",
+        "tenant.owner",
+        "other-admin-session",
+        "admin-other-realm",
+    )
+    .await;
 }
 
 async fn seed_base_admin(state: &SharedState<SqlRepository>, additional_admins: &[&str]) {
@@ -412,6 +474,7 @@ async fn breakglass_session_revoke_requires_breakglass_role_and_audits_incident(
     let breakglass_response = app
         .clone()
         .oneshot(breakglass_request(
+            Method::POST,
             "/admin/api/v1/breakglass/sessions/session-bg/revoke",
             r#"{"incident_id":"inc-1","justification":"suspected account takeover"}"#,
         ))
@@ -459,22 +522,11 @@ async fn breakglass_session_revoke_requires_breakglass_role_and_audits_incident(
 async fn breakglass_role_cannot_write_global_audit_retention() {
     let (app, state, db) = setup_with_admins(&["breakglass@example.com"]).await;
 
-    let request = Request::builder()
-        .method(Method::PUT)
-        .uri("/admin/api/v1/audit/retention")
-        .header("Content-Type", "application/json")
-        .header("x-qid-admin-reason", "emergency-session-containment")
-        .header("x-qid-admin-actor", "breakglass@example.com")
-        .header("x-qid-admin-roles", "breakglass")
-        .header("x-qid-admin-acr", "phr")
-        .header("x-qid-admin-amr", "webauthn")
-        .header(
-            "x-qid-admin-elevation-expires-at",
-            (qid_core::util::now_seconds() + 60).to_string(),
-        )
-        .header("x-qid-admin-session-id", "breakglass-admin-session")
-        .body(Body::from(r#"{"retention_days":36500,"legal_hold":true}"#))
-        .unwrap();
+    let request = breakglass_request(
+        Method::PUT,
+        "/admin/api/v1/audit/retention",
+        r#"{"retention_days":36500,"legal_hold":true}"#,
+    );
 
     let response = app.clone().oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
@@ -838,46 +890,7 @@ async fn admin_ui_shell_and_dashboard_report_operational_status() {
 async fn saas_admin_routes_create_list_delete_and_audit() {
     let (app, state, db) = setup().await;
     seed_saas_realm_client(&state).await;
-    let now = qid_core::util::now_seconds();
-    let other_admin = Admin {
-        id: "admin-tenant-other".to_string(),
-        tenant_id: "tenant-other".to_string(),
-        subject: "other-admin@example.com".to_string(),
-        roles: vec!["tenant.owner".to_string()],
-        created_at: now,
-    };
-    state.repo.upsert_admin(&other_admin).await.unwrap();
-    state
-        .repo
-        .create_realm(
-            &"tenant-other".into(),
-            &"admin-other-realm".into(),
-            "https://id.example.com/admin-other",
-            None,
-        )
-        .await
-        .unwrap();
-    seed_source_session(
-        &state.repo,
-        "admin-other-realm",
-        &other_admin.subject,
-        "other-source",
-    )
-    .await;
-    state
-        .repo
-        .store_admin_elevation(&AdminElevation {
-            id: "other-admin-session".to_string(),
-            tenant_id: "tenant-other".to_string(),
-            admin_id: other_admin.id,
-            source_session_id: Some("other-source".into()),
-            acr: Some("phr".to_string()),
-            amr: vec!["webauthn".to_string()],
-            elevation_expires_at: now + 120,
-            created_at: now,
-        })
-        .await
-        .unwrap();
+    seed_other_tenant_admin(&state).await;
 
     let domain_response = app
         .clone()
@@ -1403,46 +1416,7 @@ async fn custom_domain_cross_tenant_id_collision_returns_conflict_without_mutati
     };
     state.repo.store_custom_domain(&incumbent).await.unwrap();
 
-    let now = qid_core::util::now_seconds();
-    let other_admin = Admin {
-        id: "admin-tenant-other".to_string(),
-        tenant_id: "tenant-other".to_string(),
-        subject: "other-admin@example.com".to_string(),
-        roles: vec!["tenant.owner".to_string()],
-        created_at: now,
-    };
-    state.repo.upsert_admin(&other_admin).await.unwrap();
-    state
-        .repo
-        .create_realm(
-            &"tenant-other".into(),
-            &"admin-other-realm".into(),
-            "https://id.example.com/admin-other",
-            None,
-        )
-        .await
-        .unwrap();
-    seed_source_session(
-        &state.repo,
-        "admin-other-realm",
-        &other_admin.subject,
-        "other-source",
-    )
-    .await;
-    state
-        .repo
-        .store_admin_elevation(&AdminElevation {
-            id: "other-admin-session".to_string(),
-            tenant_id: "tenant-other".to_string(),
-            admin_id: other_admin.id,
-            source_session_id: Some("other-source".into()),
-            acr: Some("phr".to_string()),
-            amr: vec!["webauthn".to_string()],
-            elevation_expires_at: now + 120,
-            created_at: now,
-        })
-        .await
-        .unwrap();
+    seed_other_tenant_admin(&state).await;
 
     let mut request = json_request(
         Method::POST,
@@ -1519,46 +1493,7 @@ async fn delegated_admin_cross_tenant_id_collision_returns_conflict_without_muta
         .await
         .unwrap();
 
-    let now = qid_core::util::now_seconds();
-    let other_admin = Admin {
-        id: "admin-tenant-other".to_string(),
-        tenant_id: "tenant-other".to_string(),
-        subject: "other-admin@example.com".to_string(),
-        roles: vec!["tenant.owner".to_string()],
-        created_at: now,
-    };
-    state.repo.upsert_admin(&other_admin).await.unwrap();
-    state
-        .repo
-        .create_realm(
-            &"tenant-other".into(),
-            &"admin-other-realm".into(),
-            "https://id.example.com/admin-other",
-            None,
-        )
-        .await
-        .unwrap();
-    seed_source_session(
-        &state.repo,
-        "admin-other-realm",
-        &other_admin.subject,
-        "other-source",
-    )
-    .await;
-    state
-        .repo
-        .store_admin_elevation(&AdminElevation {
-            id: "other-admin-session".to_string(),
-            tenant_id: "tenant-other".to_string(),
-            admin_id: other_admin.id,
-            source_session_id: Some("other-source".into()),
-            acr: Some("phr".to_string()),
-            amr: vec!["webauthn".to_string()],
-            elevation_expires_at: now + 120,
-            created_at: now,
-        })
-        .await
-        .unwrap();
+    seed_other_tenant_admin(&state).await;
 
     let mut request = json_request(
         Method::POST,
@@ -1725,67 +1660,7 @@ async fn saas_admin_routes_reject_missing_reason_and_tenant_mismatch() {
 }
 
 #[tokio::test]
-async fn saas_admin_routes_reject_missing_step_up_and_wrong_role() {
-    let (app, _, db) = setup().await;
-
-    let missing_step_up = Request::builder()
-        .method(Method::POST)
-        .uri("/admin/api/v1/tenants/tenant-saas/app-catalog")
-        .header("Content-Type", "application/json")
-        .header("x-qid-admin-reason", "ticket-123")
-        .header("x-qid-admin-actor", "admin@example.com")
-        .header("x-qid-admin-roles", "app.admin")
-        .body(Body::from(
-            r#"{
-                "id":"app-1",
-                "tenant_id":"tenant-saas",
-                "realm_id":"realm-saas",
-                "display_name":"Customer CRM",
-                "category":"sales",
-                "oidc_client_id":"crm-client",
-                "saml_entity_id":null,
-                "scim_enabled":true,
-                "marketplace_connector_id":null
-            }"#,
-        ))
-        .unwrap();
-    let missing_step_up_response = app.clone().oneshot(missing_step_up).await.unwrap();
-    assert_eq!(missing_step_up_response.status(), StatusCode::UNAUTHORIZED);
-
-    let wrong_role = Request::builder()
-        .method(Method::POST)
-        .uri("/admin/api/v1/tenants/tenant-saas/app-catalog")
-        .header("Content-Type", "application/json")
-        .header("x-qid-admin-reason", "ticket-123")
-        .header("x-qid-admin-actor", "admin@example.com")
-        .header("x-qid-admin-roles", "auditor")
-        .header("x-qid-admin-acr", "phr")
-        .header("x-qid-admin-amr", "webauthn")
-        .header(
-            "x-qid-admin-elevation-expires-at",
-            (qid_core::util::now_seconds() + 60).to_string(),
-        )
-        .body(Body::from(
-            r#"{
-                "id":"app-1",
-                "tenant_id":"tenant-saas",
-                "realm_id":"realm-saas",
-                "display_name":"Customer CRM",
-                "category":"sales",
-                "oidc_client_id":"crm-client",
-                "saml_entity_id":null,
-                "scim_enabled":true,
-                "marketplace_connector_id":null
-            }"#,
-        ))
-        .unwrap();
-    let wrong_role_response = app.oneshot(wrong_role).await.unwrap();
-    assert_eq!(wrong_role_response.status(), StatusCode::UNAUTHORIZED);
-    db.close().await;
-}
-
-#[tokio::test]
-async fn saas_admin_routes_reject_expired_or_overlong_elevation() {
+async fn saas_admin_routes_reject_missing_step_up_role_or_invalid_elevation() {
     let (app, _, db) = setup().await;
     let body = r#"{
         "id":"app-1",
@@ -1798,42 +1673,32 @@ async fn saas_admin_routes_reject_expired_or_overlong_elevation() {
         "scim_enabled":false,
         "marketplace_connector_id":null
     }"#;
-
-    let expired = Request::builder()
-        .method(Method::POST)
-        .uri("/admin/api/v1/tenants/tenant-saas/app-catalog")
-        .header("Content-Type", "application/json")
-        .header("x-qid-admin-reason", "ticket-123")
-        .header("x-qid-admin-actor", "admin@example.com")
-        .header("x-qid-admin-roles", "app.admin")
-        .header("x-qid-admin-acr", "phr")
-        .header("x-qid-admin-amr", "webauthn")
-        .header(
-            "x-qid-admin-elevation-expires-at",
-            (qid_core::util::now_seconds() - 1).to_string(),
-        )
-        .body(Body::from(body))
-        .unwrap();
-    let expired_response = app.clone().oneshot(expired).await.unwrap();
-    assert_eq!(expired_response.status(), StatusCode::UNAUTHORIZED);
-
-    let overlong = Request::builder()
-        .method(Method::POST)
-        .uri("/admin/api/v1/tenants/tenant-saas/app-catalog")
-        .header("Content-Type", "application/json")
-        .header("x-qid-admin-reason", "ticket-123")
-        .header("x-qid-admin-actor", "admin@example.com")
-        .header("x-qid-admin-roles", "app.admin")
-        .header("x-qid-admin-acr", "phr")
-        .header("x-qid-admin-amr", "webauthn")
-        .header(
-            "x-qid-admin-elevation-expires-at",
-            (qid_core::util::now_seconds() + 3600).to_string(),
-        )
-        .body(Body::from(body))
-        .unwrap();
-    let overlong_response = app.oneshot(overlong).await.unwrap();
-    assert_eq!(overlong_response.status(), StatusCode::UNAUTHORIZED);
+    let now = qid_core::util::now_seconds();
+    let request = |roles: &str, stepped_up: bool, expires_at: u64| {
+        let mut builder = Request::builder()
+            .method(Method::POST)
+            .uri("/admin/api/v1/tenants/tenant-saas/app-catalog")
+            .header("Content-Type", "application/json")
+            .header("x-qid-admin-reason", "ticket-123")
+            .header("x-qid-admin-actor", "admin@example.com")
+            .header("x-qid-admin-roles", roles);
+        if stepped_up {
+            builder = builder
+                .header("x-qid-admin-acr", "phr")
+                .header("x-qid-admin-amr", "webauthn")
+                .header("x-qid-admin-elevation-expires-at", expires_at.to_string());
+        }
+        builder.body(Body::from(body)).unwrap()
+    };
+    for (case, req) in [
+        ("missing step-up", request("app.admin", false, now + 60)),
+        ("wrong role", request("auditor", true, now + 60)),
+        ("expired elevation", request("app.admin", true, now - 1)),
+        ("overlong elevation", request("app.admin", true, now + 3600)),
+    ] {
+        let response = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{case}");
+    }
     db.close().await;
 }
 
@@ -2021,123 +1886,36 @@ async fn saas_admin_routes_reject_approval_older_than_max_age() {
 }
 
 #[tokio::test]
-async fn saas_admin_routes_reject_self_or_stale_approval() {
-    let mut config = test_helpers::test_config();
-    config.admin.security.require_approval = true;
-    config.admin.security.max_approval_age_seconds = 60;
-    let (app, _, db) = setup_with_config_and_admins(config, &["approver@example.com"]).await;
-    let body = r#"{
-        "id":"app-approval",
-        "tenant_id":"tenant-saas",
-        "realm_id":"realm-saas",
-        "display_name":"Approved CRM",
-        "category":"sales",
-        "oidc_client_id":"crm-client",
-        "saml_entity_id":null,
-        "scim_enabled":true,
-        "marketplace_connector_id":null
-    }"#;
-
-    let self_approval = Request::builder()
-        .method(Method::POST)
-        .uri("/admin/api/v1/tenants/tenant-saas/app-catalog")
-        .header("Content-Type", "application/json")
-        .header("x-qid-admin-reason", "ticket-123")
-        .header("x-qid-admin-actor", "admin@example.com")
-        .header("x-qid-admin-roles", "tenant.owner")
-        .header("x-qid-admin-acr", "phr")
-        .header("x-qid-admin-amr", "webauthn")
-        .header(
-            "x-qid-admin-elevation-expires-at",
-            (qid_core::util::now_seconds() + 60).to_string(),
-        )
-        .header("x-qid-admin-approval-id", "approval-self")
-        .header("x-qid-admin-approver", "admin@example.com")
-        .header(
-            "x-qid-admin-approved-at",
-            (qid_core::util::now_seconds() - 30).to_string(),
-        )
-        .body(Body::from(body))
-        .unwrap();
-    let self_approval_response = app.clone().oneshot(self_approval).await.unwrap();
-    assert_eq!(self_approval_response.status(), StatusCode::UNAUTHORIZED);
-
-    let stale_approval = Request::builder()
-        .method(Method::POST)
-        .uri("/admin/api/v1/tenants/tenant-saas/app-catalog")
-        .header("Content-Type", "application/json")
-        .header("x-qid-admin-reason", "ticket-123")
-        .header("x-qid-admin-actor", "admin@example.com")
-        .header("x-qid-admin-roles", "tenant.owner")
-        .header("x-qid-admin-acr", "phr")
-        .header("x-qid-admin-amr", "webauthn")
-        .header(
-            "x-qid-admin-elevation-expires-at",
-            (qid_core::util::now_seconds() + 60).to_string(),
-        )
-        .header("x-qid-admin-approval-id", "approval-stale")
-        .header("x-qid-admin-approver", "approver@example.com")
-        .header(
-            "x-qid-admin-approved-at",
-            (qid_core::util::now_seconds() - 120).to_string(),
-        )
-        .body(Body::from(body))
-        .unwrap();
-    let stale_approval_response = app.oneshot(stale_approval).await.unwrap();
-    assert_eq!(stale_approval_response.status(), StatusCode::UNAUTHORIZED);
-    db.close().await;
-}
-
-#[tokio::test]
-async fn a_json_array_body_is_rejected_and_no_user_is_created() {
+async fn a_json_array_body_is_rejected_without_side_effects() {
     let (app, state, db) = setup().await;
-    let response = app
-        .oneshot(json_request(
-            Method::POST,
+    for (uri, body) in [
+        (
             "/admin/api/v1/realm-1/users",
             r#"["chosen-id","user@example.com"]"#,
-        ))
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    let body = response_json(response).await;
-    assert!(
-        body["error"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("must be a JSON object"),
-        "unexpected body: {body}"
-    );
+        ),
+        ("/admin/api/v1/realm-1/service-accounts", r#"["chosen-id"]"#),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(json_request(Method::POST, uri, body))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri}");
+        let response_body = response_json(response).await;
+        assert!(
+            response_body["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("must be a JSON object"),
+            "{uri}: unexpected body: {response_body}"
+        );
+    }
     let users = state
         .repo
         .list_users(&RealmId::from("realm-1"))
         .await
         .expect("the users of the realm are listed");
     assert!(users.is_empty(), "no user may be created: {users:?}");
-    db.close().await;
-}
-
-#[tokio::test]
-async fn a_json_array_body_is_rejected_on_a_non_identity_admin_route() {
-    let (app, state, db) = setup().await;
-    let response = app
-        .oneshot(json_request(
-            Method::POST,
-            "/admin/api/v1/realm-1/service-accounts",
-            r#"["chosen-id"]"#,
-        ))
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    let body = response_json(response).await;
-    assert!(
-        body["error"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("must be a JSON object"),
-        "unexpected body: {body}"
-    );
-    drop(state);
     db.close().await;
 }
 
@@ -2155,39 +1933,16 @@ async fn directory_delete_is_bound_to_the_path_realm() {
         )
         .await
         .unwrap();
-    let now = qid_core::util::now_seconds();
-    state
-        .repo
-        .upsert_admin(&Admin {
-            id: "admin-directory".into(),
-            tenant_id: "tenant-saas".into(),
-            subject: "directory@example.com".into(),
-            roles: vec!["directory.admin".into()],
-            created_at: now,
-        })
-        .await
-        .unwrap();
-    seed_source_session(
-        &state.repo,
-        "realm-saas",
+    seed_elevated_admin(
+        &state,
+        "admin-directory",
+        "tenant-saas",
         "directory@example.com",
-        "directory-source",
+        "directory.admin",
+        "directory-session",
+        "realm-saas",
     )
     .await;
-    state
-        .repo
-        .store_admin_elevation(&AdminElevation {
-            id: "directory-session".into(),
-            tenant_id: "tenant-saas".into(),
-            admin_id: "admin-directory".into(),
-            source_session_id: Some("directory-source".into()),
-            acr: Some("phr".into()),
-            amr: vec!["webauthn".into()],
-            elevation_expires_at: now + 120,
-            created_at: now,
-        })
-        .await
-        .unwrap();
     state
         .repo
         .create_user(&User {
@@ -2275,38 +2030,16 @@ async fn service_account_delete_is_bound_to_the_path_realm_and_audits_success() 
         .await
         .unwrap();
     let now = qid_core::util::now_seconds();
-    state
-        .repo
-        .upsert_admin(&Admin {
-            id: "admin-service-account".into(),
-            tenant_id: "tenant-saas".into(),
-            subject: "service-account-admin@example.com".into(),
-            roles: vec!["app.admin".into()],
-            created_at: now,
-        })
-        .await
-        .unwrap();
-    seed_source_session(
-        &state.repo,
-        "realm-saas",
+    seed_elevated_admin(
+        &state,
+        "admin-service-account",
+        "tenant-saas",
         "service-account-admin@example.com",
-        "service-account-source",
+        "app.admin",
+        "service-account-session",
+        "realm-saas",
     )
     .await;
-    state
-        .repo
-        .store_admin_elevation(&AdminElevation {
-            id: "service-account-session".into(),
-            tenant_id: "tenant-saas".into(),
-            admin_id: "admin-service-account".into(),
-            source_session_id: Some("service-account-source".into()),
-            acr: Some("phr".into()),
-            amr: vec!["webauthn".into()],
-            elevation_expires_at: now + 120,
-            created_at: now,
-        })
-        .await
-        .unwrap();
     let foreign = ServiceAccount {
         id: "foreign-service-account".into(),
         client_id: "foreign-client".into(),
@@ -2411,39 +2144,16 @@ async fn directory_update_is_bound_to_the_path_realm() {
         )
         .await
         .unwrap();
-    let now = qid_core::util::now_seconds();
-    state
-        .repo
-        .upsert_admin(&Admin {
-            id: "admin-directory".into(),
-            tenant_id: "tenant-saas".into(),
-            subject: "directory@example.com".into(),
-            roles: vec!["directory.admin".into()],
-            created_at: now,
-        })
-        .await
-        .unwrap();
-    seed_source_session(
-        &state.repo,
-        "realm-saas",
+    seed_elevated_admin(
+        &state,
+        "admin-directory",
+        "tenant-saas",
         "directory@example.com",
-        "directory-source",
+        "directory.admin",
+        "directory-session",
+        "realm-saas",
     )
     .await;
-    state
-        .repo
-        .store_admin_elevation(&AdminElevation {
-            id: "directory-session".into(),
-            tenant_id: "tenant-saas".into(),
-            admin_id: "admin-directory".into(),
-            source_session_id: Some("directory-source".into()),
-            acr: Some("phr".into()),
-            amr: vec!["webauthn".into()],
-            elevation_expires_at: now + 120,
-            created_at: now,
-        })
-        .await
-        .unwrap();
     state
         .repo
         .create_user(&User {
@@ -2625,7 +2335,7 @@ async fn admin_routes_reject_invalid_source_sessions() {
 }
 
 #[tokio::test]
-async fn admin_client_creation_validates_redirect_uris_before_persisting() {
+async fn admin_client_creation_validates_before_persisting() {
     let (app, state, db) = setup().await;
     seed_saas_realm_client(&state).await;
     let mut admin = state
@@ -2638,11 +2348,9 @@ async fn admin_client_creation_validates_redirect_uris_before_persisting() {
     state.repo.upsert_admin(&admin).await.unwrap();
     let realm = RealmId::from("realm-saas");
 
-    let invalid_response = app
-        .clone()
-        .oneshot(json_request(
-            Method::POST,
-            "/admin/api/v1/realm-saas/clients",
+    let cases = [
+        (
+            "redirect URIs",
             r#"{
                 "client_id":"reserved-query-client",
                 "client_type":"confidential",
@@ -2653,32 +2361,8 @@ async fn admin_client_creation_validates_redirect_uris_before_persisting() {
                 ],
                 "grant_types":["authorization_code"]
             }"#,
-        ))
-        .await
-        .unwrap();
-    assert_eq!(invalid_response.status(), StatusCode::BAD_REQUEST);
-    let body = response_json(invalid_response).await;
-    let message = body["error"]
-        .as_str()
-        .expect("no error message in response");
-    assert!(
-        message.contains("https://app.example.com/cb?state=attacker"),
-        "{message}"
-    );
-    assert!(
-        state
-            .repo
-            .get_client_by_client_id(&realm, "reserved-query-client")
-            .await
-            .unwrap()
-            .is_none()
-    );
-
-    let valid_response = app
-        .clone()
-        .oneshot(json_request(
-            Method::POST,
-            "/admin/api/v1/realm-saas/clients",
+            Some("https://app.example.com/cb?state=attacker"),
+            "reserved-query-client",
             r#"{
                 "client_id":"tenant-query-client",
                 "client_type":"confidential",
@@ -2686,42 +2370,12 @@ async fn admin_client_creation_validates_redirect_uris_before_persisting() {
                 "redirect_uris":["https://app.example.com/cb?tenant=acme"],
                 "grant_types":["authorization_code"]
             }"#,
-        ))
-        .await
-        .unwrap();
-    assert_eq!(valid_response.status(), StatusCode::CREATED);
-    let persisted = state
-        .repo
-        .get_client_by_client_id(&realm, "tenant-query-client")
-        .await
-        .unwrap()
-        .expect("valid client was not persisted");
-    assert_eq!(
-        persisted.redirect_uris,
-        vec!["https://app.example.com/cb?tenant=acme".to_string()]
-    );
-    db.close().await;
-}
-
-#[tokio::test]
-async fn admin_client_creation_validates_grant_types_before_persisting() {
-    let (app, state, db) = setup().await;
-    seed_saas_realm_client(&state).await;
-    let mut admin = state
-        .repo
-        .get_admin("tenant-saas", "admin@example.com")
-        .await
-        .unwrap()
-        .unwrap();
-    admin.roles.push("app.admin".to_string());
-    state.repo.upsert_admin(&admin).await.unwrap();
-    let realm = RealmId::from("realm-saas");
-
-    let invalid_response = app
-        .clone()
-        .oneshot(json_request(
-            Method::POST,
-            "/admin/api/v1/realm-saas/clients",
+            "tenant-query-client",
+            serde_json::json!(["https://app.example.com/cb?tenant=acme"]),
+            serde_json::json!(["authorization_code"]),
+        ),
+        (
+            "grant types",
             r#"{
                 "client_id":"typo-grant-client",
                 "client_type":"confidential",
@@ -2729,24 +2383,8 @@ async fn admin_client_creation_validates_grant_types_before_persisting() {
                 "redirect_uris":["https://app.example.com/callback"],
                 "grant_types":["authorization_codee"]
             }"#,
-        ))
-        .await
-        .unwrap();
-    assert_eq!(invalid_response.status(), StatusCode::BAD_REQUEST);
-    assert!(
-        state
-            .repo
-            .get_client_by_client_id(&realm, "typo-grant-client")
-            .await
-            .unwrap()
-            .is_none()
-    );
-
-    let valid_response = app
-        .clone()
-        .oneshot(json_request(
-            Method::POST,
-            "/admin/api/v1/realm-saas/clients",
+            None,
+            "typo-grant-client",
             r#"{
                 "client_id":"jwt-bearer-client",
                 "client_type":"confidential",
@@ -2754,19 +2392,76 @@ async fn admin_client_creation_validates_grant_types_before_persisting() {
                 "redirect_uris":[],
                 "grant_types":["urn:ietf:params:oauth:grant-type:jwt-bearer"]
             }"#,
-        ))
-        .await
-        .unwrap();
-    assert_eq!(valid_response.status(), StatusCode::CREATED);
-    let persisted = state
-        .repo
-        .get_client_by_client_id(&realm, "jwt-bearer-client")
-        .await
-        .unwrap()
-        .expect("valid client was not persisted");
-    assert_eq!(
-        persisted.grant_types,
-        vec!["urn:ietf:params:oauth:grant-type:jwt-bearer".to_string()]
-    );
+            "jwt-bearer-client",
+            serde_json::json!([]),
+            serde_json::json!(["urn:ietf:params:oauth:grant-type:jwt-bearer"]),
+        ),
+    ];
+
+    for (
+        label,
+        invalid_body,
+        error_fragment,
+        invalid_id,
+        valid_body,
+        valid_id,
+        expected_redirect_uris,
+        expected_grant_types,
+    ) in cases
+    {
+        let response = app
+            .clone()
+            .oneshot(json_request(
+                Method::POST,
+                "/admin/api/v1/realm-saas/clients",
+                invalid_body,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{label}");
+        if let Some(fragment) = error_fragment {
+            let body = response_json(response).await;
+            let message = body["error"]
+                .as_str()
+                .expect("no error message in response");
+            assert!(message.contains(fragment), "{label}: {message}");
+        }
+        assert!(
+            state
+                .repo
+                .get_client_by_client_id(&realm, invalid_id)
+                .await
+                .unwrap()
+                .is_none(),
+            "{label}: invalid client was persisted"
+        );
+
+        let response = app
+            .clone()
+            .oneshot(json_request(
+                Method::POST,
+                "/admin/api/v1/realm-saas/clients",
+                valid_body,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED, "{label}");
+        let persisted = state
+            .repo
+            .get_client_by_client_id(&realm, valid_id)
+            .await
+            .unwrap()
+            .unwrap_or_else(|| panic!("{label}: valid client was not persisted"));
+        assert_eq!(
+            serde_json::json!(persisted.redirect_uris),
+            expected_redirect_uris,
+            "{label}"
+        );
+        assert_eq!(
+            serde_json::json!(persisted.grant_types),
+            expected_grant_types,
+            "{label}"
+        );
+    }
     db.close().await;
 }

@@ -109,6 +109,10 @@ pub async fn device_authorization<R: Repository>(
     let audience = super::error_response_or_return!(
         qid_core::oauth::resolve_authorization_audience(realm_config, &[], &resource, &scope)
     );
+    super::error_response_or_return!(qid_core::oauth::require_resource_target(
+        realm_config,
+        &audience
+    ));
     // Stored expiries are `i64` epoch seconds: fail closed before storage
     // when `now + ttl_seconds` leaves the signed range.
     let expires_at = super::error_response_or_return!(checked_token_expiry(

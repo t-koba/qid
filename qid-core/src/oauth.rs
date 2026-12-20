@@ -551,6 +551,20 @@ pub fn require_sender_constraint(
 /// recommends downscoping to each resource's needs), so a scope must appear
 /// in all selected servers that restrict scopes. Servers with an empty scope
 /// list impose no restriction, preserving the current opt-in semantics.
+/// Require an explicit target for a grant that exists to reach a resource
+/// server. Device and CIBA requests name one whenever resource servers are
+/// configured, so the selected target's scope ceiling and sender constraints
+/// apply; a plain OIDC login is not such a grant and stays untargeted.
+pub fn require_resource_target(realm: &RealmConfig, audiences: &[String]) -> QidResult<()> {
+    if !realm.protocols.oauth.resource_servers.is_empty() && audiences.is_empty() {
+        return Err(QidError::BadRequest {
+            message: "audience or resource is required when OAuth resource servers are configured"
+                .to_string(),
+        });
+    }
+    Ok(())
+}
+
 fn validate_scopes_per_target(
     scopes: &[String],
     servers: &[&OAuthResourceServerConfig],

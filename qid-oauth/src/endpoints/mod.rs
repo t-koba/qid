@@ -379,6 +379,7 @@ fn validate_grant_target(
     // Resolve from the resource again: a changed registration must not silently
     // redirect an already approved grant to a new audience.
     let current = qid_core::oauth::resolve_token_audience(realm, &[], resource, &scopes, cnf)?;
+    qid_core::oauth::require_resource_target(realm, &current)?;
     if current != audience {
         return Err(QidError::Unauthorized {
             message: "approved target audience has changed".to_string(),

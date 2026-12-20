@@ -138,9 +138,10 @@ async fn create_backchannel_authentication_grant<R: Repository>(
         .map(String::from)
         .collect::<Vec<_>>();
     let resource = req.resource.iter().cloned().collect::<Vec<_>>();
-    let realm_config = super::token::oauth_realm_config(state, &realm.id);
+    let realm_config = super::token::oauth_realm_config(state, &realm.id)?;
     let audience =
-        qid_core::oauth::resolve_authorization_audience(realm_config?, &[], &resource, &scopes)?;
+        qid_core::oauth::resolve_authorization_audience(realm_config, &[], &resource, &scopes)?;
+    qid_core::oauth::require_resource_target(realm_config, &audience)?;
     let grant = BackchannelAuthenticationGrant {
         auth_req_id_hash: qid_core::util::sha256_base64url(&auth_req_id),
         client_id: req.client_id,

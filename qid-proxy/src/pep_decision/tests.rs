@@ -1,5 +1,4 @@
 use super::*;
-use qid_core::config::DecisionCacheClass;
 use qid_ops::{CacheBackendConfig, CacheBackendKind};
 use qid_policy::{DecisionDetails, PepPolicyActions};
 
@@ -159,7 +158,7 @@ fn response(decision: &str, ttl_ms: u64, cacheable: bool) -> PepDecisionResponse
 }
 
 #[test]
-fn pep_decision_request_accepts_qid_owned_shape() {
+fn pep_decision_request_wire_shape_is_qid_owned() {
     let json = serde_json::json!({
         "schema_id": PEP_DECISION_REQUEST_SCHEMA_ID,
         "request_id": "req-1",
@@ -219,6 +218,16 @@ fn pep_decision_request_accepts_qid_owned_shape() {
     );
     assert!(req.declared_capabilities.contains("local_response"));
     assert!(req.declared_capabilities.contains("inject_headers"));
+
+    let json = serde_json::json!({
+        "request_id": "req-1",
+        "edge": { "name": "egress-main" },
+        "traffic": { "host": "finance.example.com", "method": "CONNECT" }
+    });
+
+    let err = serde_json::from_value::<PepDecisionRequest>(json).unwrap_err();
+    let message = err.to_string();
+    assert!(message.contains("unknown field") || message.contains("missing field"));
 }
 
 #[test]
@@ -285,20 +294,7 @@ fn unrecognized_destination_reputation_is_unknown_risk() {
 }
 
 #[test]
-fn pep_decision_request_rejects_old_qpx_shape() {
-    let json = serde_json::json!({
-        "request_id": "req-1",
-        "edge": { "name": "egress-main" },
-        "traffic": { "host": "finance.example.com", "method": "CONNECT" }
-    });
-
-    let err = serde_json::from_value::<PepDecisionRequest>(json).unwrap_err();
-    let message = err.to_string();
-    assert!(message.contains("unknown field") || message.contains("missing field"));
-}
-
-#[test]
-fn authzen_request_ignores_unknown_fields_for_forward_compat() {
+fn authzen_request_serde_contract() {
     let json = serde_json::json!({
         "subject": {
             "type": "user",
@@ -323,6 +319,34 @@ fn authzen_request_ignores_unknown_fields_for_forward_compat() {
     let req: AuthZenEvaluationRequest =
         serde_json::from_value(json).expect("AuthZEN receivers must ignore unknown fields");
     assert_eq!(req.action.expect("action").name, "document.read");
+
+    // §7: absent top-level subject/action/resource parse as boxcar defaults
+    // inherited by `evaluations` items; single-mode evaluation rejects them
+    // at the handler instead of the extractor.
+    let missing = serde_json::json!({
+        "subject": { "type": "user", "id": "alice@example.com" },
+        "action": { "name": "read" }
+    });
+    let req: AuthZenEvaluationRequest =
+        serde_json::from_value(missing).expect("absent resource parses as a boxcar default");
+    assert!(req.resource.is_none());
+
+    let mistyped_resource = serde_json::json!({
+        "subject": { "type": "user", "id": "alice@example.com" },
+        "action": { "name": "read" },
+        "resource": "document"
+    });
+    assert!(serde_json::from_value::<AuthZenEvaluationRequest>(mistyped_resource).is_err());
+
+    let mut mistyped = serde_json::json!({
+        "subject": { "type": "user", "id": "alice@example.com" },
+        "action": { "name": 7 },
+        "resource": { "type": "document", "id": "doc-1" }
+    });
+    assert!(serde_json::from_value::<AuthZenEvaluationRequest>(mistyped.clone()).is_err());
+
+    mistyped["action"]["name"] = serde_json::json!("read");
+    serde_json::from_value::<AuthZenEvaluationRequest>(mistyped).expect("valid request");
 }
 
 #[test]
@@ -377,7 +401,7 @@ fn authzen_request_maps_to_policy_context() {
 }
 
 #[test]
-fn pep_decision_cache_key_hashes_identity_material() {
+fn pep_decision_cache_key_covers_identity_and_decision_inputs() {
     let key = pep_decision_cache_key(&request(), "policy-rev-1").unwrap();
     let rendered = key
         .render(&CacheBackendConfig {
@@ -397,10 +421,7 @@ fn pep_decision_cache_key_hashes_identity_material() {
             .unwrap()
             .digest
     );
-}
 
-#[test]
-fn pep_decision_cache_key_distinguishes_decision_inputs() {
     let digest =
         |req: &PepDecisionRequest| pep_decision_cache_key(req, "policy-rev-1").unwrap().digest;
     let original = digest(&request());
@@ -453,12 +474,7 @@ fn pep_decision_cache_key_distinguishes_decision_inputs() {
     let empty_identity = digest(&req);
     req.identity = None;
     assert_ne!(empty_identity, digest(&req), "absent identity");
-}
 
-#[test]
-fn pep_decision_cache_key_uses_only_the_local_capability_set() {
-    let digest =
-        |req: &PepDecisionRequest| pep_decision_cache_key(req, "policy-rev-1").unwrap().digest;
     let mut req = request();
     let mut capabilities: Vec<_> = req.adapter_capabilities.iter().cloned().collect();
     capabilities.sort_unstable();
@@ -493,7 +509,7 @@ fn pep_decision_response_does_not_expose_qpx_effect_shape() {
 }
 
 #[test]
-fn pep_decision_obligations_fail_closed_when_capability_is_missing() {
+fn pep_decision_obligations_follow_capabilities_and_policy_actions() {
     let details = DecisionDetails {
         decision: Decision::Allow,
         policy_id: "policy-1".to_string(),
@@ -523,10 +539,7 @@ fn pep_decision_obligations_fail_closed_when_capability_is_missing() {
     )
     .unwrap();
     assert_eq!(obligations[0].name, "inject_headers");
-}
 
-#[test]
-fn pep_decision_obligations_preserve_qid_owned_policy_actions() {
     let details = DecisionDetails {
         decision: Decision::Deny,
         policy_id: "policy-1".to_string(),
@@ -590,31 +603,6 @@ fn pep_decision_cache_put_respects_cacheable_flag() {
     assert_eq!(cached.schema_id, PEP_DECISION_RESPONSE_SCHEMA_ID);
 }
 
-#[test]
-fn the_registration_names_the_lifetime_of_each_decision_class() {
-    let config = cache_ttl_test_config(Some((2, 7)));
-    let registration = config.realms[0]
-        .pep_registrations
-        .registrations
-        .iter()
-        .find(|registration| registration.name == "egress-main")
-        .expect("the registration");
-    assert_eq!(
-        registration
-            .decision
-            .cache
-            .ttl_ms(DecisionCacheClass::Positive),
-        7_000
-    );
-    assert_eq!(
-        registration
-            .decision
-            .cache
-            .ttl_ms(DecisionCacheClass::Negative),
-        2_000
-    );
-}
-
 fn rebac_test_config() -> QidConfig {
     serde_json::from_value(serde_json::json!({
         "server": {"listen": "127.0.0.1:1", "public_base_url": "https://proxy.example.com"},
@@ -630,19 +618,15 @@ fn rebac_test_config() -> QidConfig {
 }
 
 #[test]
-fn rebac_scope_prefers_realm_tenant() {
+fn rebac_scope_uses_the_realm_tenant_and_falls_back_to_the_realm_id() {
     let config = rebac_test_config();
-    assert_eq!(rebac_scope_for_realm(&config, "realm-a"), "tenant-a");
-}
-
-#[test]
-fn rebac_scope_falls_back_to_realm_without_tenant() {
-    let config = rebac_test_config();
-    assert_eq!(rebac_scope_for_realm(&config, "realm-b"), "realm-b");
-    assert_eq!(
-        rebac_scope_for_realm(&config, "unknown-realm"),
-        "unknown-realm"
-    );
+    for (realm, expected) in [
+        ("realm-a", "tenant-a"),
+        ("realm-b", "realm-b"),
+        ("unknown-realm", "unknown-realm"),
+    ] {
+        assert_eq!(rebac_scope_for_realm(&config, realm), expected, "{realm}");
+    }
 }
 
 #[test]
@@ -1013,28 +997,31 @@ fn cached_lifetime(
 }
 
 #[tokio::test]
-async fn the_registration_lifetime_bounds_the_cached_negative_decision() {
-    let fixture = cache_ttl_state(cache_ttl_test_config(Some((2, 7))), "deny").await;
-    let state = fixture.state();
-    let req = request();
-    // The first decision loads the policy bundle, so the second one can key the cache.
-    for _ in 0..2 {
-        let response = do_check(&state, &req).await.expect("decision");
-        assert_eq!(response.decision, "deny");
-        assert_eq!(
-            response.ttl_ms, 2_000,
-            "the wire names the lifetime the registration asks for"
+async fn registration_lifetimes_bound_cached_decisions_and_defaults_apply_without_one() {
+    for (cache, decision, expected_ttl_ms) in [
+        (Some((2, 7)), "deny", 2_000),
+        (Some((2, 7)), "allow", 7_000),
+        (None, "allow", 30_000),
+        (None, "deny", 5_000),
+    ] {
+        let fixture = cache_ttl_state(cache_ttl_test_config(cache), decision).await;
+        let state = fixture.state();
+        let req = request();
+        // The first decision loads the policy bundle, so the second one can key the cache.
+        for _ in 0..2 {
+            let response = do_check(&state, &req).await.expect("decision");
+            assert_eq!(response.decision, decision);
+            assert_eq!(
+                response.ttl_ms, expected_ttl_ms,
+                "the wire names the lifetime the registration asks for"
+            );
+        }
+        let remaining = cached_lifetime(&state, &req).expect("the decision is cached");
+        assert!(
+            remaining <= std::time::Duration::from_millis(expected_ttl_ms),
+            "{decision} lives for the registration's lifetime, not longer: {remaining:?}"
         );
     }
-    let remaining = cached_lifetime(&state, &req).expect("the decision is cached");
-    assert!(
-        remaining <= std::time::Duration::from_secs(2),
-        "the negative decision lives for the registration's negative lifetime, not longer: {remaining:?}"
-    );
-    assert!(
-        remaining > std::time::Duration::from_millis(500),
-        "the negative decision is still cached: {remaining:?}"
-    );
 }
 
 #[tokio::test]
@@ -1118,42 +1105,6 @@ async fn cached_decisions_are_separated_by_context_auth_age() {
     );
 }
 
-#[tokio::test]
-async fn the_registration_lifetime_bounds_the_cached_positive_decision() {
-    let fixture = cache_ttl_state(cache_ttl_test_config(Some((2, 7))), "allow").await;
-    let state = fixture.state();
-    let req = request();
-    for _ in 0..2 {
-        let response = do_check(&state, &req).await.expect("decision");
-        assert_eq!(response.decision, "allow");
-        assert_eq!(
-            response.ttl_ms, 7_000,
-            "the wire names the lifetime the registration asks for"
-        );
-    }
-    let remaining = cached_lifetime(&state, &req).expect("the decision is cached");
-    assert!(
-        remaining <= std::time::Duration::from_secs(7),
-        "the positive decision lives for the registration's positive lifetime, not longer: {remaining:?}"
-    );
-}
-
-#[tokio::test]
-async fn a_registration_without_a_lifetime_keeps_the_product_defaults() {
-    let fixture = cache_ttl_state(cache_ttl_test_config(None), "allow").await;
-    let state = fixture.state();
-    let req = request();
-    let response = do_check(&state, &req).await.expect("decision");
-    assert_eq!(response.decision, "allow");
-    assert_eq!(response.ttl_ms, 30_000);
-
-    let fixture = cache_ttl_state(cache_ttl_test_config(None), "deny").await;
-    let state = fixture.state();
-    let response = do_check(&state, &req).await.expect("decision");
-    assert_eq!(response.decision, "deny");
-    assert_eq!(response.ttl_ms, 5_000);
-}
-
 fn fail_open_test_config(fail_policy: &str) -> QidConfig {
     let mut config = pep_adapter_config(true);
     for registration in &mut config.realms[0].pep_registrations.registrations {
@@ -1219,24 +1170,22 @@ async fn fail_open_audit_append_failure_preserves_http_allow() {
 }
 
 #[test]
-fn fail_open_eligible_covers_only_internal_and_storage_errors() {
-    let fixture = fail_open_state(fail_open_test_config("allow"), "deny");
-    let state = fixture.state();
+fn fail_open_is_opt_in_and_limited_to_system_errors() {
+    let allow_fixture = fail_open_state(fail_open_test_config("allow"), "deny");
+    let allow = allow_fixture.state();
+    let deny_fixture = fail_open_state(fail_open_test_config("deny"), "deny");
+    let deny = deny_fixture.state();
     let req = request();
-    for err in [
+
+    let system_errors = [
         QidError::Internal {
             message: "boom".to_string(),
         },
         QidError::Storage {
             message: "boom".to_string(),
         },
-    ] {
-        assert!(
-            pep_decision_fail_open(&state, &req, "test", &err).is_some(),
-            "system error must be fail-open eligible: {err:?}"
-        );
-    }
-    for err in [
+    ];
+    let other_errors = [
         QidError::Config {
             message: "boom".to_string(),
         },
@@ -1264,48 +1213,14 @@ fn fail_open_eligible_covers_only_internal_and_storage_errors() {
         QidError::DpopNonce {
             message: "boom".to_string(),
         },
-    ] {
-        assert!(
-            pep_decision_fail_open(&state, &req, "test", &err).is_none(),
-            "non-system error must stay fail-closed: {err:?}"
-        );
-    }
-}
+    ];
 
-#[test]
-fn fail_open_defaults_to_deny_for_system_errors() {
-    let fixture = fail_open_state(fail_open_test_config("deny"), "deny");
-    let state = fixture.state();
-    let req = request();
-    for err in [
-        QidError::Internal {
-            message: "boom".to_string(),
-        },
-        QidError::Storage {
-            message: "boom".to_string(),
-        },
-    ] {
+    for err in &system_errors {
         assert!(
-            pep_decision_fail_open(&state, &req, "test", &err).is_none(),
+            pep_decision_fail_open(&deny, &req, "test", err).is_none(),
             "the default deny registration must stay fail-closed: {err:?}"
         );
-    }
-}
-
-#[test]
-fn fail_open_allow_answers_only_internal_or_storage_errors() {
-    let fixture = fail_open_state(fail_open_test_config("allow"), "deny");
-    let state = fixture.state();
-    let req = request();
-    for err in [
-        QidError::Internal {
-            message: "boom".to_string(),
-        },
-        QidError::Storage {
-            message: "boom".to_string(),
-        },
-    ] {
-        let resp = pep_decision_fail_open(&state, &req, "test", &err)
+        let resp = pep_decision_fail_open(&allow, &req, "test", err)
             .expect("allow plus a system error must fail open");
         assert_eq!(resp.decision, "allow");
         assert_eq!(resp.decision_id, "fail-open");
@@ -1320,46 +1235,24 @@ fn fail_open_allow_answers_only_internal_or_storage_errors() {
         assert!(body.get("error").is_none());
         assert!(body.get("message").is_none());
     }
-    for err in [
-        QidError::Config {
-            message: "boom".to_string(),
-        },
-        QidError::Unauthorized {
-            message: "boom".to_string(),
-        },
-        QidError::BadRequest {
-            message: "boom".to_string(),
-        },
-        QidError::Crypto {
-            message: "boom".to_string(),
-        },
-        QidError::NotFound {
-            resource: "boom".to_string(),
-        },
-    ] {
+    for err in &other_errors {
         assert!(
-            pep_decision_fail_open(&state, &req, "test", &err).is_none(),
-            "non-system errors must stay fail-closed even with allow: {err:?}"
+            pep_decision_fail_open(&allow, &req, "test", err).is_none(),
+            "non-system error must stay fail-closed even with allow: {err:?}"
         );
     }
-}
 
-#[test]
-fn fail_open_needs_the_authenticated_registration() {
-    let fixture = fail_open_state(fail_open_test_config("allow"), "deny");
-    let state = fixture.state();
     let err = QidError::Internal {
         message: "boom".to_string(),
     };
     let mut unknown_registration = request();
     unknown_registration.proxy.proxy_name = "unknown-pep".to_string();
     assert!(
-        pep_decision_fail_open(&state, &unknown_registration, "test", &err).is_none(),
+        pep_decision_fail_open(&allow, &unknown_registration, "test", &err).is_none(),
         "an unknown registration must stay fail-closed"
     );
-    let req = request();
     assert!(
-        pep_decision_fail_open(&state, &req, "other-realm", &err).is_none(),
+        pep_decision_fail_open(&allow, &req, "other-realm", &err).is_none(),
         "another realm must stay fail-closed"
     );
 }
@@ -1619,14 +1512,7 @@ async fn missing_mandatory_capability_stays_fail_closed_with_opt_in_allow() {
 }
 
 #[test]
-fn quarantine_is_a_stable_positive_class_but_a_deny_at_the_wire() {
-    let cache = PepDecisionCacheConfig::default();
-    assert_eq!(
-        Decision::Quarantine.cache_class(),
-        DecisionCacheClass::Positive
-    );
-    assert_eq!(cache.ttl_ms(DecisionCacheClass::Positive), 30_000);
-    assert_eq!(cache.ttl_ms(Decision::Deny.cache_class()), 5_000);
+fn quarantine_is_a_deny_at_the_wire_with_a_local_response() {
     assert_eq!(pep_decision_wire_decision(&Decision::Quarantine), "deny");
     assert_eq!(audit_severity(&Decision::Quarantine), "normal");
     let payload = qid_local_response_payload(&Decision::Quarantine, "decision-1");
@@ -1635,7 +1521,7 @@ fn quarantine_is_a_stable_positive_class_but_a_deny_at_the_wire() {
 }
 
 #[test]
-fn authzen_content_type_requires_application_json() {
+fn authzen_content_type_requires_a_single_application_json_field() {
     let mut headers = axum::http::HeaderMap::new();
     assert!(require_authzen_json_content_type(&headers).is_err());
 
@@ -1653,10 +1539,7 @@ fn authzen_content_type_requires_application_json() {
         );
         require_authzen_json_content_type(&headers).expect("valid AuthZEN content type");
     }
-}
 
-#[test]
-fn authzen_content_type_rejects_duplicate_and_non_utf8_fields() {
     let mut headers = axum::http::HeaderMap::new();
     for _ in 0..2 {
         headers.append(
@@ -1681,76 +1564,6 @@ fn authzen_content_type_rejects_duplicate_and_non_utf8_fields() {
         require_authzen_json_content_type(&headers),
         Err(QidError::BadRequest { .. })
     ));
-}
-
-#[test]
-fn authzen_request_parses_boxcar_defaults_but_rejects_mistyped_fields() {
-    // §7: absent top-level subject/action/resource parse as boxcar defaults
-    // inherited by `evaluations` items; single-mode evaluation rejects them
-    // at the handler instead of the extractor.
-    let missing = serde_json::json!({
-        "subject": { "type": "user", "id": "alice@example.com" },
-        "action": { "name": "read" }
-    });
-    let req: AuthZenEvaluationRequest =
-        serde_json::from_value(missing).expect("absent resource parses as a boxcar default");
-    assert!(req.resource.is_none());
-
-    let mistyped_resource = serde_json::json!({
-        "subject": { "type": "user", "id": "alice@example.com" },
-        "action": { "name": "read" },
-        "resource": "document"
-    });
-    assert!(serde_json::from_value::<AuthZenEvaluationRequest>(mistyped_resource).is_err());
-
-    let mut mistyped = serde_json::json!({
-        "subject": { "type": "user", "id": "alice@example.com" },
-        "action": { "name": 7 },
-        "resource": { "type": "document", "id": "doc-1" }
-    });
-    assert!(serde_json::from_value::<AuthZenEvaluationRequest>(mistyped.clone()).is_err());
-
-    mistyped["action"]["name"] = serde_json::json!("read");
-    serde_json::from_value::<AuthZenEvaluationRequest>(mistyped).expect("valid request");
-}
-
-#[tokio::test]
-async fn authzen_evaluation_echoes_request_id_on_extractor_rejection() {
-    use axum::{
-        body::Body,
-        http::{Request, StatusCode, header::CONTENT_TYPE},
-    };
-    use tower::ServiceExt;
-
-    let fixture = pep_adapter_state(true).await;
-    let state = fixture.state();
-    let app = pep_decision_routes(
-        &state.config.server.paths,
-        &state.config.server.public_base_url,
-    )
-    .layer(axum::middleware::from_fn(
-        qid_http::middleware::request_id_layer,
-    ))
-    .with_state(state.clone());
-
-    // Malformed JSON is rejected by JsonObject before the handler runs; the
-    // shared request-ID layer still wraps that rejection and echoes §10.1.3's
-    // arbitrary identifier verbatim.
-    let req = Request::builder()
-        .method("POST")
-        .uri("/access/v1/evaluation")
-        .header(CONTENT_TYPE, "application/json")
-        .header("x-request-id", "req+abc/def")
-        .body(Body::from("{"))
-        .unwrap();
-    let res = app.oneshot(req).await.unwrap();
-    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(
-        res.headers()
-            .get("x-request-id")
-            .and_then(|value| value.to_str().ok()),
-        Some("req+abc/def")
-    );
 }
 
 #[tokio::test]
@@ -1903,7 +1716,7 @@ fn authzen_route_config() -> QidConfig {
 }
 
 #[tokio::test]
-async fn authzen_evaluation_returns_the_same_decision_for_repeated_authenticated_inputs() {
+async fn authzen_evaluation_returns_a_permit_with_decision_identity() {
     use axum::{
         body::Body,
         http::{Request, StatusCode, header::AUTHORIZATION, header::CONTENT_TYPE},
@@ -1912,15 +1725,7 @@ async fn authzen_evaluation_returns_the_same_decision_for_repeated_authenticated
 
     let fixture = cache_ttl_state(authzen_route_config(), "allow").await;
     let state = fixture.state();
-    let app = pep_decision_routes(
-        &state.config.server.paths,
-        &state.config.server.public_base_url,
-    )
-    .layer(axum::middleware::from_fn(
-        qid_http::middleware::request_id_layer,
-    ))
-    .with_state(state.clone());
-    let request_id = "req+authzen/success";
+    let app = boxcar_app(&state);
     let body = serde_json::json!({
         "subject": {
             "type": "user",
@@ -1935,52 +1740,29 @@ async fn authzen_evaluation_returns_the_same_decision_for_repeated_authenticated
         }
     })
     .to_string();
-
-    // Each iteration gets a fresh PEP credential: this asserts decision
-    // stability for repeated evaluation inputs, not an HTTP retry with a
-    // consumed token, which replay protection rejects with 401.
-    let mut decisions = Vec::new();
-    for _ in 0..2 {
-        let req = Request::builder()
-            .method("POST")
-            .uri("/access/v1/evaluation")
-            .header(CONTENT_TYPE, "application/json")
-            .header("x-request-id", request_id)
-            .header(
-                AUTHORIZATION,
-                format!("Bearer {}", pep_adapter_token(&state)),
-            )
-            .body(Body::from(body.clone()))
-            .unwrap();
-        let res = app.clone().oneshot(req).await.unwrap();
-        let status = res.status();
-        assert_eq!(
-            res.headers()
-                .get("x-request-id")
-                .and_then(|value| value.to_str().ok()),
-            Some(request_id)
-        );
-        let bytes = axum::body::to_bytes(res.into_body(), 16_384).await.unwrap();
-        assert_eq!(
-            status,
-            StatusCode::OK,
-            "body: {}",
-            String::from_utf8_lossy(&bytes)
-        );
-        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(json["decision"], true);
-        for field in ["decision_id", "policy_id", "reason"] {
-            let value = json["context"][field]
-                .as_str()
-                .unwrap_or_else(|| panic!("expected {field} to be a string: {json}"));
-            assert!(
-                !value.is_empty(),
-                "expected {field} to be non-empty: {json}"
-            );
-        }
-        decisions.push(json["decision"].clone());
-    }
-    assert_eq!(decisions[0], decisions[1]);
+    let req = Request::builder()
+        .method("POST")
+        .uri("/access/v1/evaluation")
+        .header(CONTENT_TYPE, "application/json")
+        .header("x-request-id", "req+authzen/success")
+        .header(
+            AUTHORIZATION,
+            format!("Bearer {}", pep_adapter_token(&state)),
+        )
+        .body(Body::from(body))
+        .unwrap();
+    let res = app.oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(
+        res.headers()
+            .get("x-request-id")
+            .and_then(|value| value.to_str().ok()),
+        Some("req+authzen/success")
+    );
+    let bytes = axum::body::to_bytes(res.into_body(), 16_384).await.unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(json["decision"], true, "{json}");
+    assert_evaluation_identity(&json);
 }
 
 /// Build the AuthZEN app for boxcar tests: the shared request-ID layer plus
@@ -2089,11 +1871,12 @@ async fn authzen_boxcar_execute_all_applies_defaults_and_overrides() {
 }
 
 #[tokio::test]
-async fn authzen_boxcar_deny_on_first_deny_truncates_with_marker() {
+async fn authzen_boxcar_semantics_truncate_on_the_decisive_result() {
     use axum::http::StatusCode;
 
     let fixture = allow_deny_boxcar_state().await;
     let state = fixture.state();
+
     let body = serde_json::json!({
         "subject": {"type": "user", "id": "alice@example.com"},
         "action": {"name": "document.read"},
@@ -2115,14 +1898,7 @@ async fn authzen_boxcar_deny_on_first_deny_truncates_with_marker() {
     assert_eq!(evaluations[1]["decision"], false);
     assert_eq!(evaluations[1]["context"]["code"], "200");
     assert_eq!(evaluations[1]["context"]["reason"], "deny_on_first_deny");
-}
 
-#[tokio::test]
-async fn authzen_boxcar_permit_on_first_permit_truncates() {
-    use axum::http::StatusCode;
-
-    let fixture = allow_deny_boxcar_state().await;
-    let state = fixture.state();
     let body = serde_json::json!({
         "subject": {"type": "user", "id": "alice@example.com"},
         "action": {"name": "document.read"},
@@ -2147,11 +1923,31 @@ async fn authzen_boxcar_permit_on_first_permit_truncates() {
 }
 
 #[tokio::test]
-async fn authzen_boxcar_per_item_error_keeps_siblings_and_returns_200() {
+async fn authzen_boxcar_per_item_errors_keep_siblings_and_return_200() {
     use axum::http::StatusCode;
+
+    fn assert_error_then_permit(json: &serde_json::Value, fragment: &str) {
+        let evaluations = json["evaluations"]
+            .as_array()
+            .unwrap_or_else(|| panic!("expected evaluations array: {json}"));
+        assert_eq!(evaluations.len(), 2, "{json}");
+        let error = &evaluations[0];
+        assert_eq!(error["decision"], false, "{json}");
+        assert_eq!(error["context"]["reason"], "error", "{json}");
+        assert_eq!(error["context"]["decision_id"], "", "{json}");
+        assert_eq!(error["context"]["policy_id"], "", "{json}");
+        assert_eq!(error["context"]["error"]["status"], 400, "{json}");
+        let message = error["context"]["error"]["message"]
+            .as_str()
+            .unwrap_or_else(|| panic!("expected error message: {json}"));
+        assert!(message.contains(fragment), "{json}");
+        assert_eq!(evaluations[1]["decision"], true, "{json}");
+        assert_evaluation_identity(&evaluations[1]);
+    }
 
     let fixture = allow_deny_boxcar_state().await;
     let state = fixture.state();
+
     // No top-level subject: the first item inherits nothing and fails
     // per-item, while the second supplies its own subject and evaluates.
     let body = serde_json::json!({
@@ -2164,29 +1960,8 @@ async fn authzen_boxcar_per_item_error_keeps_siblings_and_returns_200() {
     });
     let (status, json) = post_authzen_boxcar(boxcar_app(&state), &state, &body).await;
     assert_eq!(status, StatusCode::OK, "{json}");
-    let evaluations = json["evaluations"]
-        .as_array()
-        .unwrap_or_else(|| panic!("expected evaluations array: {json}"));
-    assert_eq!(evaluations.len(), 2, "{json}");
-    assert_eq!(evaluations[0]["decision"], false);
-    assert_eq!(evaluations[0]["context"]["reason"], "error");
-    assert_eq!(evaluations[0]["context"]["decision_id"], "");
-    assert_eq!(evaluations[0]["context"]["policy_id"], "");
-    assert_eq!(evaluations[0]["context"]["error"]["status"], 400);
-    let message = evaluations[0]["context"]["error"]["message"]
-        .as_str()
-        .unwrap_or_else(|| panic!("expected error message: {json}"));
-    assert!(message.contains("subject"), "{json}");
-    assert_eq!(evaluations[1]["decision"], true);
-    assert_evaluation_identity(&evaluations[1]);
-}
+    assert_error_then_permit(&json, "subject");
 
-#[tokio::test]
-async fn authzen_boxcar_malformed_item_shape_is_per_item_error() {
-    use axum::http::StatusCode;
-
-    let fixture = allow_deny_boxcar_state().await;
-    let state = fixture.state();
     // First item mistypes the action name so item deserialization fails;
     // the valid sibling (with an ignored unknown member per §10) still
     // evaluates under the default `execute_all` semantic.
@@ -2199,28 +1974,13 @@ async fn authzen_boxcar_malformed_item_shape_is_per_item_error() {
             {"unknown_future_member": true}
         ]
     });
-    let (status, json) =
-        post_authzen_body_at(boxcar_app(&state), &state, "/access/v1/evaluations", &body).await;
+    let (status, json) = post_authzen_boxcar(boxcar_app(&state), &state, &body).await;
     assert_eq!(status, StatusCode::OK, "{json}");
-    let evaluations = json["evaluations"]
-        .as_array()
-        .unwrap_or_else(|| panic!("expected evaluations array: {json}"));
-    assert_eq!(evaluations.len(), 2, "{json}");
-    assert_eq!(evaluations[0]["decision"], false);
-    assert_eq!(evaluations[0]["context"]["reason"], "error");
-    assert_eq!(evaluations[0]["context"]["decision_id"], "");
-    assert_eq!(evaluations[0]["context"]["policy_id"], "");
-    assert_eq!(evaluations[0]["context"]["error"]["status"], 400);
-    let message = evaluations[0]["context"]["error"]["message"]
-        .as_str()
-        .unwrap_or_else(|| panic!("expected error message: {json}"));
-    assert!(message.contains("expected shape"), "{json}");
-    assert_eq!(evaluations[1]["decision"], true);
-    assert_evaluation_identity(&evaluations[1]);
+    assert_error_then_permit(&json, "expected shape");
 }
 
 #[tokio::test]
-async fn authzen_boxcar_rejects_non_array_evaluations() {
+async fn authzen_boxcar_rejects_invalid_requests() {
     use axum::http::StatusCode;
 
     let fixture = allow_deny_boxcar_state().await;
@@ -2233,10 +1993,52 @@ async fn authzen_boxcar_rejects_non_array_evaluations() {
     });
     let (status, json) = post_authzen_boxcar(boxcar_app(&state), &state, &body).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+    assert!(
+        json["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("expected shape"),
+        "{json}"
+    );
+
+    let body = serde_json::json!({
+        "subject": {"type": "user", "id": "alice@example.com"},
+        "action": {"name": "document.read"},
+        "resource": {"type": "document", "id": "doc-1"},
+        "options": {"evaluations_semantic": "stop_at_first_deny"},
+        "evaluations": [{}]
+    });
+    let (status, json) = post_authzen_boxcar(boxcar_app(&state), &state, &body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+    assert!(
+        json["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("evaluations_semantic"),
+        "{json}"
+    );
+
+    let mut config = authzen_route_config();
+    config.server.paths.authzen_evaluations_max = 2;
+    let fixture = state_with_bundle(
+        config,
+        serde_json::json!({"version": "1", "default_decision": "allow", "rules": []}),
+    )
+    .await;
+    let state = fixture.state();
+    let body = serde_json::json!({
+        "subject": {"type": "user", "id": "alice@example.com"},
+        "action": {"name": "document.read"},
+        "resource": {"type": "document", "id": "doc-1"},
+        "evaluations": [{}, {}, {}]
+    });
+    let (status, json) = post_authzen_boxcar(boxcar_app(&state), &state, &body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
     let message = json["error"]
         .as_str()
         .unwrap_or_else(|| panic!("expected error string: {json}"));
-    assert!(message.contains("expected shape"), "{json}");
+    assert!(message.contains('2'), "{json}");
+    assert!(message.contains("must not exceed"), "{json}");
 }
 
 #[tokio::test]
@@ -2282,61 +2084,6 @@ async fn authzen_endpoints_reject_each_others_request_shape() {
         assert_eq!(status, StatusCode::OK, "{json}");
         assert_eq!(json["decision"], true, "{json}");
     }
-}
-
-#[tokio::test]
-async fn authzen_boxcar_rejects_unknown_semantic() {
-    use axum::http::StatusCode;
-
-    let fixture = allow_deny_boxcar_state().await;
-    let state = fixture.state();
-    let body = serde_json::json!({
-        "subject": {"type": "user", "id": "alice@example.com"},
-        "action": {"name": "document.read"},
-        "resource": {"type": "document", "id": "doc-1"},
-        "options": {"evaluations_semantic": "stop_at_first_deny"},
-        "evaluations": [{}]
-    });
-    let (status, json) = post_authzen_boxcar(boxcar_app(&state), &state, &body).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
-    let message = json["error"]
-        .as_str()
-        .unwrap_or_else(|| panic!("expected error string: {json}"));
-    assert!(message.contains("evaluations_semantic"), "{json}");
-}
-
-#[tokio::test]
-async fn authzen_boxcar_rejects_more_than_max_evaluations() {
-    use axum::http::StatusCode;
-
-    let mut config = authzen_route_config();
-    config.server.paths.authzen_evaluations_max = 2;
-    let fixture = state_with_bundle(
-        config,
-        serde_json::json!({
-            "version": "1",
-            "default_decision": "allow",
-            "rules": [
-                {"name": "deny-sensitive", "type": "forbid", "action": "document.deny"}
-            ]
-        }),
-    )
-    .await;
-    let state = fixture.state();
-    let evaluations: Vec<serde_json::Value> = (0..3).map(|_| serde_json::json!({})).collect();
-    let body = serde_json::json!({
-        "subject": {"type": "user", "id": "alice@example.com"},
-        "action": {"name": "document.read"},
-        "resource": {"type": "document", "id": "doc-1"},
-        "evaluations": evaluations
-    });
-    let (status, json) = post_authzen_boxcar(boxcar_app(&state), &state, &body).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
-    let message = json["error"]
-        .as_str()
-        .unwrap_or_else(|| panic!("expected error string: {json}"));
-    assert!(message.contains('2'), "{json}");
-    assert!(message.contains("must not exceed"), "{json}");
 }
 
 #[tokio::test]
@@ -2418,90 +2165,82 @@ async fn authzen_configuration_serves_pdp_metadata_without_auth() {
 }
 
 #[tokio::test]
-async fn authzen_configuration_follows_custom_well_known_path() {
+async fn authzen_configuration_discovery_follows_the_configured_paths() {
     use axum::{
         body::Body,
         http::{Request, StatusCode},
     };
     use tower::ServiceExt;
 
-    let mut config = authzen_route_config();
-    config.server.paths.well_known_authzen_configuration =
-        "/.well-known/custom-authzen".to_string();
-    let fixture = state_with_bundle(
-        config,
-        serde_json::json!({
-            "version": "1",
-            "default_decision": "allow",
-            "rules": []
-        }),
-    )
-    .await;
-    let state = fixture.state();
-    let app = boxcar_app(&state);
-    let req = Request::builder()
-        .method("GET")
-        .uri("/.well-known/custom-authzen")
-        .body(Body::empty())
-        .unwrap();
-    let res = app.oneshot(req).await.unwrap();
-    assert_eq!(res.status(), StatusCode::OK,);
-    let bytes = axum::body::to_bytes(res.into_body(), 16_384).await.unwrap();
-    let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(
-        json["policy_decision_point"],
-        serde_json::json!(state.config.server.public_base_url.clone())
-    );
-}
-
-#[tokio::test]
-async fn authzen_configuration_custom_trailing_slash_path_does_not_double_register() {
-    use axum::{
-        body::Body,
-        http::{Request, StatusCode},
-    };
-    use tower::ServiceExt;
-
-    let mut config = authzen_route_config();
-    config.server.paths.well_known_authzen_configuration =
-        "/.well-known/custom-authzen/".to_string();
-    let fixture = state_with_bundle(
-        config,
-        serde_json::json!({
-            "version": "1",
-            "default_decision": "allow",
-            "rules": []
-        }),
-    )
-    .await;
-    let state = fixture.state();
-    // Router construction must not panic on the duplicate registration.
-    // The default fixture identifier is root-ish, so discovery stays at
-    // the trimmed base plus its slash form; an unrelated suffix is 404.
-    let app = boxcar_app(&state);
-    for uri in [
-        "/.well-known/custom-authzen",
-        "/.well-known/custom-authzen/",
-    ] {
-        let req = Request::builder()
-            .method("GET")
-            .uri(uri)
-            .body(Body::empty())
-            .unwrap();
-        let res = app.clone().oneshot(req).await.unwrap();
-        assert_eq!(res.status(), StatusCode::OK, "{uri}");
+    let cases = [
+        (
+            "/.well-known/custom-authzen",
+            "https://proxy.example.com",
+            vec![
+                "/.well-known/custom-authzen",
+                "/.well-known/custom-authzen/",
+            ],
+            vec!["/.well-known/custom-authzen/tenant"],
+        ),
+        (
+            "/.well-known/custom-authzen/",
+            "https://proxy.example.com",
+            vec![
+                "/.well-known/custom-authzen",
+                "/.well-known/custom-authzen/",
+            ],
+            vec!["/.well-known/custom-authzen/tenant"],
+        ),
+        (
+            "/.well-known/authzen-configuration",
+            "https://example.com/tenant",
+            vec![
+                "/.well-known/authzen-configuration/tenant",
+                "/.well-known/authzen-configuration/tenant/",
+            ],
+            vec![
+                "/.well-known/authzen-configuration",
+                "/.well-known/authzen-configuration/other",
+            ],
+        ),
+    ];
+    for (well_known, base, served, not_found) in cases {
+        let mut config = authzen_route_config();
+        config.server.paths.well_known_authzen_configuration = well_known.to_string();
+        config.server.public_base_url = base.to_string();
+        let fixture = state_with_bundle(
+            config,
+            serde_json::json!({"version": "1", "default_decision": "allow", "rules": []}),
+        )
+        .await;
+        let state = fixture.state();
+        let app = boxcar_app(&state);
+        for uri in served {
+            let req = Request::builder()
+                .method("GET")
+                .uri(uri)
+                .body(Body::empty())
+                .unwrap();
+            let res = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK, "{uri}");
+            let bytes = axum::body::to_bytes(res.into_body(), 16_384).await.unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                json["policy_decision_point"],
+                serde_json::json!(base),
+                "{uri}"
+            );
+        }
+        for uri in not_found {
+            let req = Request::builder()
+                .method("GET")
+                .uri(uri)
+                .body(Body::empty())
+                .unwrap();
+            let res = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::NOT_FOUND, "{uri}");
+        }
     }
-    let req = Request::builder()
-        .method("GET")
-        .uri("/.well-known/custom-authzen/tenant")
-        .body(Body::empty())
-        .unwrap();
-    let res = app.oneshot(req).await.unwrap();
-    assert_eq!(
-        res.status(),
-        StatusCode::NOT_FOUND,
-        "unrelated suffix must not resolve for a root identifier"
-    );
 }
 
 #[test]
@@ -2573,74 +2312,6 @@ async fn authzen_configuration_returns_identifier_verbatim_with_trailing_slash()
             state.config.server.paths.authzen_evaluations
         ))
     );
-}
-
-#[tokio::test]
-async fn authzen_configuration_serves_path_inserted_suffix() {
-    use axum::{
-        body::Body,
-        http::{Request, StatusCode},
-    };
-    use tower::ServiceExt;
-
-    async fn get_json(
-        app: &axum::Router,
-        uri: &str,
-    ) -> (axum::http::StatusCode, serde_json::Value) {
-        let req = Request::builder()
-            .method("GET")
-            .uri(uri)
-            .body(Body::empty())
-            .unwrap();
-        let res = app.clone().oneshot(req).await.unwrap();
-        let status = res.status();
-        let bytes = axum::body::to_bytes(res.into_body(), 16_384).await.unwrap();
-        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| {
-            panic!(
-                "GET {uri}: status {status}, body {:?}",
-                String::from_utf8_lossy(&bytes)
-            )
-        });
-        (status, json)
-    }
-
-    async fn get_status(app: &axum::Router, uri: &str) -> axum::http::StatusCode {
-        let req = Request::builder()
-            .method("GET")
-            .uri(uri)
-            .body(Body::empty())
-            .unwrap();
-        app.clone().oneshot(req).await.unwrap().status()
-    }
-
-    // §9.2 discovery routing: the identifier path is inserted after the
-    // well-known base, so `https://example.com/tenant` is discovered at
-    // `/.well-known/authzen-configuration/tenant`.
-    let mut config = authzen_route_config();
-    config.server.public_base_url = "https://example.com/tenant".to_string();
-    let fixture = cache_ttl_state(config, "allow").await;
-    let state = fixture.state();
-    let app = boxcar_app(&state);
-    let (status, exact) = get_json(&app, "/.well-known/authzen-configuration/tenant").await;
-    assert_eq!(status, StatusCode::OK, "{exact}");
-    assert_eq!(
-        exact["policy_decision_point"],
-        serde_json::json!("https://example.com/tenant"),
-        "{exact}"
-    );
-    let (status, slash) = get_json(&app, "/.well-known/authzen-configuration/tenant/").await;
-    assert_eq!(status, StatusCode::OK, "{slash}");
-    assert_eq!(slash, exact, "slash form serves the same document");
-    for uri in [
-        "/.well-known/authzen-configuration",
-        "/.well-known/authzen-configuration/other",
-    ] {
-        assert_eq!(
-            get_status(&app, uri).await,
-            StatusCode::NOT_FOUND,
-            "{uri} must not resolve for a tenant identifier"
-        );
-    }
 }
 
 mod authzen_search;

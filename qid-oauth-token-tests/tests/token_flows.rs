@@ -1297,269 +1297,159 @@ async fn saml_replay_store_failure_returns_generic_server_error_without_token() 
 }
 
 #[tokio::test]
-async fn saml_missing_decryption_key_returns_invalid_grant() {
-    let issuer = "https://saml-idp.example.com";
-    let cert = include_str!("../../qid-oauth/tests/data/test-sp.crt");
-    let mut config = config_with_saml_trust(issuer, cert);
-    config.realms[0].protocols.oauth.resource_servers =
-        vec![test_server("api://saml", &["saml"], "introspection-client")];
-    let (app, token_path, _, db) = setup_with_config(config).await;
-    let encrypted_assertion = "<samlp:Response><saml:EncryptedAssertion><xenc:EncryptedData/></saml:EncryptedAssertion></samlp:Response>";
-    let form = format!(
-        "grant_type=urn:ietf:params:oauth:grant-type:saml2-bearer&client_id=saml-bearer-client&client_secret=secret&assertion={}&audience=api://saml&scope=saml",
-        urlencoding::encode(encrypted_assertion)
-    );
-
-    let response = post_form(app, &token_path, form).await;
-    assert_saml_invalid_grant(response).await;
-
-    db.close().await;
-}
-
-#[tokio::test]
-async fn saml_unreadable_configured_decryption_key_returns_generic_server_error() {
+async fn saml_decryption_key_configuration_failures_are_generic() {
     let issuer = "https://saml-idp.example.com";
     let cert = include_str!("../../qid-oauth/tests/data/test-sp.crt");
     let key_dir = tempfile::tempdir().unwrap();
-    let key_path = key_dir.path().join("missing-idp-key.pem");
-    assert!(!key_path.exists());
-    let mut config = config_with_saml_trust(issuer, cert);
-    config.realms[0].protocols.saml.idp_encryption_key_pem_path =
-        Some(key_path.to_string_lossy().into_owned());
-    config.realms[0].protocols.oauth.resource_servers =
-        vec![test_server("api://saml", &["saml"], "introspection-client")];
-    let (app, token_path, _, db) = setup_with_config(config).await;
-    let encrypted_assertion = "<samlp:Response><saml:EncryptedAssertion><xenc:EncryptedData/></saml:EncryptedAssertion></samlp:Response>";
-    let form = format!(
-        "grant_type=urn:ietf:params:oauth:grant-type:saml2-bearer&client_id=saml-bearer-client&client_secret=secret&assertion={}&audience=api://saml&scope=saml",
-        urlencoding::encode(encrypted_assertion)
-    );
+    let missing_key = key_dir.path().join("missing-idp-key.pem");
+    let non_utf8_key = key_dir.path().join("invalid-encoding-idp-key.pem");
+    std::fs::write(&non_utf8_key, [0xff, 0xfe]).unwrap();
+    let malformed_key = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../qid-oauth/tests/data/test-sp.crt");
 
-    let response = post_form(app, &token_path, form).await;
-    let body = assert_saml_server_error(response).await;
-    assert!(
-        !body
-            .to_string()
-            .contains(key_path.to_string_lossy().as_ref())
-    );
+    // An absent key rejects encrypted assertions as caller error; a configured
+    // key that cannot be used is a server error whose path must not leak.
+    for (label, key_path, server_error) in [
+        ("not configured", None, false),
+        ("missing file", Some(missing_key), true),
+        ("not a private key", Some(malformed_key), true),
+        ("non-utf8", Some(non_utf8_key), true),
+    ] {
+        let mut config = config_with_saml_trust(issuer, cert);
+        config.realms[0].protocols.saml.idp_encryption_key_pem_path = key_path
+            .as_ref()
+            .map(|path| path.to_string_lossy().into_owned());
+        config.realms[0].protocols.oauth.resource_servers =
+            vec![test_server("api://saml", &["saml"], "introspection-client")];
+        let (app, token_path, _, db) = setup_with_config(config).await;
+        let encrypted_assertion = r#"<samlp:Response><saml:EncryptedAssertion><xenc:EncryptedData><xenc:IV>AAAAAAAAAAAAAAAA</xenc:IV><xenc:EncryptedKey><xenc:CipherValue>AQ==</xenc:CipherValue></xenc:EncryptedKey><xenc:CipherValue>AQ==</xenc:CipherValue></xenc:EncryptedData></saml:EncryptedAssertion></samlp:Response>"#;
+        let form = format!(
+            "grant_type=urn:ietf:params:oauth:grant-type:saml2-bearer&client_id=saml-bearer-client&client_secret=secret&assertion={}&audience=api://saml&scope=saml",
+            urlencoding::encode(encrypted_assertion)
+        );
 
-    db.close().await;
+        let response = post_form(app, &token_path, form).await;
+        if server_error {
+            let body = assert_saml_server_error(response).await;
+            let key_path = key_path.unwrap();
+            assert!(
+                !body
+                    .to_string()
+                    .contains(key_path.to_string_lossy().as_ref()),
+                "{label}"
+            );
+        } else {
+            assert_saml_invalid_grant(response).await;
+        }
+        db.close().await;
+    }
 }
 
 #[tokio::test]
-async fn saml_malformed_decryption_key_returns_generic_server_error() {
+async fn saml_bearer_grant_rejects_untrusted_providers() {
     let issuer = "https://saml-idp.example.com";
-    let cert = include_str!("../../qid-oauth/tests/data/test-sp.crt");
-    let mut config = config_with_saml_trust(issuer, cert);
-    config.realms[0].protocols.saml.idp_encryption_key_pem_path = Some(
-        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../qid-oauth/tests/data/test-sp.crt")
-            .to_string_lossy()
-            .into_owned(),
-    );
-    config.realms[0].protocols.oauth.resource_servers =
-        vec![test_server("api://saml", &["saml"], "introspection-client")];
-    let (app, token_path, _, db) = setup_with_config(config).await;
-    let encrypted_assertion = r#"<samlp:Response><saml:EncryptedAssertion><xenc:EncryptedData><xenc:IV>AAAAAAAAAAAAAAAA</xenc:IV><xenc:EncryptedKey><xenc:CipherValue>AQ==</xenc:CipherValue></xenc:EncryptedKey><xenc:CipherValue>AQ==</xenc:CipherValue></xenc:EncryptedData></saml:EncryptedAssertion></samlp:Response>"#;
-    let form = format!(
-        "grant_type=urn:ietf:params:oauth:grant-type:saml2-bearer&client_id=saml-bearer-client&client_secret=secret&assertion={}&audience=api://saml&scope=saml",
-        urlencoding::encode(encrypted_assertion)
-    );
+    let sp_cert = include_str!("../../qid-oauth/tests/data/test-sp.crt");
+    let sp_key = include_str!("../../qid-oauth/tests/data/test-sp.key");
+    let untrusted_cert = include_str!("../../qid-oauth/tests/data/test-untrusted-saml.crt");
+    let untrusted_key = include_str!("../../qid-oauth/tests/data/test-untrusted-saml.key");
 
-    let response = post_form(app, &token_path, form).await;
-    assert_saml_server_error(response).await;
-
-    db.close().await;
-}
-
-#[tokio::test]
-async fn saml_non_utf8_configured_decryption_key_returns_generic_server_error() {
-    let issuer = "https://saml-idp.example.com";
-    let cert = include_str!("../../qid-oauth/tests/data/test-sp.crt");
-    let key_dir = tempfile::tempdir().unwrap();
-    let key_path = key_dir.path().join("invalid-encoding-idp-key.pem");
-    std::fs::write(&key_path, [0xff, 0xfe]).unwrap();
-    let mut config = config_with_saml_trust(issuer, cert);
-    config.realms[0].protocols.saml.idp_encryption_key_pem_path =
-        Some(key_path.to_string_lossy().into_owned());
-    config.realms[0].protocols.oauth.resource_servers =
-        vec![test_server("api://saml", &["saml"], "introspection-client")];
-    let (app, token_path, _, db) = setup_with_config(config).await;
-    let encrypted_assertion = r#"<samlp:Response><saml:EncryptedAssertion><xenc:EncryptedData><xenc:IV>AAAAAAAAAAAAAAAA</xenc:IV><xenc:EncryptedKey><xenc:CipherValue>AQ==</xenc:CipherValue></xenc:EncryptedKey><xenc:CipherValue>AQ==</xenc:CipherValue></xenc:EncryptedData></saml:EncryptedAssertion></samlp:Response>"#;
-    let form = format!(
-        "grant_type=urn:ietf:params:oauth:grant-type:saml2-bearer&client_id=saml-bearer-client&client_secret=secret&assertion={}&audience=api://saml&scope=saml",
-        urlencoding::encode(encrypted_assertion)
-    );
-
-    let response = post_form(app, &token_path, form).await;
-    let body = assert_saml_server_error(response).await;
-    assert!(
-        !body
-            .to_string()
-            .contains(key_path.to_string_lossy().as_ref())
-    );
-
-    db.close().await;
-}
-
-#[tokio::test]
-async fn saml_bearer_grant_rejects_default_config_without_inbound_trust() {
-    let (app, token_path, _, db) = setup().await;
-    let assertion = build_saml_bearer_assertion(
-        "saml-no-trust-subject",
-        &format!("https://id.example.com{token_path}"),
-        util::now_seconds() + 300,
-    );
-    let body = format!(
-        "grant_type=urn:ietf:params:oauth:grant-type:saml2-bearer&client_id=saml-bearer-client&client_secret=secret&assertion={}",
-        urlencoding::encode(&assertion)
-    );
-    let response = post_form(app, &token_path, body).await;
-    assert_saml_invalid_grant(response).await;
-    db.close().await;
-}
-
-#[tokio::test]
-async fn saml_bearer_grant_rejects_unconfigured_issuer_even_with_trusted_key() {
-    let (app, token_path, _, db) = setup_with_saml_trust(
-        "https://saml-idp.example.com",
-        include_str!("../../qid-oauth/tests/data/test-sp.crt"),
-    )
-    .await;
-    let assertion = build_saml_bearer_assertion_with(
-        "saml-unknown-issuer-subject",
-        &format!("https://id.example.com{token_path}"),
-        util::now_seconds() + 300,
-        "https://unknown-saml-idp.example.com",
-        include_str!("../../qid-oauth/tests/data/test-sp.crt"),
-        include_str!("../../qid-oauth/tests/data/test-sp.key"),
-    );
-    let body = format!(
-        "grant_type=urn:ietf:params:oauth:grant-type:saml2-bearer&client_id=saml-bearer-client&client_secret=secret&assertion={}",
-        urlencoding::encode(&assertion)
-    );
-    let response = post_form(app, &token_path, body).await;
-    assert_saml_invalid_grant(response).await;
-    db.close().await;
-}
-
-#[tokio::test]
-async fn saml_bearer_grant_rejects_matching_issuer_signed_by_untrusted_keyinfo_key() {
-    let (app, token_path, _, db) = setup_with_saml_trust(
-        "https://saml-idp.example.com",
-        include_str!("../../qid-oauth/tests/data/test-sp.crt"),
-    )
-    .await;
-    // This synthetic cert/key is test-only and deliberately differs from the configured trust.
-    let assertion = build_saml_bearer_assertion_with(
-        "saml-untrusted-key-subject",
-        &format!("https://id.example.com{token_path}"),
-        util::now_seconds() + 300,
-        "https://saml-idp.example.com",
-        include_str!("../../qid-oauth/tests/data/test-untrusted-saml.crt"),
-        include_str!("../../qid-oauth/tests/data/test-untrusted-saml.key"),
-    );
-    let body = format!(
-        "grant_type=urn:ietf:params:oauth:grant-type:saml2-bearer&client_id=saml-bearer-client&client_secret=secret&assertion={}",
-        urlencoding::encode(&assertion)
-    );
-    let response = post_form(app, &token_path, body).await;
-    assert_saml_invalid_grant(response).await;
-    db.close().await;
-}
-
-#[tokio::test]
-async fn saml_bearer_grant_rejects_a_key_trusted_for_a_different_issuer() {
-    let mut config = config_with_saml_trust(
-        "https://saml-idp-a.example.com",
-        include_str!("../../qid-oauth/tests/data/test-sp.crt"),
-    );
-    config.realms[0]
+    let trusted = config_with_saml_trust(issuer, sp_cert);
+    let mut cross_issuer = config_with_saml_trust("https://saml-idp-a.example.com", sp_cert);
+    cross_issuer.realms[0]
         .protocols
         .federation
         .inbound_providers
         .push(saml_inbound_provider(
             "https://saml-idp-b.example.com",
-            include_str!("../../qid-oauth/tests/data/test-untrusted-saml.crt"),
+            untrusted_cert,
         ));
-    let (app, token_path, _, db) = setup_with_config(config).await;
-    let assertion = build_saml_bearer_assertion_with(
-        "saml-cross-issuer-subject",
-        &format!("https://id.example.com{token_path}"),
-        util::now_seconds() + 300,
-        "https://saml-idp-b.example.com",
-        include_str!("../../qid-oauth/tests/data/test-sp.crt"),
-        include_str!("../../qid-oauth/tests/data/test-sp.key"),
-    );
-    let body = format!(
-        "grant_type=urn:ietf:params:oauth:grant-type:saml2-bearer&client_id=saml-bearer-client&client_secret=secret&assertion={}",
-        urlencoding::encode(&assertion)
-    );
-    let response = post_form(app, &token_path, body).await;
-    assert_saml_invalid_grant(response).await;
-    db.close().await;
+    let mut federation_disabled = config_with_saml_trust(issuer, sp_cert);
+    federation_disabled.realms[0].protocols.federation.enabled = false;
+
+    for (_case, config, assertion_issuer, cert, key) in [
+        (
+            "no inbound trust",
+            test_helpers::test_config(),
+            issuer,
+            sp_cert,
+            sp_key,
+        ),
+        (
+            "unconfigured issuer",
+            trusted.clone(),
+            "https://unknown-saml-idp.example.com",
+            sp_cert,
+            sp_key,
+        ),
+        (
+            "untrusted signing key",
+            trusted.clone(),
+            issuer,
+            untrusted_cert,
+            untrusted_key,
+        ),
+        (
+            "key trusted for another issuer",
+            cross_issuer,
+            "https://saml-idp-b.example.com",
+            sp_cert,
+            sp_key,
+        ),
+        (
+            "federation disabled",
+            federation_disabled,
+            issuer,
+            sp_cert,
+            sp_key,
+        ),
+    ] {
+        let (app, token_path, _, db) = setup_with_config(config).await;
+        let assertion = build_saml_bearer_assertion_with(
+            "saml-untrusted-subject",
+            &format!("https://id.example.com{token_path}"),
+            util::now_seconds() + 300,
+            assertion_issuer,
+            cert,
+            key,
+        );
+        let body = format!(
+            "grant_type=urn:ietf:params:oauth:grant-type:saml2-bearer&client_id=saml-bearer-client&client_secret=secret&assertion={}",
+            urlencoding::encode(&assertion)
+        );
+        let response = post_form(app, &token_path, body).await;
+        assert_saml_invalid_grant(response).await;
+        db.close().await;
+    }
 }
 
 #[tokio::test]
-async fn saml_bearer_grant_rejects_provider_when_federation_is_disabled() {
-    let mut config = config_with_saml_trust(
-        "https://saml-idp.example.com",
-        include_str!("../../qid-oauth/tests/data/test-sp.crt"),
-    );
-    config.realms[0].protocols.federation.enabled = false;
-    let (app, token_path, _, db) = setup_with_config(config).await;
-    let assertion = build_saml_bearer_assertion(
-        "saml-disabled-federation-subject",
-        &format!("https://id.example.com{token_path}"),
-        util::now_seconds() + 300,
-    );
-    let body = format!(
-        "grant_type=urn:ietf:params:oauth:grant-type:saml2-bearer&client_id=saml-bearer-client&client_secret=secret&assertion={}",
-        urlencoding::encode(&assertion)
-    );
-    let response = post_form(app, &token_path, body).await;
-    assert_saml_invalid_grant(response).await;
-    db.close().await;
-}
-
-#[tokio::test]
-async fn token_exchange_saml_subject_rejects_without_inbound_trust() {
+async fn token_exchange_saml_subject_and_actor_reject_without_inbound_trust() {
     let (app, token_path, _, db) = setup().await;
-    let assertion = build_saml_bearer_assertion(
-        "saml-exchange-subject",
-        &format!("https://id.example.com{token_path}"),
-        util::now_seconds() + 300,
-    );
-    let body = format!(
-        "grant_type=urn:ietf:params:oauth:grant-type:token-exchange&client_id=exchange-client&client_secret=secret&subject_token_type=urn:ietf:params:oauth:token-type:saml2&subject_token={}&audience=api://delegated&scope=delegated",
-        urlencoding::encode(&assertion)
-    );
-    let response = post_form(app, &token_path, body).await;
-    assert_saml_invalid_grant(response).await;
-    db.close().await;
-}
-
-#[tokio::test]
-async fn token_exchange_saml_actor_rejects_without_inbound_trust() {
-    let (app, token_path, _, db) = setup().await;
-    let subject_token = mint_access_token(
+    let audience = format!("https://id.example.com{token_path}");
+    let expires_at = util::now_seconds() + 300;
+    let subject_assertion =
+        build_saml_bearer_assertion("saml-exchange-subject", &audience, expires_at);
+    let actor_assertion = build_saml_bearer_assertion("saml-exchange-actor", &audience, expires_at);
+    let access_token = mint_access_token(
         app.clone(),
         &token_path,
         "grant_type=client_credentials&client_id=exchange-client&client_secret=secret&scope=delegated",
     )
     .await;
-    let actor_assertion = build_saml_bearer_assertion(
-        "saml-exchange-actor",
-        &format!("https://id.example.com{token_path}"),
-        util::now_seconds() + 300,
-    );
-    let body = format!(
-        "grant_type=urn:ietf:params:oauth:grant-type:token-exchange&client_id=exchange-client&client_secret=secret&subject_token_type=urn:ietf:params:oauth:token-type:access_token&subject_token={}&actor_token_type=urn:ietf:params:oauth:token-type:saml2&actor_token={}&scope=delegated",
-        urlencoding::encode(&subject_token),
-        urlencoding::encode(&actor_assertion)
-    );
-    let response = post_form(app, &token_path, body).await;
-    assert_saml_invalid_grant(response).await;
+    for form in [
+        format!(
+            "grant_type=urn:ietf:params:oauth:grant-type:token-exchange&client_id=exchange-client&client_secret=secret&subject_token_type=urn:ietf:params:oauth:token-type:saml2&subject_token={}&audience=api://delegated&scope=delegated",
+            urlencoding::encode(&subject_assertion)
+        ),
+        format!(
+            "grant_type=urn:ietf:params:oauth:grant-type:token-exchange&client_id=exchange-client&client_secret=secret&subject_token_type=urn:ietf:params:oauth:token-type:access_token&subject_token={}&actor_token_type=urn:ietf:params:oauth:token-type:saml2&actor_token={}&scope=delegated",
+            urlencoding::encode(&access_token),
+            urlencoding::encode(&actor_assertion)
+        ),
+    ] {
+        let response = post_form(app.clone(), &token_path, form).await;
+        assert_saml_invalid_grant(response).await;
+    }
     db.close().await;
 }
 
@@ -1708,67 +1598,50 @@ async fn token_exchange_saml_subject_and_actor_remain_token_endpoint_only() {
 }
 
 #[tokio::test]
-async fn saml_bearer_grant_accepts_issuer_audience_but_requires_token_endpoint_recipient() {
+async fn saml_bearer_grant_requires_issuer_or_token_audience_and_token_endpoint_recipient() {
     let issuer = "https://saml-idp.example.com";
     let cert = include_str!("../../qid-oauth/tests/data/test-sp.crt");
     let key = include_str!("../../qid-oauth/tests/data/test-sp.key");
     let (app, token_path, _, db) = setup_with_saml_trust(issuer, cert).await;
     let token_url = format!("https://id.example.com{token_path}");
-    let audience = "https://id.example.com";
     let expires_at = util::now_seconds() + 300;
-    let assertion = build_saml_bearer_assertion_with_audience_and_recipient(
-        "saml-subject-issuer-audience",
-        audience,
-        &token_url,
-        expires_at,
-        issuer,
-        (cert, key),
-        "assert-saml-issuer-audience",
-    );
-    let body = format!(
-        "grant_type=urn:ietf:params:oauth:grant-type:saml2-bearer&client_id=saml-bearer-client&client_secret=secret&assertion={}",
-        urlencoding::encode(&assertion)
-    );
-    let response = post_form(app.clone(), &token_path, body).await;
-    assert_eq!(response.status(), StatusCode::OK);
-
-    let wrong_recipient = build_saml_bearer_assertion_with_audience_and_recipient(
-        "saml-subject-wrong-recipient",
-        audience,
-        "https://id.example.com/not-token",
-        expires_at,
-        issuer,
-        (cert, key),
-        "assert-saml-wrong-recipient",
-    );
-    let body = format!(
-        "grant_type=urn:ietf:params:oauth:grant-type:saml2-bearer&client_id=saml-bearer-client&client_secret=secret&assertion={}",
-        urlencoding::encode(&wrong_recipient)
-    );
-    let response = post_form(app, &token_path, body).await;
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    db.close().await;
-}
-
-#[tokio::test]
-async fn saml_bearer_grant_rejects_wrong_audience() {
-    let (app, token_path, _, db) = setup_with_saml_trust(
-        "https://saml-idp.example.com",
-        include_str!("../../qid-oauth/tests/data/test-sp.crt"),
-    )
-    .await;
-    let assertion = build_saml_bearer_assertion(
-        "saml-subject-123",
-        "https://wrong.example.com/oauth2/token",
-        util::now_seconds() + 300,
-    );
-
-    let body = format!(
-        "grant_type=urn:ietf:params:oauth:grant-type:saml2-bearer&client_id=saml-bearer-client&client_secret=secret&assertion={}",
-        urlencoding::encode(&assertion)
-    );
-    let response = post_form(app, &token_path, body).await;
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let cases = [
+        (
+            "issuer audience",
+            "https://id.example.com",
+            token_url.as_str(),
+            StatusCode::OK,
+        ),
+        (
+            "wrong recipient",
+            "https://id.example.com",
+            "https://id.example.com/not-token",
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "wrong audience",
+            "https://wrong.example.com/oauth2/token",
+            token_url.as_str(),
+            StatusCode::BAD_REQUEST,
+        ),
+    ];
+    for (index, (case, audience, recipient, expected)) in cases.into_iter().enumerate() {
+        let assertion = build_saml_bearer_assertion_with_audience_and_recipient(
+            "saml-subject-audience-recipient",
+            audience,
+            recipient,
+            expires_at,
+            issuer,
+            (cert, key),
+            &format!("assert-saml-audience-recipient-{index}"),
+        );
+        let body = format!(
+            "grant_type=urn:ietf:params:oauth:grant-type:saml2-bearer&client_id=saml-bearer-client&client_secret=secret&assertion={}",
+            urlencoding::encode(&assertion)
+        );
+        let response = post_form(app.clone(), &token_path, body).await;
+        assert_eq!(response.status(), expected, "{case}");
+    }
     db.close().await;
 }
 
@@ -1981,37 +1854,30 @@ async fn token_exchange_rejects_non_object_subject_act() {
 }
 
 #[tokio::test]
-async fn token_success_response_disables_caching() {
+async fn token_responses_disable_caching() {
     let (app, token_path, _, db) = setup().await;
-
-    let response = post_form(
-        app,
-        &token_path,
-        "grant_type=client_credentials&client_id=service-client&client_secret=secret",
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    assert_no_store_headers(&response);
-
-    db.close().await;
-}
-
-#[tokio::test]
-async fn token_error_response_disables_caching() {
-    let (app, token_path, _, db) = setup().await;
-
-    let response = post_form(
-        app,
-        &token_path,
-        "grant_type=client_credentials&client_id=service-client&client_secret=wrong",
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-    assert_no_store_headers(&response);
-    assert!(
-        !response.headers().contains_key("www-authenticate"),
-        "with no Authorization header there is no client scheme to challenge"
-    );
+    for (case, form, expected_status) in [
+        (
+            "success",
+            "grant_type=client_credentials&client_id=service-client&client_secret=secret",
+            StatusCode::OK,
+        ),
+        (
+            "error",
+            "grant_type=client_credentials&client_id=service-client&client_secret=wrong",
+            StatusCode::UNAUTHORIZED,
+        ),
+    ] {
+        let response = post_form(app.clone(), &token_path, form).await;
+        assert_eq!(response.status(), expected_status, "{case}");
+        assert_no_store_headers(&response);
+        if expected_status == StatusCode::UNAUTHORIZED {
+            assert!(
+                !response.headers().contains_key("www-authenticate"),
+                "with no Authorization header there is no client scheme to challenge"
+            );
+        }
+    }
 
     db.close().await;
 }
@@ -2080,25 +1946,33 @@ async fn token_basic_credentials_require_encoded_form_separators() {
 }
 
 #[tokio::test]
-async fn token_basic_auth_failure_uses_invalid_client_and_scheme_challenge() {
+async fn token_basic_auth_failures_use_invalid_client_and_scheme_challenge() {
     let (app, token_path, _, db) = setup().await;
-    let response = post_form_with_authorization(
-        app,
-        &token_path,
-        "grant_type=client_credentials",
-        Some(&format!("Basic {WRONG_BASIC_CREDENTIALS}")),
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-    assert_no_store_headers(&response);
-    let challenge = response.headers()["www-authenticate"].to_str().unwrap();
-    assert!(challenge.starts_with("Basic"), "{challenge}");
-    assert!(!challenge.to_ascii_lowercase().contains("bearer"));
-    assert!(!challenge.contains("invalid_token"));
-    let body = json_body(response).await;
-    assert_eq!(body["error"], "invalid_client");
-    assert_eq!(body["error_description"], "Client authentication failed.");
-    assert!(body.get("access_token").is_none());
+    for (case, credentials) in [
+        ("wrong secret", WRONG_BASIC_CREDENTIALS),
+        ("unknown client", UNKNOWN_BASIC_CREDENTIALS),
+    ] {
+        let response = post_form_with_authorization(
+            app.clone(),
+            &token_path,
+            "grant_type=client_credentials",
+            Some(&format!("Basic {credentials}")),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{case}");
+        assert_no_store_headers(&response);
+        let challenge = response.headers()["www-authenticate"].to_str().unwrap();
+        assert!(challenge.starts_with("Basic"), "{case}: {challenge}");
+        assert!(!challenge.to_ascii_lowercase().contains("bearer"), "{case}");
+        assert!(!challenge.contains("invalid_token"), "{case}");
+        let body = json_body(response).await;
+        assert_eq!(body["error"], "invalid_client", "{case}");
+        assert_eq!(
+            body["error_description"], "Client authentication failed.",
+            "{case}"
+        );
+        assert!(body.get("access_token").is_none(), "{case}");
+    }
 
     db.close().await;
 }
@@ -2137,94 +2011,114 @@ async fn token_wrong_form_secret_keeps_scheme_from_authorization_header() {
 }
 
 #[tokio::test]
-async fn token_multiple_client_authentication_methods_are_invalid_request() {
+async fn token_ambiguous_client_authentication_is_invalid_request() {
     let (app, token_path, _, db) = setup().await;
-    let response = post_form_with_authorization(
-        app,
-        &token_path,
-        "grant_type=client_credentials&client_secret=secret",
-        Some(&format!("Basic {VALID_BASIC_CREDENTIALS}")),
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    assert_no_store_headers(&response);
-    let body = json_body(response).await;
-    assert_eq!(body["error"], "invalid_request");
-    assert!(
-        body["error_description"]
-            .as_str()
-            .is_some_and(|text| !text.is_empty())
-    );
-    assert!(body.get("access_token").is_none());
+    let requests = [
+        Request::builder()
+            .method(Method::POST)
+            .uri(&token_path)
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .header("Authorization", format!("Basic {VALID_BASIC_CREDENTIALS}"))
+            .body(Body::from(
+                "grant_type=client_credentials&client_secret=secret",
+            ))
+            .unwrap(),
+        Request::builder()
+            .method(Method::POST)
+            .uri(&token_path)
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .header("Authorization", format!("Basic {WRONG_BASIC_CREDENTIALS}"))
+            .header("Authorization", format!("Basic {VALID_BASIC_CREDENTIALS}"))
+            .body(Body::from("grant_type=client_credentials"))
+            .unwrap(),
+    ];
+    for request in requests {
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_no_store_headers(&response);
+        let body = json_body(response).await;
+        assert_eq!(body["error"], "invalid_request");
+        assert!(
+            body["error_description"]
+                .as_str()
+                .is_some_and(|text| !text.is_empty())
+        );
+        assert!(body.get("access_token").is_none());
+    }
 
     db.close().await;
 }
 
 #[tokio::test]
-async fn token_disallowed_grant_is_unauthorized_client() {
+async fn token_unusable_grant_uses_rfc_error_code() {
     let (app, token_path, _, db) = setup().await;
-    let response = post_form(
-        app,
-        &token_path,
-        "grant_type=urn:ietf:params:oauth:grant-type:token-exchange&client_id=service-client&client_secret=secret",
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    assert_no_store_headers(&response);
-    let body = json_body(response).await;
-    assert_eq!(body["error"], "unauthorized_client");
-    assert!(
-        body["error_description"]
-            .as_str()
-            .is_some_and(|text| !text.is_empty())
-    );
-    assert!(body.get("access_token").is_none());
+    for (case, form, expected_error) in [
+        (
+            "unsupported",
+            "grant_type=not-a-grant&client_id=service-client&client_secret=secret",
+            "unsupported_grant_type",
+        ),
+        (
+            "disallowed",
+            "grant_type=urn:ietf:params:oauth:grant-type:token-exchange&client_id=service-client&client_secret=secret",
+            "unauthorized_client",
+        ),
+    ] {
+        let response = post_form(app.clone(), &token_path, form).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{case}");
+        assert_no_store_headers(&response);
+        let body = json_body(response).await;
+        assert_eq!(body["error"], expected_error, "{case}");
+        assert!(
+            body["error_description"]
+                .as_str()
+                .is_some_and(|text| !text.is_empty()),
+            "{case}"
+        );
+        assert!(body.get("access_token").is_none(), "{case}");
+    }
 
     db.close().await;
 }
 
 #[tokio::test]
-async fn token_missing_code_uses_invalid_request() {
+async fn token_missing_required_parameters_are_invalid_request() {
     let (app, token_path, _, db) = setup_with_invalid_grant_client().await;
-    let response = post_form(
-        app,
-        &token_path,
-        "grant_type=authorization_code&client_id=invalid-grant-client&client_secret=secret&redirect_uri=https%3A%2F%2Fclient.example%2Fcb",
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    assert_no_store_headers(&response);
-    let body = json_body(response).await;
-    assert_eq!(body["error"], "invalid_request");
-    assert!(
-        body["error_description"]
-            .as_str()
-            .is_some_and(|text| !text.is_empty())
-    );
-    assert!(body.get("access_token").is_none());
-
-    db.close().await;
-}
-
-#[tokio::test]
-async fn token_missing_refresh_token_uses_invalid_request() {
-    let (app, token_path, _, db) = setup_with_invalid_grant_client().await;
-    let response = post_form(
-        app,
-        &token_path,
-        "grant_type=refresh_token&client_id=invalid-grant-client&client_secret=secret",
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    assert_no_store_headers(&response);
-    let body = json_body(response).await;
-    assert_eq!(body["error"], "invalid_request");
-    assert!(
-        body["error_description"]
-            .as_str()
-            .is_some_and(|text| !text.is_empty())
-    );
-    assert!(body.get("access_token").is_none());
+    for (case, form) in [
+        (
+            "grant type",
+            "client_id=service-client&client_secret=secret",
+        ),
+        (
+            "client id",
+            "grant_type=client_credentials&client_secret=secret",
+        ),
+        (
+            "authorization code",
+            "grant_type=authorization_code&client_id=invalid-grant-client&client_secret=secret&redirect_uri=https%3A%2F%2Fclient.example%2Fcb",
+        ),
+        (
+            "refresh token",
+            "grant_type=refresh_token&client_id=invalid-grant-client&client_secret=secret",
+        ),
+        (
+            "subject token",
+            "grant_type=urn:ietf:params:oauth:grant-type:token-exchange&client_id=exchange-client&client_secret=secret&subject_token_type=urn:ietf:params:oauth:token-type:access_token",
+        ),
+    ] {
+        let response = post_form(app.clone(), &token_path, form).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{case}");
+        assert_no_store_headers(&response);
+        let body = json_body(response).await;
+        assert_eq!(body["error"], "invalid_request", "{case}");
+        assert!(
+            body["error_description"]
+                .as_str()
+                .is_some_and(|text| !text.is_empty()),
+            "{case}"
+        );
+        assert!(body.get("access_token").is_none(), "{case}");
+    }
 
     db.close().await;
 }
@@ -2253,36 +2147,10 @@ async fn token_invalid_authorization_code_uses_invalid_grant() {
 }
 
 #[tokio::test]
-async fn token_invalid_refresh_token_uses_invalid_grant() {
-    let (app, token_path, state, db) = setup_with_invalid_grant_client().await;
-    let token = refresh_token_with_unknown_family(&state, "invalid-grant-client");
-    let refresh_token = urlencoding::encode(&token);
-    let response = post_form(
-        app,
-        &token_path,
-        format!(
-            "grant_type=refresh_token&client_id=invalid-grant-client&client_secret=secret&refresh_token={refresh_token}"
-        ),
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    assert_no_store_headers(&response);
-    let body = json_body(response).await;
-    assert_eq!(body["error"], "invalid_grant");
-    assert!(
-        body["error_description"]
-            .as_str()
-            .is_some_and(|text| !text.is_empty())
-    );
-    assert!(body.get("access_token").is_none());
-
-    db.close().await;
-}
-
-#[tokio::test]
-async fn token_malformed_refresh_token_uses_invalid_grant() {
+async fn token_invalid_refresh_tokens_use_invalid_grant() {
     let (app, token_path, state, db) = setup_with_invalid_grant_client().await;
     let tokens = [
+        refresh_token_with_unknown_family(&state, "invalid-grant-client"),
         "not-a-refresh-token".to_string(),
         refresh_token_with_claims(&state, "invalid-grant-client", |claims| {
             claims.aud = None;
@@ -2432,99 +2300,6 @@ async fn token_replayed_jwt_bearer_assertion_uses_invalid_grant() {
 }
 
 #[tokio::test]
-async fn token_unsupported_grant_type_uses_rfc_error_code() {
-    let (app, token_path, _, db) = setup().await;
-    let response = post_form(
-        app,
-        &token_path,
-        "grant_type=not-a-grant&client_id=service-client&client_secret=secret",
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    assert_no_store_headers(&response);
-    let body = json_body(response).await;
-    assert_eq!(body["error"], "unsupported_grant_type");
-    assert_ne!(body["error"], "invalid_client");
-    assert!(
-        body["error_description"]
-            .as_str()
-            .is_some_and(|text| !text.is_empty())
-    );
-    assert!(body.get("access_token").is_none());
-
-    db.close().await;
-}
-
-#[tokio::test]
-async fn token_missing_grant_type_form_is_invalid_request() {
-    let (app, token_path, _, db) = setup().await;
-    let response = post_form(
-        app,
-        &token_path,
-        "client_id=service-client&client_secret=secret",
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    assert_no_store_headers(&response);
-    let body = json_body(response).await;
-    assert_eq!(body["error"], "invalid_request");
-    assert!(
-        body["error_description"]
-            .as_str()
-            .is_some_and(|text| !text.is_empty())
-    );
-    assert!(body.get("access_token").is_none());
-
-    db.close().await;
-}
-
-#[tokio::test]
-async fn token_missing_client_id_is_invalid_request() {
-    let (app, token_path, _, db) = setup().await;
-    let response = post_form(
-        app,
-        &token_path,
-        "grant_type=client_credentials&client_secret=secret",
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    assert_no_store_headers(&response);
-    let body = json_body(response).await;
-    assert_eq!(body["error"], "invalid_request");
-    assert!(
-        body["error_description"]
-            .as_str()
-            .is_some_and(|text| !text.is_empty())
-    );
-    assert!(body.get("access_token").is_none());
-
-    db.close().await;
-}
-
-#[tokio::test]
-async fn token_exchange_missing_subject_token_is_invalid_request() {
-    let (app, token_path, _, db) = setup().await;
-    let response = post_form(
-        app,
-        &token_path,
-        "grant_type=urn:ietf:params:oauth:grant-type:token-exchange&client_id=exchange-client&client_secret=secret&subject_token_type=urn:ietf:params:oauth:token-type:access_token",
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    assert_no_store_headers(&response);
-    let body = json_body(response).await;
-    assert_eq!(body["error"], "invalid_request");
-    assert!(
-        body["error_description"]
-            .as_str()
-            .is_some_and(|text| !text.is_empty())
-    );
-    assert!(body.get("access_token").is_none());
-
-    db.close().await;
-}
-
-#[tokio::test]
 async fn token_invalid_client_keeps_fresh_dpop_nonce_in_nonce_realm() {
     let mut config = test_helpers::test_config();
     config.realms[0].protocols.oauth.dpop.enabled = true;
@@ -2572,53 +2347,6 @@ async fn token_invalid_client_keeps_fresh_dpop_nonce_in_nonce_realm() {
     );
     let second_body = json_body(second).await;
     assert_eq!(second_body["error"], "invalid_client");
-
-    db.close().await;
-}
-
-#[tokio::test]
-async fn token_unknown_basic_client_uses_invalid_client_and_scheme_challenge() {
-    let (app, token_path, _, db) = setup().await;
-    let credentials = UNKNOWN_BASIC_CREDENTIALS;
-    let response = post_form_with_authorization(
-        app,
-        &token_path,
-        "grant_type=client_credentials",
-        Some(&format!("Basic {credentials}")),
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-    assert_no_store_headers(&response);
-    let challenge = response.headers()["www-authenticate"].to_str().unwrap();
-    assert!(challenge.starts_with("Basic"), "{challenge}");
-    let body = json_body(response).await;
-    assert_eq!(body["error"], "invalid_client");
-    assert_eq!(body["error_description"], "Client authentication failed.");
-
-    db.close().await;
-}
-
-#[tokio::test]
-async fn token_duplicate_authorization_is_invalid_request() {
-    let (app, token_path, _, db) = setup().await;
-    let request = Request::builder()
-        .method(Method::POST)
-        .uri(&token_path)
-        .header("Content-Type", "application/x-www-form-urlencoded")
-        .header("Authorization", format!("Basic {WRONG_BASIC_CREDENTIALS}"))
-        .header("Authorization", format!("Basic {VALID_BASIC_CREDENTIALS}"))
-        .body(Body::from("grant_type=client_credentials"))
-        .unwrap();
-    let response = app.oneshot(request).await.unwrap();
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    assert_no_store_headers(&response);
-    let body = json_body(response).await;
-    assert_eq!(body["error"], "invalid_request");
-    assert!(
-        body["error_description"]
-            .as_str()
-            .is_some_and(|text| !text.is_empty())
-    );
 
     db.close().await;
 }

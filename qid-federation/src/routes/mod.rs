@@ -634,6 +634,49 @@ mod login_tests {
         }
     }
 
+    async fn assert_unverified_email_blocks_jit(repo: &impl Repository) {
+        let realm = RealmId::from("federation-unverified-email");
+        repo.create_realm(
+            &TenantId::from("test-tenant"),
+            &realm,
+            "https://qid.example",
+            Some("test realm"),
+        )
+        .await
+        .unwrap();
+        let providers = vec![provider()];
+        let request = login_request();
+        let claims = ExternalIdentityClaims {
+            issuer: "https://login.corp.example".to_string(),
+            subject: "external-alice".to_string(),
+            claims: BTreeMap::from([
+                (
+                    "email".to_string(),
+                    serde_json::Value::String("alice@corp.example".to_string()),
+                ),
+                ("email_verified".to_string(), serde_json::Value::Bool(false)),
+            ]),
+        };
+
+        let plan = plan_broker_login(
+            repo,
+            realm.as_str(),
+            "corp-oidc",
+            &providers,
+            &request,
+            &claims,
+        )
+        .await
+        .unwrap();
+        assert!(plan.create_subject && plan.route.jit_provisioning);
+        let error = exec_broker_login_plan(repo, realm.as_str(), "corp-oidc", &claims, &plan)
+            .await
+            .expect_err("an unverified email must not create a JIT account");
+        assert!(error.message().contains("email_verified"), "{error}");
+
+        assert_no_jit_side_effects(repo, &realm, 0).await;
+    }
+
     async fn assert_no_jit_side_effects(repo: &impl Repository, realm: &RealmId, users: usize) {
         assert_eq!(repo.list_users(realm).await.unwrap().len(), users);
         assert!(
@@ -648,6 +691,32 @@ mod login_tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn unverified_email_blocks_jit_in_file_and_sqlite() {
+        let directory = TestDirectory::new();
+        let file_path = directory.0.join("file.json");
+        let sqlite_path = directory.0.join("sqlite.db");
+
+        let file_repo = AnyRepository::connect(file_path.to_str().unwrap())
+            .await
+            .unwrap();
+        assert_unverified_email_blocks_jit(&file_repo).await;
+        match file_repo {
+            AnyRepository::File(repo) => repo.flush().await.unwrap(),
+            AnyRepository::Sql(_) => unreachable!(),
+        }
+
+        let sqlite_url = format!("sqlite:{}", sqlite_path.display());
+        let sqlite_repo = AnyRepository::connect(&sqlite_url).await.unwrap();
+        assert_unverified_email_blocks_jit(&sqlite_repo).await;
+        match sqlite_repo {
+            AnyRepository::Sql(repo) => repo.close().await,
+            AnyRepository::File(_) => unreachable!(),
+        }
+
+        std::fs::remove_dir_all(&directory.0).unwrap();
     }
 
     #[tokio::test]

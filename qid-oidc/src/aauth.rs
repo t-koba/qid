@@ -482,72 +482,104 @@ fn escape_header_quoted(value: &str) -> String {
 /// `interaction` capability, otherwise the user is unreachable (`403`).
 /// Otherwise a pending interaction is stored and the agent is told where to
 /// send the user and which code to show them (`202` with `Location`,
-/// `Retry-After`, and `AAuth-Requirement`).
+/// `Retry-After`, and `AAuth-Requirement`). A failing step returns `Err`
+/// with the response the request ends with.
 async fn post_person_token<R>(
     State(state): State<Arc<SharedState<R>>>,
     headers: HeaderMap,
     body: Bytes,
-) -> Response
+) -> Result<Response, Response>
 where
     R: qid_storage::prelude::Repository,
 {
     let Some((realm, issuer, realm_id)) = person_token_scope(&state, &headers) else {
-        return problem(StatusCode::NOT_FOUND, "not_found", None);
+        return Err(problem(StatusCode::NOT_FOUND, "not_found", None));
     };
     let now = qid_core::util::now_seconds();
-    let signed = match extract_signed_request("POST", PERSON_TOKEN_PATH, &headers) {
-        Ok(signed) => signed,
-        Err(error) => return error.denial_response(),
-    };
-    let (enrollment, pending) = match verify_agent_post_request(
-        state.repo.as_ref(),
-        &realm_id,
-        &issuer,
-        &signed,
-        now,
-    )
-    .await
-    {
-        Ok(verified) => verified,
-        Err(error) => return error.denial_response(),
-    };
+    let signed = extract_signed_request("POST", PERSON_TOKEN_PATH, &headers)
+        .map_err(|error| error.denial_response())?;
+    let (enrollment, pending) =
+        verify_agent_post_request(state.repo.as_ref(), &realm_id, &issuer, &signed, now)
+            .await
+            .map_err(|error| error.denial_response())?;
     // The signature covers the presented digest; the digest must equal the
     // raw body bytes before anything is parsed or acted on, and before the
     // replay entry is recorded, so a wrong-body capture never consumes the
     // genuine request's replay slot.
-    if let Err(error) =
-        verify_content_digest(signed.content_digest.as_deref().unwrap_or_default(), &body)
+    verify_content_digest(signed.content_digest.as_deref().unwrap_or_default(), &body)
+        .map_err(|error| error.denial_response())?;
+    record_verified_post_request(state.repo.as_ref(), &pending, now)
+        .await
+        .map_err(|error| error.denial_response())?;
+    let (resource, capabilities) = parse_person_token_request(&body)?;
+    let (thumbprint, grant) =
+        person_token_consent_grant(&state, &realm_id, &issuer, &enrollment, &resource, now).await?;
+    if let Some(response) =
+        person_token_grant_response(&state, &realm, &issuer, &enrollment, grant, &resource, now)
+            .await?
     {
-        return error.denial_response();
+        return Ok(response);
     }
-    if let Err(error) = record_verified_post_request(state.repo.as_ref(), &pending, now).await {
-        return error.denial_response();
+    if !capabilities
+        .as_ref()
+        .is_some_and(|capabilities| capabilities.iter().any(|item| item == "interaction"))
+    {
+        return Err(problem(
+            StatusCode::FORBIDDEN,
+            "user_unreachable",
+            Some("user interaction is required"),
+        ));
     }
+    let (grouped, normalized) = generate_interaction_code();
+    let interaction = person_token_interaction(
+        &realm,
+        &issuer,
+        &enrollment,
+        thumbprint,
+        resource,
+        now,
+        &normalized,
+    );
+    record_person_token_interaction(&state, &interaction).await?;
+    person_token_pending_response(&issuer, &grouped, &interaction)
+}
+
+/// Parse and validate the person-token request body.
+///
+/// The JSON body must be an object carrying only the known fields, the
+/// embedding fields must be absent or null, `resource` must be a string that
+/// normalizes as a Person Server origin, and `capabilities` must be an array
+/// of strings when present. `justification` is accepted and ignored. Returns
+/// the normalized resource origin and the requested capabilities.
+// The `Err` arm is the exact terminal HTTP response the inline code
+// returned at this point; it is not a hot-path value, so it stays unboxed.
+#[allow(clippy::result_large_err)]
+fn parse_person_token_request(body: &Bytes) -> Result<(String, Option<Vec<String>>), Response> {
     let invalid = |detail: &str| problem(StatusCode::BAD_REQUEST, "invalid_request", Some(detail));
-    let value: serde_json::Value = match qid_core::web::parse_json_object(&body) {
+    let value: serde_json::Value = match qid_core::web::parse_json_object(body) {
         Ok(value) => value,
-        Err(_) => return invalid("invalid JSON body"),
+        Err(_) => return Err(invalid("invalid JSON body")),
     };
     let Some(object) = value.as_object() else {
-        return invalid("body must be a JSON object");
+        return Err(invalid("body must be a JSON object"));
     };
     for key in object.keys() {
         match key.as_str() {
             "resource" | "capabilities" | "justification" | "mission_s256" | "upstream_token"
             | "subagent_token" => {}
-            _ => return invalid("unknown field"),
+            _ => return Err(invalid("unknown field")),
         }
     }
     for key in ["mission_s256", "upstream_token", "subagent_token"] {
         if object.get(key).is_some_and(|value| !value.is_null()) {
-            return invalid("field is not supported");
+            return Err(invalid("field is not supported"));
         }
     }
     let Some(resource_raw) = object.get("resource").and_then(|value| value.as_str()) else {
-        return invalid("resource is required");
+        return Err(invalid("resource is required"));
     };
     let Some(resource) = normalize_person_server_origin(resource_raw) else {
-        return invalid("invalid resource origin");
+        return Err(invalid("invalid resource origin"));
     };
     let capabilities: Option<Vec<String>> = match object.get("capabilities") {
         None | Some(serde_json::Value::Null) => None,
@@ -555,127 +587,188 @@ where
             let mut capabilities = Vec::with_capacity(items.len());
             for item in items {
                 let Some(capability) = item.as_str() else {
-                    return invalid("capabilities must be strings");
+                    return Err(invalid("capabilities must be strings"));
                 };
                 capabilities.push(capability.to_owned());
             }
             Some(capabilities)
         }
-        Some(_) => return invalid("capabilities must be an array"),
+        Some(_) => return Err(invalid("capabilities must be an array")),
     };
-    // `justification` is accepted and ignored.
+    Ok((resource, capabilities))
+}
+
+/// Resolve the enrolled agent key thumbprint and any active consent grant
+/// for the exact (realm, issuer, agent, key, user, resource) tuple.
+async fn person_token_consent_grant<R>(
+    state: &SharedState<R>,
+    realm_id: &qid_core::tenant::RealmId,
+    issuer: &str,
+    enrollment: &qid_core::aauth::AgentEnrollment,
+    resource: &str,
+    now: u64,
+) -> Result<(String, Option<qid_core::aauth::PersonTokenConsentGrant>), Response>
+where
+    R: qid_storage::prelude::Repository,
+{
     let Some(thumbprint) = qid_core::aauth::jwk_thumbprint(&enrollment.public_key_jwk) else {
-        return problem(StatusCode::INTERNAL_SERVER_ERROR, "server_error", None);
+        return Err(problem(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            None,
+        ));
     };
-    let grant = match state
+    let grant = state
         .repo
         .aauth_person_token_consent_grant(
-            &realm_id,
-            &issuer,
+            realm_id,
+            issuer,
             &enrollment.agent_id,
             &thumbprint,
             &enrollment.user_id,
-            &resource,
+            resource,
             now,
         )
         .await
-    {
-        Ok(grant) => grant,
-        Err(_) => return problem(StatusCode::INTERNAL_SERVER_ERROR, "server_error", None),
+        .map_err(|_| problem(StatusCode::INTERNAL_SERVER_ERROR, "server_error", None))?;
+    Ok((thumbprint, grant))
+}
+
+/// Issue a person-token JWT when a consent grant is active.
+///
+/// The token lives at most one hour and never outlives the agent enrollment
+/// or the consent grant (draft sections 7.1.2 and 11.6.3). Returns `None`
+/// when there is no grant or the capped lifetime is already over, so the
+/// caller continues with the interaction path.
+async fn person_token_grant_response<R>(
+    state: &SharedState<R>,
+    realm: &qid_core::config::RealmConfig,
+    issuer: &str,
+    enrollment: &qid_core::aauth::AgentEnrollment,
+    grant: Option<qid_core::aauth::PersonTokenConsentGrant>,
+    resource: &str,
+    now: u64,
+) -> Result<Option<Response>, Response>
+where
+    R: qid_storage::prelude::Repository,
+{
+    let Some(grant) = grant else {
+        return Ok(None);
     };
-    if let Some(grant) = grant {
-        // Active-grant issuance (step 5c, draft sections 7.1.2 and 11.6.3):
-        // the token lives at most one hour and never outlives the agent
-        // enrollment or the consent grant.
-        let exp = now
-            .saturating_add(3600)
-            .min(enrollment.expires_at_epoch_seconds)
-            .min(grant.expires_at);
-        if exp > now {
-            let secret = match state.aauth_subject_secret(&realm.id) {
-                Some(secret) => secret,
-                None => {
-                    return problem(
-                        StatusCode::NOT_IMPLEMENTED,
-                        "unsupported",
-                        Some("person-token issuance is not configured"),
-                    );
-                }
-            };
-            if state.signer.algorithm() == "none" {
-                return problem(
-                    StatusCode::NOT_IMPLEMENTED,
-                    "unsupported",
-                    Some("person-token issuance is not configured"),
-                );
-            }
-            let Some(sub) = qid_core::aauth::pairwise_subject_for_issuer(
-                secret,
-                &issuer,
-                &enrollment.user_id,
-                &resource,
-            ) else {
-                return problem(StatusCode::INTERNAL_SERVER_ERROR, "server_error", None);
-            };
-            // The enrolled JWK is validated public-only at enrollment time;
-            // strip a private `d` member defensively if one ever arrives here.
-            let mut cnf_jwk = enrollment.public_key_jwk.clone();
-            if let Some(object) = cnf_jwk.as_object_mut() {
-                object.remove("d");
-            }
-            let mut extra = std::collections::HashMap::new();
-            extra.insert(
-                "dwk".to_owned(),
-                serde_json::Value::String("aauth-person.json".to_owned()),
-            );
-            extra.insert("cnf".to_owned(), serde_json::json!({ "jwk": cnf_jwk }));
-            let claims = qid_core::jwt::JwtClaims {
-                iss: Some(issuer.clone()),
-                sub: Some(sub),
-                aud: Some(qid_core::jwt::Audience::Single(resource.clone())),
-                exp: Some(exp as usize),
-                nbf: None,
-                iat: Some(now as usize),
-                jti: Some(ulid::Ulid::new().to_string()),
-                extra,
-            };
-            let token = match state.signer.sign_with_typ(&claims, "aa-person+jwt") {
-                Ok(token) => token,
-                Err(_) => {
-                    return problem(StatusCode::INTERNAL_SERVER_ERROR, "server_error", None);
-                }
-            };
-            let headers = no_store_headers();
-            return (
-                StatusCode::OK,
-                headers,
-                Json(serde_json::json!({
-                    "person_token": token,
-                    "expires_in": exp - now,
-                })),
-            )
-                .into_response();
-        }
+    let exp = now
+        .saturating_add(3600)
+        .min(enrollment.expires_at_epoch_seconds)
+        .min(grant.expires_at);
+    if exp <= now {
+        return Ok(None);
     }
-    if !capabilities
-        .as_ref()
-        .is_some_and(|capabilities| capabilities.iter().any(|item| item == "interaction"))
-    {
-        return problem(
-            StatusCode::FORBIDDEN,
-            "user_unreachable",
-            Some("user interaction is required"),
-        );
+    let Some(secret) = state.aauth_subject_secret(&realm.id) else {
+        return Err(problem(
+            StatusCode::NOT_IMPLEMENTED,
+            "unsupported",
+            Some("person-token issuance is not configured"),
+        ));
+    };
+    if state.signer.algorithm() == "none" {
+        return Err(problem(
+            StatusCode::NOT_IMPLEMENTED,
+            "unsupported",
+            Some("person-token issuance is not configured"),
+        ));
     }
-    let (grouped, normalized) = generate_interaction_code();
+    let Some(sub) =
+        qid_core::aauth::pairwise_subject_for_issuer(secret, issuer, &enrollment.user_id, resource)
+    else {
+        return Err(problem(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            None,
+        ));
+    };
+    let claims = person_token_claims(issuer, sub, resource, exp, now, enrollment);
+    person_token_signed_response(state, &claims, exp, now).map(Some)
+}
+
+/// Build the person-token JWT claims for an active grant.
+///
+/// The enrolled JWK is carried as `cnf.jwk` with any private `d` member
+/// stripped defensively (it is validated public-only at enrollment time),
+/// and `dwk` points at the Person Server metadata document.
+fn person_token_claims(
+    issuer: &str,
+    sub: String,
+    resource: &str,
+    exp: u64,
+    now: u64,
+    enrollment: &qid_core::aauth::AgentEnrollment,
+) -> qid_core::jwt::JwtClaims {
+    let mut cnf_jwk = enrollment.public_key_jwk.clone();
+    if let Some(object) = cnf_jwk.as_object_mut() {
+        object.remove("d");
+    }
+    let mut extra = std::collections::HashMap::new();
+    extra.insert(
+        "dwk".to_owned(),
+        serde_json::Value::String("aauth-person.json".to_owned()),
+    );
+    extra.insert("cnf".to_owned(), serde_json::json!({ "jwk": cnf_jwk }));
+    qid_core::jwt::JwtClaims {
+        iss: Some(issuer.to_owned()),
+        sub: Some(sub),
+        aud: Some(qid_core::jwt::Audience::Single(resource.to_owned())),
+        exp: Some(exp as usize),
+        nbf: None,
+        iat: Some(now as usize),
+        jti: Some(ulid::Ulid::new().to_string()),
+        extra,
+    }
+}
+
+/// Sign `claims` as an `aa-person+jwt` and build the `200` issuance response.
+// The `Err` arm is the exact terminal HTTP response the inline code
+// returned at this point; it is not a hot-path value, so it stays unboxed.
+#[allow(clippy::result_large_err)]
+fn person_token_signed_response<R>(
+    state: &SharedState<R>,
+    claims: &qid_core::jwt::JwtClaims,
+    exp: u64,
+    now: u64,
+) -> Result<Response, Response> {
+    let token = state
+        .signer
+        .sign_with_typ(claims, "aa-person+jwt")
+        .map_err(|_| problem(StatusCode::INTERNAL_SERVER_ERROR, "server_error", None))?;
+    Ok((
+        StatusCode::OK,
+        no_store_headers(),
+        Json(serde_json::json!({
+            "person_token": token,
+            "expires_in": exp - now,
+        })),
+    )
+        .into_response())
+}
+
+/// Build the pending consent interaction for a request without an active
+/// grant: the code hash, the consent tuple, and a lifetime capped by the
+/// agent enrollment.
+fn person_token_interaction(
+    realm: &qid_core::config::RealmConfig,
+    issuer: &str,
+    enrollment: &qid_core::aauth::AgentEnrollment,
+    thumbprint: String,
+    resource: String,
+    now: u64,
+    normalized_code: &str,
+) -> qid_core::aauth::PersonTokenInteraction {
     let expires_at = now
         .saturating_add(qid_core::aauth::AAUTH_PERSON_TOKEN_INTERACTION_TTL_SECONDS)
         .min(enrollment.expires_at_epoch_seconds);
-    let interaction = qid_core::aauth::PersonTokenInteraction {
+    qid_core::aauth::PersonTokenInteraction {
         id: ulid::Ulid::new().to_string(),
-        code_hash: interaction_code_hash(&normalized),
+        code_hash: interaction_code_hash(normalized_code),
         realm_id: realm.id.clone(),
-        person_server_issuer: issuer.clone(),
+        person_server_issuer: issuer.to_owned(),
         agent_id: enrollment.agent_id.clone(),
         agent_key_thumbprint: thumbprint,
         user_id: enrollment.user_id.clone(),
@@ -684,31 +777,58 @@ where
         created_at: now,
         expires_at,
         decided_at: None,
-    };
-    if state
-        .repo
-        .put_aauth_person_token_interaction(&interaction)
-        .await
-        .is_err()
-    {
-        return problem(StatusCode::INTERNAL_SERVER_ERROR, "server_error", None);
     }
+}
+
+/// Persist the pending interaction the agent polls for a decision.
+async fn record_person_token_interaction<R>(
+    state: &SharedState<R>,
+    interaction: &qid_core::aauth::PersonTokenInteraction,
+) -> Result<(), Response>
+where
+    R: qid_storage::prelude::Repository,
+{
+    state
+        .repo
+        .put_aauth_person_token_interaction(interaction)
+        .await
+        .map_err(|_| problem(StatusCode::INTERNAL_SERVER_ERROR, "server_error", None))
+}
+
+/// Build the `202` response telling the agent where to send the user and
+/// which interaction code to show them.
+// The `Err` arm is the exact terminal HTTP response the inline code
+// returned at this point; it is not a hot-path value, so it stays unboxed.
+#[allow(clippy::result_large_err)]
+fn person_token_pending_response(
+    issuer: &str,
+    grouped_code: &str,
+    interaction: &qid_core::aauth::PersonTokenInteraction,
+) -> Result<Response, Response> {
     let requirement = format!(
         "requirement=interaction; url=\"{}\"; code=\"{}\"",
         escape_header_quoted(&format!("{issuer}/person-token/interaction")),
-        escape_header_quoted(&grouped),
+        escape_header_quoted(grouped_code),
     );
     let mut response_headers = no_store_headers();
     response_headers.insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
     let Some(location) = header_value(&format!("/person-token/pending/{}", interaction.id)) else {
-        return problem(StatusCode::INTERNAL_SERVER_ERROR, "server_error", None);
+        return Err(problem(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            None,
+        ));
     };
     response_headers.insert(header::LOCATION, location);
     let Some(requirement) = header_value(&requirement) else {
-        return problem(StatusCode::INTERNAL_SERVER_ERROR, "server_error", None);
+        return Err(problem(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            None,
+        ));
     };
     response_headers.insert("aauth-requirement", requirement);
-    (
+    Ok((
         StatusCode::ACCEPTED,
         response_headers,
         Json(serde_json::json!({
@@ -716,5 +836,5 @@ where
             "expires_at": interaction.expires_at,
         })),
     )
-        .into_response()
+        .into_response())
 }

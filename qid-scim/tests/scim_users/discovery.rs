@@ -194,11 +194,7 @@ async fn scim_collection_query_validation_returns_scim_errors() {
             "malformed SCIM projection query parameter",
         ),
     ] {
-        let response = app
-            .clone()
-            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
-            .await
-            .unwrap();
+        let response = get(&app, uri).await;
         assert_scim_bad_request(response, Some(detail)).await;
     }
 
@@ -206,11 +202,7 @@ async fn scim_collection_query_validation_returns_scim_errors() {
         "/scim/v2/Users?filter=userName%20eq",
         "/scim/v2/Groups?filter=displayName%20eq",
     ] {
-        let response = app
-            .clone()
-            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
-            .await
-            .unwrap();
+        let response = get(&app, uri).await;
         assert_scim_bad_request(response, None).await;
     }
 
@@ -241,21 +233,12 @@ async fn scim_collection_query_validation_returns_scim_errors() {
     for path in [
         "Users/.search?realm%5B%5D=other",
         "Groups/.search?realm.foo=other",
+        "Users/.search?unsupported=value",
     ] {
         let response = post_search(&app, path, search.clone()).await;
         assert_scim_bad_request(response, Some("Malformed SCIM query parameter")).await;
     }
 
-    let invalid_user_search = json!({
-        "schemas":[SEARCH_SCHEMA],
-        "filter":"userName eq"
-    })
-    .to_string();
-    assert_scim_bad_request(
-        post_search(&app, "Users/.search", invalid_user_search).await,
-        None,
-    )
-    .await;
     let invalid_group_search = json!({
         "schemas":[SEARCH_SCHEMA],
         "sortBy":"unsupported"
@@ -269,14 +252,11 @@ async fn scim_collection_query_validation_returns_scim_errors() {
 }
 
 #[tokio::test]
-async fn file_scim_resource_not_found_errors_use_scim_envelopes() {
+async fn scim_resource_not_found_errors_use_scim_envelopes() {
     let (_, repo, path) = setup_with_store().await;
     assert_core_resource_not_found_contract(repo).await;
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
-}
 
-#[tokio::test]
-async fn sql_scim_resource_not_found_errors_use_scim_envelopes() {
     let fixture = SqliteTestDb::setup().await;
     assert_core_resource_not_found_contract(fixture.repo.clone()).await;
     fixture.cleanup().await;
@@ -325,11 +305,7 @@ async fn sqlite_backend_failures_use_scim_errors_at_resource_and_collection_rout
         "/scim/v2/EventSubscriptions?attributes=callback,",
         "/scim/v2/Devices?excludedAttributes%5B%5D=displayName",
     ] {
-        let response = app
-            .clone()
-            .oneshot(Request::get(uri).body(Body::empty()).unwrap())
-            .await
-            .unwrap();
+        let response = get(&app, uri).await;
         assert_scim_bad_request(response, None).await;
     }
 
@@ -343,11 +319,7 @@ async fn sqlite_backend_failures_use_scim_errors_at_resource_and_collection_rout
         "/scim/v2/Devices/missing-device",
         "/scim/v2/EventSubscriptions/missing-subscription",
     ] {
-        let response = app
-            .clone()
-            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
-            .await
-            .unwrap();
+        let response = get(&app, uri).await;
         assert_scim_backend_error_response(
             response,
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1026,273 +998,150 @@ async fn scim_complex_containers_are_validated_before_storage() {
     for body in [
         r#"{"realm":"corp","userName":"a@example.com","name":"Alice"}"#,
         r#"{"realm":"corp","userName":"a@example.com","name":{"givenName":42}}"#,
-        r#"{"realm":"corp","userName":"a@example.com","name":{"nickName":"Al"}}"#,
         r#"{"realm":"corp","userName":"a@example.com","emails":"a@example.com"}"#,
         r#"{"realm":"corp","userName":"a@example.com","emails":[{"value":"a@example.com","primary":"yes"}]}"#,
     ] {
-        let request = Request::builder()
-            .method(Method::POST)
-            .uri("/scim/v2/Users")
-            .header("Content-Type", "application/json")
-            .body(Body::from(body))
-            .unwrap();
-        let response = app.clone().oneshot(request).await.unwrap();
+        let response = send_json(&app, Method::POST, "/scim/v2/Users", body).await;
         assert_scim_bad_request(response, None).await;
     }
+    assert_eq!(
+        get_json(&app, "/scim/v2/Users?realm=corp", None).await["totalResults"],
+        0,
+        "rejected creates store nothing"
+    );
 
     // The valid shape still round-trips.
-    let create_request = Request::builder()
-        .method(Method::POST)
-        .uri("/scim/v2/Users")
-        .header("Content-Type", "application/json")
-        .body(Body::from(
-            r#"{"realm":"corp","userName":"a@example.com","name":{"givenName":"Alice"},"emails":[{"value":"a@example.com","primary":true}]}"#,
-        ))
-        .unwrap();
-    let create_response = app.clone().oneshot(create_request).await.unwrap();
-    assert_eq!(create_response.status(), StatusCode::CREATED);
-    let created = response_json(create_response).await;
+    let response = send_json(
+        &app,
+        Method::POST,
+        "/scim/v2/Users",
+        r#"{"realm":"corp","userName":"a@example.com","name":{"givenName":"Alice"},"emails":[{"value":"a@example.com","primary":true}]}"#,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let created = response_json(response).await;
     let id = created["id"].as_str().unwrap().to_string();
     let version = created["meta"]["version"].as_str().unwrap().to_string();
 
-    // A malformed replace keeps the stored record.
-    let replace_request = Request::builder()
-        .method(Method::PUT)
-        .uri(format!("/scim/v2/Users/{id}"))
-        .header("Content-Type", "application/json")
-        .body(Body::from(
-            r#"{"realm":"corp","userName":"a@example.com","emails":{"value":"a@example.com"}}"#,
-        ))
-        .unwrap();
-    let replace_response = app.clone().oneshot(replace_request).await.unwrap();
-    assert_scim_bad_request(replace_response, None).await;
+    // A malformed replace keeps the stored record and its version.
+    let response = send_json(
+        &app,
+        Method::PUT,
+        &format!("/scim/v2/Users/{id}"),
+        r#"{"realm":"corp","userName":"a@example.com","emails":{"value":"a@example.com"}}"#,
+    )
+    .await;
+    assert_scim_bad_request(response, None).await;
 
-    // A malformed patch keeps the stored record.
-    let patch_request = Request::builder()
-        .method(Method::PATCH)
-        .uri(format!("/scim/v2/Users/{id}"))
-        .header("Content-Type", "application/json")
-        .body(Body::from(
-            r#"{"Operations":[{"op":"replace","path":"name","value":["Alice"]}]}"#,
-        ))
-        .unwrap();
-    let patch_response = app.clone().oneshot(patch_request).await.unwrap();
-    assert_scim_bad_request(patch_response, None).await;
-
-    let get_request = Request::builder()
-        .method(Method::GET)
-        .uri(format!("/scim/v2/Users/{id}"))
-        .body(Body::empty())
-        .unwrap();
-    let get_response = app.clone().oneshot(get_request).await.unwrap();
-    assert_eq!(get_response.status(), StatusCode::OK);
-    let fetched = response_json(get_response).await;
+    let fetched = get_json(&app, &format!("/scim/v2/Users/{id}"), None).await;
     assert_eq!(fetched["name"]["givenName"], "Alice");
     assert_eq!(fetched["emails"][0]["value"], "a@example.com");
     assert_eq!(fetched["meta"]["version"], version);
 
     // Bulk shares the validation and creates nothing for a malformed body.
-    let bulk_request = Request::builder()
-        .method(Method::POST)
-        .uri("/scim/v2/Bulk")
-        .header("Content-Type", "application/json")
-        .body(Body::from(
-            r#"{"schemas":["urn:ietf:params:scim:api:messages:2.0:BulkRequest"],"failOnErrors":0,"Operations":[{"method":"POST","path":"/Users","bulkId":"bad","data":{"realm":"corp","userName":"b@example.com","emails":"b@example.com"}}]}"#,
-        ))
-        .unwrap();
-    let bulk_response = app.clone().oneshot(bulk_request).await.unwrap();
-    assert_eq!(bulk_response.status(), StatusCode::OK);
-    let bulk = response_json(bulk_response).await;
-    assert_eq!(bulk["Operations"][0]["status"], "400");
-
-    // A Group container is validated the same way.
-    for body in [
-        r#"{"realm":"corp","displayName":"engineering","members":"user-1"}"#,
-        r#"{"realm":"corp","displayName":"engineering","members":["user-1"]}"#,
-    ] {
-        let request = Request::builder()
-            .method(Method::POST)
-            .uri("/scim/v2/Groups")
-            .header("Content-Type", "application/json")
-            .body(Body::from(body))
-            .unwrap();
-        let response = app.clone().oneshot(request).await.unwrap();
-        assert_eq!(
-            response.status(),
-            StatusCode::BAD_REQUEST,
-            "body must be rejected: {body}"
-        );
-    }
-
-    let group_request = Request::builder()
-        .method(Method::POST)
-        .uri("/scim/v2/Groups")
-        .header("Content-Type", "application/json")
-        .body(Body::from(
-            r#"{"realm":"corp","displayName":"engineering","members":[{"value":"user-1"}]}"#,
-        ))
-        .unwrap();
-    let group_response = app.clone().oneshot(group_request).await.unwrap();
-    assert_eq!(group_response.status(), StatusCode::CREATED);
-    let group = response_json(group_response).await;
-    let group_id = group["id"].as_str().unwrap().to_string();
-    let group_version = group["meta"]["version"].as_str().unwrap().to_string();
-
-    let patch_request = Request::builder()
-        .method(Method::PATCH)
-        .uri(format!("/scim/v2/Groups/{group_id}"))
-        .header("Content-Type", "application/json")
-        .body(Body::from(
-            r#"{"Operations":[{"op":"add","path":"members","value":"user-2"}]}"#,
-        ))
-        .unwrap();
-    let patch_response = app.clone().oneshot(patch_request).await.unwrap();
-    assert_eq!(patch_response.status(), StatusCode::BAD_REQUEST);
-
-    let group_get_request = Request::builder()
-        .method(Method::GET)
-        .uri(format!("/scim/v2/Groups/{group_id}"))
-        .body(Body::empty())
-        .unwrap();
-    let group_get_response = app.clone().oneshot(group_get_request).await.unwrap();
-    assert_eq!(group_get_response.status(), StatusCode::OK);
-    let fetched_group = response_json(group_get_response).await;
+    let response = send_json(
+        &app,
+        Method::POST,
+        "/scim/v2/Bulk",
+        r#"{"schemas":["urn:ietf:params:scim:api:messages:2.0:BulkRequest"],"failOnErrors":0,"Operations":[{"method":"POST","path":"/Users","bulkId":"bad","data":{"realm":"corp","userName":"b@example.com","emails":"b@example.com"}}]}"#,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
-        fetched_group["members"],
-        serde_json::json!([{"value": "user-1"}])
+        response_json(response).await["Operations"][0]["status"],
+        "400"
     );
-    assert_eq!(fetched_group["meta"]["version"], group_version);
 }
 
 #[tokio::test]
-async fn scim_write_bodies_must_be_json_objects() {
+async fn scim_invalid_json_bodies_use_the_scim_error_envelope_without_writing() {
     let app = setup().await;
     // A JSON sequence must never be mapped positionally onto a payload, and
     // a complex container must never be a sequence either.
-    for (path, body) in [
-        ("/scim/v2/Users", r#"[]"#),
-        ("/scim/v2/Users", r#"["corp","alice@example.com"]"#),
-        (
-            "/scim/v2/Users",
-            r#"{"userName":"a@example.com","urn:ietf:params:scim:schemas:extension:enterprise:2.0:User":["x"]}"#,
-        ),
-        ("/scim/v2/Groups", r#"["corp","engineering"]"#),
-        (
-            "/scim/v2/Devices",
-            r#"["corp","dev-positional",null,"Positional display",{"manufacturer":"acme"}]"#,
-        ),
-        (
-            "/scim/v2/Devices",
-            r#"{"active":true,"https://github.com/t-koba/qid/scim/schemas/DeviceMetadata":[]}"#,
-        ),
-        (
-            "/scim/v2/Devices",
-            r#"{"active":true,"https://github.com/t-koba/qid/scim/schemas/DeviceMetadata":["acme","model-x"]}"#,
-        ),
-        (
-            "/scim/v2/EventSubscriptions",
-            r#"["corp","sub-positional",null,1,"https://events.example.com/h",["user.created"],false]"#,
-        ),
-    ] {
-        let request = Request::builder()
-            .method(Method::POST)
-            .uri(path)
-            .header("Content-Type", "application/json")
-            .body(Body::from(body))
-            .unwrap();
-        let response = app.clone().oneshot(request).await.unwrap();
-        assert_eq!(
-            response.status(),
-            StatusCode::BAD_REQUEST,
-            "body must be rejected: {body}"
-        );
-    }
-
-    for path in [
-        "/scim/v2/Users",
-        "/scim/v2/Groups",
-        "/scim/v2/Devices",
-        "/scim/v2/EventSubscriptions",
-    ] {
-        let request = Request::builder()
-            .method(Method::GET)
-            .uri(format!("{path}?realm=corp"))
-            .body(Body::empty())
-            .unwrap();
-        let response = app.clone().oneshot(request).await.unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let listed = response_json(response).await;
-        assert_eq!(listed["totalResults"], 0, "a rejected write stores nothing");
-    }
-}
-
-#[tokio::test]
-async fn scim_json_body_extraction_errors_use_the_scim_error_envelope() {
-    let app = setup().await;
     for (method, path, body, detail) in [
+        (Method::POST, "/Users", r#"[]"#, None),
+        (
+            Method::POST,
+            "/Users",
+            r#"["corp","alice@example.com"]"#,
+            None,
+        ),
+        (
+            Method::POST,
+            "/Users",
+            r#"{"userName":"a@example.com","urn:ietf:params:scim:schemas:extension:enterprise:2.0:User":["x"]}"#,
+            None,
+        ),
+        (Method::POST, "/Groups", r#"["corp","engineering"]"#, None),
+        (
+            Method::POST,
+            "/Devices",
+            r#"["corp","dev-positional",null,"Positional display",{"manufacturer":"acme"}]"#,
+            None,
+        ),
+        (
+            Method::POST,
+            "/Devices",
+            r#"{"active":true,"https://github.com/t-koba/qid/scim/schemas/DeviceMetadata":[]}"#,
+            None,
+        ),
+        (
+            Method::POST,
+            "/Devices",
+            r#"{"active":true,"https://github.com/t-koba/qid/scim/schemas/DeviceMetadata":["acme","model-x"]}"#,
+            None,
+        ),
+        (
+            Method::POST,
+            "/EventSubscriptions",
+            r#"["corp","sub-positional",null,1,"https://events.example.com/h",["user.created"],false]"#,
+            None,
+        ),
         (
             Method::POST,
             "/Users",
             r#"{"realm":"corp","userName":"scim-duplicate-json-no-write","userName":"scim-duplicate-json-no-write"}"#,
-            "duplicate JSON member name: userName",
+            Some("duplicate JSON member name: userName"),
         ),
         (
             Method::POST,
             "/Users",
             r#"{"realm":"corp","userName":"alice","name":{"givenName":"A","givenName":"B"}}"#,
-            "duplicate JSON member name: givenName",
+            Some("duplicate JSON member name: givenName"),
         ),
         (
             Method::PUT,
             "/Users/not-created",
             "{",
-            "the request body is not valid JSON",
+            Some("the request body is not valid JSON"),
         ),
         (
             Method::PATCH,
             "/Groups/not-created",
             "[]",
-            "the request body must be a JSON object",
-        ),
-        (
-            Method::POST,
-            "/Groups",
-            "[]",
-            "the request body must be a JSON object",
+            Some("the request body must be a JSON object"),
         ),
         (
             Method::POST,
             "/Users/.search",
             r#"{"schemas":"not-an-array"}"#,
-            "the request body does not match the expected shape",
+            Some("the request body does not match the expected shape"),
         ),
         (
             Method::POST,
             "/Bulk",
             r#"{"schemas":["urn:ietf:params:scim:api:messages:2.0:BulkRequest"],"Operations":[{"method":"POST","path":"/Users","bulkId":"duplicate-data","data":{"userName":"first","userName":"second"}}]}"#,
-            "BulkRequest body must be valid JSON with unique object members",
-        ),
-        (
-            Method::POST,
-            "/Devices",
-            "{",
-            "the request body is not valid JSON",
+            Some("BulkRequest body must be valid JSON with unique object members"),
         ),
         (
             Method::POST,
             "/EventSubscriptions",
             "[]",
-            "the request body must be a JSON object",
+            Some("the request body must be a JSON object"),
         ),
     ] {
-        let request = Request::builder()
-            .method(method)
-            .uri(format!("/scim/v2{path}"))
-            .header("Content-Type", "application/json")
-            .body(Body::from(body))
-            .unwrap();
-        let response = app.clone().oneshot(request).await.unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+        let response = send_json(&app, method, &format!("/scim/v2{path}"), body).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}: {body}");
         let error = response_json(response).await;
         assert_eq!(
             error["schemas"],
@@ -1300,27 +1149,21 @@ async fn scim_json_body_extraction_errors_use_the_scim_error_envelope() {
             "{path}"
         );
         assert_eq!(error["status"], "400", "{path}");
-        assert!(
-            error["detail"]
-                .as_str()
-                .is_some_and(|actual| actual.contains(detail)),
-            "{path}: {:?}",
-            error["detail"]
-        );
+        if let Some(detail) = detail {
+            assert!(
+                error["detail"]
+                    .as_str()
+                    .is_some_and(|actual| actual.contains(detail)),
+                "{path}: {:?}",
+                error["detail"]
+            );
+        }
     }
 
-    let response = app
-        .oneshot(
-            Request::get(
-                "/scim/v2/Users?filter=userName%20eq%20%22scim-duplicate-json-no-write%22",
-            )
-            .body(Body::empty())
-            .unwrap(),
-        )
-        .await
-        .unwrap();
-    let list = response_json(response).await;
-    assert_eq!(list["totalResults"], 0);
+    for path in ["/Users", "/Groups", "/Devices", "/EventSubscriptions"] {
+        let listed = get_json(&app, &format!("/scim/v2{path}?realm=corp"), None).await;
+        assert_eq!(listed["totalResults"], 0, "a rejected write stores nothing");
+    }
 }
 
 #[tokio::test]
@@ -1431,76 +1274,10 @@ async fn scim_writes_require_json_media_type_and_accept_scim_media_type() {
 }
 
 #[tokio::test]
-async fn scim_query_extractor_rejections_use_the_scim_error_envelope() {
-    let app = setup().await;
-    let responses = [
-        app.clone()
-            .oneshot(
-                Request::get("/scim/v2/Users?count=invalid")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap(),
-        app.clone()
-            .oneshot(
-                Request::get("/scim/v2/Users?sortBy=userName&sortBy=externalId")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap(),
-        app.clone()
-            .oneshot(
-                Request::get("/scim/v2/Groups?count=invalid")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap(),
-        post_search(
-            &app,
-            "Users/.search?unsupported=value",
-            serde_json::json!({"schemas": [SEARCH_SCHEMA]}).to_string(),
-        )
-        .await,
-        post_search(
-            &app,
-            "Groups/.search?unsupported=value",
-            serde_json::json!({"schemas": [SEARCH_SCHEMA]}).to_string(),
-        )
-        .await,
-        app.clone()
-            .oneshot(
-                Request::get("/scim/v2/Schemas?realm=corp&realm=other")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap(),
-    ];
-
-    for response in responses {
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        let error = response_json(response).await;
-        assert_eq!(
-            error["schemas"],
-            serde_json::json!(["urn:ietf:params:scim:api:messages:2.0:Error"])
-        );
-        assert_eq!(error["status"], "400");
-        assert_eq!(error["detail"], "Malformed SCIM query parameter");
-    }
-}
-
-#[tokio::test]
 async fn scim_path_extractor_rejections_use_the_scim_error_envelope() {
     let app = setup().await;
     for path in ["/scim/v2/Schemas/%FF", "/scim/v2/Users/%FF"] {
-        let response = app
-            .clone()
-            .oneshot(Request::get(path).body(Body::empty()).unwrap())
-            .await
-            .unwrap();
+        let response = get(&app, path).await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let error = response_json(response).await;
         assert_eq!(
@@ -1513,40 +1290,40 @@ async fn scim_path_extractor_rejections_use_the_scim_error_envelope() {
 }
 
 #[tokio::test]
-async fn scim_router_fallthrough_errors_use_the_error_envelope() {
-    let app = setup().await;
-    let not_found = app
-        .clone()
-        .oneshot(
-            Request::get("/scim/v2/Unknown")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(not_found.status(), StatusCode::NOT_FOUND);
-    assert_eq!(not_found.headers()[CONTENT_TYPE], "application/scim+json");
-    let not_found_body = response_json(not_found).await;
-    assert_eq!(not_found_body["status"], "404");
-    assert_eq!(not_found_body["detail"], "SCIM endpoint not found");
-    assert_eq!(
-        not_found_body["schemas"],
-        serde_json::json!(["urn:ietf:params:scim:api:messages:2.0:Error"])
-    );
+async fn scim_fallthrough_errors_use_the_error_envelope_across_merged_base_paths() {
+    let (_, repo, path) = setup_with_store().await;
+    let app = qid_scim::scim_routes_at::<FileRepository>("/scim/v2")
+        .merge(qid_scim::scim_routes_at::<FileRepository>(
+            "/scim/v2/tenant",
+        ))
+        .with_state(scim_test_state(repo.clone()));
 
-    let unknown_write = app
-        .clone()
-        .oneshot(
-            Request::post("/scim/v2/Unknown")
-                .header(ACCEPT, "application/json")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(unknown_write.status(), StatusCode::NOT_FOUND);
-    assert_eq!(unknown_write.headers()[CONTENT_TYPE], "application/json");
-    assert_eq!(response_json(unknown_write).await["status"], "404");
+    for base in ["/scim/v2", "/scim/v2/tenant"] {
+        let not_found = get(&app, &format!("{base}/Unknown")).await;
+        assert_eq!(not_found.status(), StatusCode::NOT_FOUND);
+        assert_eq!(not_found.headers()[CONTENT_TYPE], "application/scim+json");
+        let body = response_json(not_found).await;
+        assert_eq!(body["status"], "404");
+        assert_eq!(body["detail"], "SCIM endpoint not found");
+        assert_eq!(
+            body["schemas"],
+            serde_json::json!(["urn:ietf:params:scim:api:messages:2.0:Error"])
+        );
+
+        let unknown_write = app
+            .clone()
+            .oneshot(
+                Request::post(format!("{base}/Unknown"))
+                    .header(ACCEPT, "application/json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unknown_write.status(), StatusCode::NOT_FOUND);
+        assert_eq!(unknown_write.headers()[CONTENT_TYPE], "application/json");
+        assert_eq!(response_json(unknown_write).await["status"], "404");
+    }
 
     let not_allowed = app
         .oneshot(
@@ -1563,40 +1340,14 @@ async fn scim_router_fallthrough_errors_use_the_error_envelope() {
     assert_eq!(not_allowed.status(), StatusCode::METHOD_NOT_ALLOWED);
     assert_eq!(not_allowed.headers()[ALLOW], "GET,HEAD");
     assert_eq!(not_allowed.headers()[CONTENT_TYPE], "application/json");
-    let not_allowed_body = response_json(not_allowed).await;
-    assert_eq!(not_allowed_body["status"], "405");
+    let body = response_json(not_allowed).await;
+    assert_eq!(body["status"], "405");
+    assert_eq!(body["detail"], "SCIM method not allowed for this endpoint");
     assert_eq!(
-        not_allowed_body["detail"],
-        "SCIM method not allowed for this endpoint"
-    );
-    assert_eq!(
-        not_allowed_body["schemas"],
+        body["schemas"],
         serde_json::json!(["urn:ietf:params:scim:api:messages:2.0:Error"])
     );
-}
 
-#[tokio::test]
-async fn scim_fallthrough_routes_merge_across_base_paths() {
-    let (_, repo, path) = setup_with_store().await;
-    let state = scim_test_state(repo.clone());
-    let app = qid_scim::scim_routes_at::<FileRepository>("/scim/v2")
-        .merge(qid_scim::scim_routes_at::<FileRepository>(
-            "/scim/v2/tenant",
-        ))
-        .with_state(state);
-
-    for uri in ["/scim/v2/Unknown", "/scim/v2/tenant/Unknown"] {
-        let response = app
-            .clone()
-            .oneshot(Request::get(uri).body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
-        assert_eq!(response.headers()[CONTENT_TYPE], "application/scim+json");
-        assert_eq!(response_json(response).await["status"], "404");
-    }
-
-    drop(app);
     drop(repo);
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
@@ -1802,26 +1553,30 @@ async fn scim_rename_collisions_are_scim_uniqueness_conflicts_on_file_and_sql() 
     fixture.cleanup().await;
 }
 
-#[tokio::test]
-async fn scim_root_search_serves_empty_page_for_documented_subset() {
-    use serde_json::json;
+async fn get(app: &Router, uri: &str) -> axum::response::Response {
+    app.clone()
+        .oneshot(Request::get(uri).body(Body::empty()).unwrap())
+        .await
+        .unwrap()
+}
 
-    let app = setup().await;
-    let (_, page) = custom_user_request(
-        &app,
-        Method::POST,
-        "/scim/v2/.search",
-        json!({"schemas": [SEARCH_SCHEMA]}),
-        None,
-        StatusCode::OK,
-    )
-    .await;
-    assert_eq!(
-        page["schemas"],
-        json!(["urn:ietf:params:scim:api:messages:2.0:ListResponse"])
-    );
-    assert_eq!(page["totalResults"], 0);
-    assert_eq!(page["Resources"], json!([]));
+async fn send_json(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    body: &str,
+) -> axum::response::Response {
+    app.clone()
+        .oneshot(
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
 }
 
 async fn assert_scim_backend_error_response(

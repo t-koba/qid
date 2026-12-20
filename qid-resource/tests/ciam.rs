@@ -944,8 +944,22 @@ async fn ciam_protection_evaluation_rate_limits_and_records_audit() {
 #[tokio::test]
 async fn ciam_progressive_profiles_keep_concatenation_collision_owners_independent() {
     let (app, state) = setup_with_realms(&["team_blue", "team"]).await;
-    let owners = [("team_blue", "person"), ("team", "blue_person")];
-    for (realm, user) in owners {
+    // The second owner runs migrate before submit: migrate then creates the
+    // profile (empty profile_json, migration stamp) and submit updates it, so
+    // both the create and the update branch of migrate are covered.
+    let owners = [
+        (
+            "team_blue",
+            "person",
+            ["profile/submit", "passwordless/migrate"],
+        ),
+        (
+            "team",
+            "blue_person",
+            ["passwordless/migrate", "profile/submit"],
+        ),
+    ];
+    for (realm, user, actions) in owners {
         state
             .repo
             .create_user(&User {
@@ -961,7 +975,7 @@ async fn ciam_progressive_profiles_keep_concatenation_collision_owners_independe
             .await
             .unwrap();
         let cookie = add_session_in_realm(&state, realm, user).await;
-        for action in ["profile/submit", "passwordless/migrate"] {
+        for action in actions {
             let body = serde_json::json!({
                 "user_id": user,
                 "profile": {"name": user},
@@ -990,7 +1004,7 @@ async fn ciam_progressive_profiles_keep_concatenation_collision_owners_independe
         .unwrap()
         .unwrap();
     assert_ne!(first.id, second.id);
-    for (profile, (realm, user)) in [first, second].into_iter().zip(owners) {
+    for (profile, (realm, user, _)) in [first, second].into_iter().zip(owners) {
         assert_eq!(profile.realm_id, realm);
         assert_eq!(profile.user_id, user);
         assert_eq!(profile.profile_json, serde_json::json!({"name": user}));

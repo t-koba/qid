@@ -343,152 +343,212 @@ pub fn evaluate_risk(input: &RiskInput) -> RiskEvaluation {
     let mut score = 10_u64;
     let mut labels = vec!["baseline".to_string()];
 
+    apply_login_anomalies(input, &mut score, &mut labels);
+    apply_device_trust(input, &mut score, &mut labels);
+    apply_unmanaged_device(input, &mut score, &mut labels);
+    apply_network_signals(input, &mut score, &mut labels);
+    apply_destination_reputation(input, &mut score, &mut labels);
+
+    let pep_destination_reputation = effective_destination_reputation(input);
+    apply_pep_signals(input, &mut score, &mut labels);
+
+    apply_malicious_destination(input, &mut score, &mut labels);
+    apply_device_posture(input, &mut score, &mut labels);
+    apply_tenant_policy(input, &mut score, &mut labels);
+    apply_token_signals(input, &mut score, &mut labels);
+    apply_mfa_signals(input, &mut score, &mut labels);
+
+    score = score.min(100);
+
+    let outcome = select_outcome(input, score, pep_destination_reputation);
+    let (required_acr, required_amr) = required_authentication(&outcome, &mut labels);
+
+    build_evaluation(score, labels, outcome, required_acr, required_amr)
+}
+
+fn apply_login_anomalies(input: &RiskInput, score: &mut u64, labels: &mut Vec<String>) {
     if input.new_device {
-        score += 20;
+        *score += 20;
         labels.push("new-device".to_string());
     }
     if input.impossible_travel || detects_impossible_travel(input) {
-        score += 40;
+        *score += 40;
         labels.push("impossible-travel".to_string());
     }
+}
 
+fn apply_device_trust(input: &RiskInput, score: &mut u64, labels: &mut Vec<String>) {
     match input.device_trust {
         DeviceTrustState::Managed => {
             labels.push("managed-device".to_string());
         }
         DeviceTrustState::Registered => {
-            score += 5;
+            *score += 5;
             labels.push("registered-device".to_string());
         }
         DeviceTrustState::Unknown => {
-            score += 15;
+            *score += 15;
             labels.push("unknown-device".to_string());
         }
         DeviceTrustState::Unmanaged => {
-            score += 25;
+            *score += 25;
             labels.push("unmanaged-device".to_string());
         }
         DeviceTrustState::Compromised => {
-            score += 90;
+            *score += 90;
             labels.push("compromised-device".to_string());
         }
     }
+}
 
+fn apply_unmanaged_device(input: &RiskInput, score: &mut u64, labels: &mut Vec<String>) {
     if input.unmanaged_device {
-        score += 25;
+        *score += 25;
         labels.push("unmanaged-device".to_string());
     }
+}
 
+fn apply_network_signals(input: &RiskInput, score: &mut u64, labels: &mut Vec<String>) {
     if input.high_risk_asn {
-        score += 25;
+        *score += 25;
         labels.push("high-risk-asn".to_string());
     }
     if input.anonymous_network {
-        score += 30;
+        *score += 30;
         labels.push("anonymous-network".to_string());
     }
+}
 
+fn apply_destination_reputation(input: &RiskInput, score: &mut u64, labels: &mut Vec<String>) {
     match input.destination_reputation {
         DestinationReputation::KnownGood => {
             labels.push("known-good-destination".to_string());
         }
         DestinationReputation::Unknown => {
-            score += 10;
+            *score += 10;
             labels.push("unknown-destination".to_string());
         }
         DestinationReputation::Suspicious => {
-            score += 35;
+            *score += 35;
             labels.push("suspicious-destination".to_string());
         }
         DestinationReputation::Malicious => {
-            score += 80;
+            *score += 80;
             labels.push("malicious-destination".to_string());
         }
     }
+}
 
-    let pep_destination_reputation = input
+fn effective_destination_reputation(input: &RiskInput) -> &DestinationReputation {
+    input
         .pep
         .as_ref()
         .and_then(|pep| pep.destination_reputation.as_ref())
-        .unwrap_or(&input.destination_reputation);
+        .unwrap_or(&input.destination_reputation)
+}
+
+fn apply_pep_signals(input: &RiskInput, score: &mut u64, labels: &mut Vec<String>) {
     if let Some(pep) = &input.pep {
-        if let Some(edge_name) = &pep.edge_name {
-            labels.push(format!("pep-edge:{edge_name}"));
-        }
-        if let Some(route) = &pep.route {
-            labels.push(format!("pep-route:{route}"));
-        }
-        if let Some(category) = &pep.destination_category {
-            labels.push(format!("pep-destination-category:{category}"));
-            match category.as_str() {
-                "malware" | "phishing" | "command-and-control" => {
-                    score += 90;
-                    labels.push("pep-malicious-category".to_string());
-                }
-                "privacy" | "health" | "banking" => {
-                    score += 5;
-                    labels.push("pep-sensitive-category".to_string());
-                }
-                "newly-registered-domain" | "unknown" => {
-                    score += 20;
-                    labels.push("pep-unknown-category".to_string());
-                }
-                _ => {}
+        apply_pep_metadata(pep, labels);
+        apply_pep_category(pep, score, labels);
+        apply_pep_reputation(input, pep, score, labels);
+    }
+}
+
+fn apply_pep_metadata(pep: &PepSignal, labels: &mut Vec<String>) {
+    if let Some(edge_name) = &pep.edge_name {
+        labels.push(format!("pep-edge:{edge_name}"));
+    }
+    if let Some(route) = &pep.route {
+        labels.push(format!("pep-route:{route}"));
+    }
+}
+
+fn apply_pep_category(pep: &PepSignal, score: &mut u64, labels: &mut Vec<String>) {
+    if let Some(category) = &pep.destination_category {
+        labels.push(format!("pep-destination-category:{category}"));
+        match category.as_str() {
+            "malware" | "phishing" | "command-and-control" => {
+                *score += 90;
+                labels.push("pep-malicious-category".to_string());
             }
+            "privacy" | "health" | "banking" => {
+                *score += 5;
+                labels.push("pep-sensitive-category".to_string());
+            }
+            "newly-registered-domain" | "unknown" => {
+                *score += 20;
+                labels.push("pep-unknown-category".to_string());
+            }
+            _ => {}
         }
-        if let Some(pep_reputation) = pep.destination_reputation.as_ref() {
-            let additional = *pep_reputation != input.destination_reputation;
-            match pep_reputation {
-                DestinationReputation::KnownGood => {}
-                DestinationReputation::Unknown => {
-                    if additional {
-                        score += 10;
-                    }
-                    labels.push("pep-unknown-destination".to_string());
+    }
+}
+
+fn apply_pep_reputation(
+    input: &RiskInput,
+    pep: &PepSignal,
+    score: &mut u64,
+    labels: &mut Vec<String>,
+) {
+    if let Some(pep_reputation) = pep.destination_reputation.as_ref() {
+        let additional = *pep_reputation != input.destination_reputation;
+        match pep_reputation {
+            DestinationReputation::KnownGood => {}
+            DestinationReputation::Unknown => {
+                if additional {
+                    *score += 10;
                 }
-                DestinationReputation::Suspicious => {
-                    if additional {
-                        score += 35;
-                    }
-                    labels.push("pep-suspicious-destination".to_string());
+                labels.push("pep-unknown-destination".to_string());
+            }
+            DestinationReputation::Suspicious => {
+                if additional {
+                    *score += 35;
                 }
-                DestinationReputation::Malicious => {
-                    if additional {
-                        score += 80;
-                    }
-                    labels.push("pep-malicious-destination".to_string());
+                labels.push("pep-suspicious-destination".to_string());
+            }
+            DestinationReputation::Malicious => {
+                if additional {
+                    *score += 80;
                 }
+                labels.push("pep-malicious-destination".to_string());
             }
         }
     }
+}
 
+fn apply_malicious_destination(input: &RiskInput, score: &mut u64, labels: &mut Vec<String>) {
     if input.malicious_destination {
-        score += 80;
+        *score += 80;
         labels.push("malicious-destination".to_string());
     };
+}
 
+fn apply_device_posture(input: &RiskInput, score: &mut u64, labels: &mut Vec<String>) {
     if let Some(posture) = &input.device_posture {
         if posture.managed {
             labels.push("posture-managed".to_string());
         }
         if !posture.encrypted {
-            score += 15;
+            *score += 15;
             labels.push("posture-unencrypted".to_string());
         }
         if !posture.edr {
-            score += 10;
+            *score += 10;
             labels.push("posture-no-edr".to_string());
         }
         if posture.os_outdated {
-            score += 15;
+            *score += 15;
             labels.push("posture-outdated-os".to_string());
         }
         if posture.jailbreak_or_root {
-            score += 90;
+            *score += 90;
             labels.push("posture-jailbreak-or-root".to_string());
         }
     }
+}
 
+fn apply_tenant_policy(input: &RiskInput, score: &mut u64, labels: &mut Vec<String>) {
     if let Some(policy) = &input.tenant_policy {
         if let (Some(country), false) = (
             policy.current_country.as_ref(),
@@ -500,33 +560,35 @@ pub fn evaluate_risk(input: &RiskInput) -> RiskEvaluation {
             && !policy.allowed_countries.is_empty()
             && !policy.allowed_countries.contains(country)
         {
-            score += 40;
+            *score += 40;
             labels.push("country-not-allowed".to_string());
         }
         if policy.network_allowed == Some(false) {
-            score += 45;
+            *score += 45;
             labels.push("network-not-allowed".to_string());
         }
         if policy.working_hours_allowed == Some(false) {
-            score += 15;
+            *score += 15;
             labels.push("outside-working-hours".to_string());
         }
     }
+}
 
+fn apply_token_signals(input: &RiskInput, score: &mut u64, labels: &mut Vec<String>) {
     if let Some(token) = &input.token {
         if token.sender_constrained {
-            score = score.saturating_sub(10);
+            *score = score.saturating_sub(10);
             labels.push("sender-constrained-token".to_string());
         } else {
-            score += 15;
+            *score += 15;
             labels.push("bearer-token".to_string());
         }
         if token.token_age_seconds.is_some_and(|age| age > 3600) {
-            score += 10;
+            *score += 10;
             labels.push("old-token".to_string());
         }
         if token.auth_time_age_seconds.is_some_and(|age| age > 900) {
-            score += 15;
+            *score += 15;
             labels.push("stale-auth-time".to_string());
         }
         if token.acr.as_deref().is_some_and(|acr| acr == "phr")
@@ -535,20 +597,27 @@ pub fn evaluate_risk(input: &RiskInput) -> RiskEvaluation {
                 .iter()
                 .any(|amr| amr == "webauthn" || amr == "hwk")
         {
-            score = score.saturating_sub(10);
+            *score = score.saturating_sub(10);
             labels.push("strong-token-auth".to_string());
         }
     }
+}
 
+fn apply_mfa_signals(input: &RiskInput, score: &mut u64, labels: &mut Vec<String>) {
     if input.phishing_resistant_mfa_satisfied {
-        score = score.saturating_sub(20);
+        *score = score.saturating_sub(20);
         labels.push("phishing-resistant-mfa".to_string());
     } else if input.step_up_succeeded {
-        score = score.saturating_sub(10);
+        *score = score.saturating_sub(10);
         labels.push("step-up-succeeded".to_string());
     };
+}
 
-    score = score.min(100);
+fn select_outcome(
+    input: &RiskInput,
+    score: u64,
+    pep_destination_reputation: &DestinationReputation,
+) -> RiskOutcome {
     let pep_privacy_category = input
         .pep
         .as_ref()
@@ -567,7 +636,7 @@ pub fn evaluate_risk(input: &RiskInput) -> RiskEvaluation {
             .device_posture
             .as_ref()
             .is_some_and(|posture| posture.jailbreak_or_root);
-    let outcome = if deny_required {
+    if deny_required {
         RiskOutcome::Deny
     } else if input.impossible_travel && input.anonymous_network {
         RiskOutcome::Quarantine
@@ -588,9 +657,14 @@ pub fn evaluate_risk(input: &RiskInput) -> RiskEvaluation {
         RiskOutcome::AuditHigh
     } else {
         RiskOutcome::Allow
-    };
+    }
+}
 
-    let (required_acr, required_amr) = match outcome {
+fn required_authentication(
+    outcome: &RiskOutcome,
+    labels: &mut Vec<String>,
+) -> (Option<String>, Vec<String>) {
+    match outcome {
         RiskOutcome::Allow
         | RiskOutcome::ForceInspect
         | RiskOutcome::ForceTunnel
@@ -603,8 +677,16 @@ pub fn evaluate_risk(input: &RiskInput) -> RiskEvaluation {
             labels.push("admin-review-required".to_string());
             (None, Vec::new())
         }
-    };
+    }
+}
 
+fn build_evaluation(
+    score: u64,
+    labels: Vec<String>,
+    outcome: RiskOutcome,
+    required_acr: Option<String>,
+    required_amr: Vec<String>,
+) -> RiskEvaluation {
     RiskEvaluation {
         score,
         labels: dedupe_labels(labels),

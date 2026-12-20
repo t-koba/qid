@@ -213,44 +213,8 @@ async fn apply_bulk_operation<R: Repository>(
 ) -> serde_json::Value {
     let method = op.method.to_ascii_uppercase();
     let (path, query) = normalize_bulk_path(&op.path);
-    let operation_name = match (method.as_str(), path.as_str()) {
-        ("POST", "/Users") | ("POST", "Users") => "create_user",
-        ("PUT", p) if p.starts_with("/Users/") => "replace_user",
-        ("PATCH", p) if p.starts_with("/Users/") => "patch_user",
-        ("POST", "/Groups") | ("POST", "Groups") => "create_group",
-        ("PUT", p) if p.starts_with("/Groups/") => "replace_group",
-        ("PATCH", p) if p.starts_with("/Groups/") => "patch_group",
-        ("DELETE", p) if p.starts_with("/Users/") => "delete_user",
-        ("DELETE", p) if p.starts_with("/Groups/") => "delete_group",
-        ("POST", "/Devices") | ("POST", "Devices") => "create_device",
-        ("PUT", p) if p.starts_with("/Devices/") => "replace_device",
-        ("PATCH", p) if p.starts_with("/Devices/") => "patch_device",
-        ("DELETE", p) if p.starts_with("/Devices/") => "delete_device",
-        ("POST", "/EventSubscriptions") | ("POST", "EventSubscriptions") => {
-            "create_event_subscription"
-        }
-        ("PUT", p) if p.starts_with("/EventSubscriptions/") => "replace_event_subscription",
-        ("PATCH", p) if p.starts_with("/EventSubscriptions/") => "patch_event_subscription",
-        ("DELETE", p) if p.starts_with("/EventSubscriptions/") => "delete_event_subscription",
-        _ => "unknown",
-    }
-    .to_string();
-    metrics::counter!("qid_scim_operations_total", "operation" => operation_name.clone())
-        .increment(1);
-    if method == "POST"
-        && matches!(
-            path.as_str(),
-            "/Users"
-                | "Users"
-                | "/Groups"
-                | "Groups"
-                | "/Devices"
-                | "Devices"
-                | "/EventSubscriptions"
-                | "EventSubscriptions"
-        )
-        && op.version.is_some()
-    {
+    record_bulk_operation(&method, &path);
+    if method == "POST" && is_collection_path(&path) && op.version.is_some() {
         return bulk_error(
             Some(&method),
             op.bulk_id,
@@ -258,201 +222,30 @@ async fn apply_bulk_operation<R: Repository>(
             "version is not applicable to create operations",
         );
     }
-    let version = op.version.as_deref();
-    let user_condition =
-        async |id| check_user_preconditions(state, id, context_realm, version, base).await;
-    let group_condition =
-        async |id| check_group_preconditions(state, id, context_realm, version, base).await;
     match (method.as_str(), path.as_str()) {
         (verb, path)
             if (verb == "POST" && matches!(path, "/Users" | "Users"))
                 || (verb == "PUT" && path.starts_with("/Users/")) =>
         {
-            let Some(data) = op.data else {
-                return bulk_error(Some(&method), op.bulk_id, "400", "data required");
-            };
-            let id = (verb == "PUT").then(|| path.trim_start_matches("/Users/"));
-            let expected = if let Some(id) = id {
-                match user_condition(id).await {
-                    Ok(expected) => expected,
-                    Err((status, detail)) => {
-                        return bulk_error(Some(&method), op.bulk_id, &status.to_string(), &detail);
-                    }
-                }
-            } else {
-                None
-            };
-            let mut req = match super::parse_create_user(data) {
-                Ok(req) => req,
-                Err(e) => {
-                    return bulk_error(
-                        Some(&method),
-                        op.bulk_id,
-                        &e.status_code().to_string(),
-                        &e.message(),
-                    );
-                }
-            };
-            if let Some(realm_id) = context_realm {
-                req.realm = Some(realm_id.to_string());
-            }
-            let projection = Projection::for_write(&req.custom);
-            let result = if let Some(id) = id {
-                replace_user_record(state, id, req, expected, context_realm).await
-            } else {
-                create_user_record(state, req)
-                    .await
-                    .map_err(WriteError::from)
-            };
-            let status = if id.is_some() { "200" } else { "201" };
-            match result {
-                Ok(user) => {
-                    let (location, response) = user_response(state, user, &projection, base);
-                    bulk_success(method, op.bulk_id, status, Some(location), Some(response))
-                }
-                Err(e) => bulk_write_error(Some(&method), op.bulk_id, e),
-            }
+            apply_user_create_or_replace(state, context_realm, op, base, verb, path).await
         }
         ("PATCH", path) if path.starts_with("/Users/") => {
-            let id = path.trim_start_matches("/Users/");
-            let expected = match user_condition(id).await {
-                Ok(expected) => expected,
-                Err((status, detail)) => {
-                    return bulk_error(Some(&method), op.bulk_id, &status.to_string(), &detail);
-                }
-            };
-            let Some(data) = op.data else {
-                return bulk_error(Some(&method), op.bulk_id, "400", "data required");
-            };
-            let req = match super::parse_user_patch(data) {
-                Ok(req) => req,
-                Err(e) => {
-                    return bulk_error(
-                        Some(&method),
-                        op.bulk_id,
-                        &e.status_code().to_string(),
-                        &e.message(),
-                    );
-                }
-            };
-            let projection = Projection::for_patch(&req);
-            match patch_user_record(state, id, req, expected, context_realm).await {
-                Ok(user) => {
-                    let (location, response) = user_response(state, user, &projection, base);
-                    bulk_success(method, op.bulk_id, "200", Some(location), Some(response))
-                }
-                Err(e) => bulk_write_error(Some(&method), op.bulk_id, e),
-            }
+            apply_user_patch(state, context_realm, op, base, path).await
         }
         (verb, path)
             if (verb == "POST" && matches!(path, "/Groups" | "Groups"))
                 || (verb == "PUT" && path.starts_with("/Groups/")) =>
         {
-            let id = (verb == "PUT").then(|| path.trim_start_matches("/Groups/"));
-            let expected = if let Some(id) = id {
-                match group_condition(id).await {
-                    Ok(expected) => expected,
-                    Err((status, detail)) => {
-                        return bulk_error(Some(&method), op.bulk_id, &status.to_string(), &detail);
-                    }
-                }
-            } else {
-                None
-            };
-            let Some(data) = op.data else {
-                return bulk_error(Some(&method), op.bulk_id, "400", "data required");
-            };
-            let mut req = match super::parse_create_group(data) {
-                Ok(req) => req,
-                Err(e) => {
-                    return bulk_error(
-                        Some(&method),
-                        op.bulk_id,
-                        &e.status_code().to_string(),
-                        &e.message(),
-                    );
-                }
-            };
-            if let Some(realm_id) = context_realm {
-                req.realm = Some(realm_id.to_string());
-            }
-            let result = if let Some(id) = id {
-                replace_group_record(state, id, req, expected, context_realm).await
-            } else {
-                create_group_record(state, req)
-                    .await
-                    .map_err(WriteError::from)
-            };
-            let status = if id.is_some() { "200" } else { "201" };
-            match result {
-                Ok(group) => {
-                    let (location, response) = group_response(group, base);
-                    bulk_success(method, op.bulk_id, status, Some(location), Some(response))
-                }
-                Err(e) => bulk_write_error(Some(&method), op.bulk_id, e),
-            }
+            apply_group_create_or_replace(state, context_realm, op, base, verb, path).await
         }
         ("PATCH", path) if path.starts_with("/Groups/") => {
-            let id = path.trim_start_matches("/Groups/");
-            let expected = match group_condition(id).await {
-                Ok(expected) => expected,
-                Err((status, detail)) => {
-                    return bulk_error(Some(&method), op.bulk_id, &status.to_string(), &detail);
-                }
-            };
-            let Some(data) = op.data else {
-                return bulk_error(Some(&method), op.bulk_id, "400", "data required");
-            };
-            let req = match super::parse_patch(data, "group patch") {
-                Ok(req) => req,
-                Err(e) => {
-                    return bulk_error(
-                        Some(&method),
-                        op.bulk_id,
-                        &e.status_code().to_string(),
-                        &e.message(),
-                    );
-                }
-            };
-            match patch_group_record(state, id, req, expected, context_realm).await {
-                Ok(group) => {
-                    let (location, response) = group_response(group, base);
-                    bulk_success(method, op.bulk_id, "200", Some(location), Some(response))
-                }
-                Err(e) => bulk_write_error(Some(&method), op.bulk_id, e),
-            }
+            apply_group_patch(state, context_realm, op, base, path).await
         }
         ("DELETE", path) if path.starts_with("/Users/") => {
-            let hard_delete = match super::parse_hard_delete_query(query.as_deref()) {
-                Ok(value) => value,
-                Err(error) => {
-                    return bulk_error(Some(&method), op.bulk_id, "400", &error.message());
-                }
-            };
-            let id = path.trim_start_matches("/Users/");
-            let expected = match user_condition(id).await {
-                Ok(expected) => expected,
-                Err((status, detail)) => {
-                    return bulk_error(Some(&method), op.bulk_id, &status.to_string(), &detail);
-                }
-            };
-            match delete_user_record(state, id, hard_delete, expected, context_realm).await {
-                Ok(()) => bulk_success(method, op.bulk_id, "204", None, None),
-                Err(e) => bulk_write_error(Some(&method), op.bulk_id, e),
-            }
+            apply_user_delete(state, context_realm, op, base, path, query.as_deref()).await
         }
         ("DELETE", path) if path.starts_with("/Groups/") => {
-            let id = path.trim_start_matches("/Groups/");
-            let expected = match group_condition(id).await {
-                Ok(expected) => expected,
-                Err((status, detail)) => {
-                    return bulk_error(Some(&method), op.bulk_id, &status.to_string(), &detail);
-                }
-            };
-            match delete_group_record(state, id, expected, context_realm).await {
-                Ok(()) => bulk_success(method, op.bulk_id, "204", None, None),
-                Err(e) => bulk_write_error(Some(&method), op.bulk_id, e),
-            }
+            apply_group_delete(state, context_realm, op, base, path).await
         }
         ("POST", "/Devices" | "Devices") => {
             auxiliary_create::<R, ScimDeviceRecord>(state, context_realm, op, base).await
@@ -480,6 +273,288 @@ async fn apply_bulk_operation<R: Repository>(
             "400",
             "unsupported bulk operation",
         ),
+    }
+}
+
+fn record_bulk_operation(method: &str, path: &str) {
+    let operation_name = match (method, path) {
+        ("POST", "/Users") | ("POST", "Users") => "create_user",
+        ("PUT", p) if p.starts_with("/Users/") => "replace_user",
+        ("PATCH", p) if p.starts_with("/Users/") => "patch_user",
+        ("POST", "/Groups") | ("POST", "Groups") => "create_group",
+        ("PUT", p) if p.starts_with("/Groups/") => "replace_group",
+        ("PATCH", p) if p.starts_with("/Groups/") => "patch_group",
+        ("DELETE", p) if p.starts_with("/Users/") => "delete_user",
+        ("DELETE", p) if p.starts_with("/Groups/") => "delete_group",
+        ("POST", "/Devices") | ("POST", "Devices") => "create_device",
+        ("PUT", p) if p.starts_with("/Devices/") => "replace_device",
+        ("PATCH", p) if p.starts_with("/Devices/") => "patch_device",
+        ("DELETE", p) if p.starts_with("/Devices/") => "delete_device",
+        ("POST", "/EventSubscriptions") | ("POST", "EventSubscriptions") => {
+            "create_event_subscription"
+        }
+        ("PUT", p) if p.starts_with("/EventSubscriptions/") => "replace_event_subscription",
+        ("PATCH", p) if p.starts_with("/EventSubscriptions/") => "patch_event_subscription",
+        ("DELETE", p) if p.starts_with("/EventSubscriptions/") => "delete_event_subscription",
+        _ => "unknown",
+    }
+    .to_string();
+    metrics::counter!("qid_scim_operations_total", "operation" => operation_name.clone())
+        .increment(1);
+}
+
+fn is_collection_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/Users"
+            | "Users"
+            | "/Groups"
+            | "Groups"
+            | "/Devices"
+            | "Devices"
+            | "/EventSubscriptions"
+            | "EventSubscriptions"
+    )
+}
+
+async fn apply_user_create_or_replace<R: Repository>(
+    state: &SharedState<R>,
+    context_realm: Option<&str>,
+    op: BulkOperation,
+    base: &str,
+    verb: &str,
+    path: &str,
+) -> serde_json::Value {
+    let method = op.method.to_ascii_uppercase();
+    let version = op.version.as_deref();
+    let Some(data) = op.data else {
+        return bulk_error(Some(&method), op.bulk_id, "400", "data required");
+    };
+    let id = (verb == "PUT").then(|| path.trim_start_matches("/Users/"));
+    let expected = if let Some(id) = id {
+        match check_user_preconditions(state, id, context_realm, version, base).await {
+            Ok(expected) => expected,
+            Err((status, detail)) => {
+                return bulk_error(Some(&method), op.bulk_id, &status.to_string(), &detail);
+            }
+        }
+    } else {
+        None
+    };
+    let mut req = match super::parse_create_user(data) {
+        Ok(req) => req,
+        Err(e) => {
+            return bulk_error(
+                Some(&method),
+                op.bulk_id,
+                &e.status_code().to_string(),
+                &e.message(),
+            );
+        }
+    };
+    if let Some(realm_id) = context_realm {
+        req.realm = Some(realm_id.to_string());
+    }
+    let projection = Projection::for_write(&req.custom);
+    let result = if let Some(id) = id {
+        replace_user_record(state, id, req, expected, context_realm).await
+    } else {
+        create_user_record(state, req)
+            .await
+            .map_err(WriteError::from)
+    };
+    let status = if id.is_some() { "200" } else { "201" };
+    match result {
+        Ok(user) => {
+            let (location, response) = user_response(state, user, &projection, base);
+            bulk_success(method, op.bulk_id, status, Some(location), Some(response))
+        }
+        Err(e) => bulk_write_error(Some(&method), op.bulk_id, e),
+    }
+}
+
+async fn apply_user_patch<R: Repository>(
+    state: &SharedState<R>,
+    context_realm: Option<&str>,
+    op: BulkOperation,
+    base: &str,
+    path: &str,
+) -> serde_json::Value {
+    let method = op.method.to_ascii_uppercase();
+    let version = op.version.as_deref();
+    let id = path.trim_start_matches("/Users/");
+    let expected = match check_user_preconditions(state, id, context_realm, version, base).await {
+        Ok(expected) => expected,
+        Err((status, detail)) => {
+            return bulk_error(Some(&method), op.bulk_id, &status.to_string(), &detail);
+        }
+    };
+    let Some(data) = op.data else {
+        return bulk_error(Some(&method), op.bulk_id, "400", "data required");
+    };
+    let req = match super::parse_user_patch(data) {
+        Ok(req) => req,
+        Err(e) => {
+            return bulk_error(
+                Some(&method),
+                op.bulk_id,
+                &e.status_code().to_string(),
+                &e.message(),
+            );
+        }
+    };
+    let projection = Projection::for_patch(&req);
+    match patch_user_record(state, id, req, expected, context_realm).await {
+        Ok(user) => {
+            let (location, response) = user_response(state, user, &projection, base);
+            bulk_success(method, op.bulk_id, "200", Some(location), Some(response))
+        }
+        Err(e) => bulk_write_error(Some(&method), op.bulk_id, e),
+    }
+}
+
+async fn apply_group_create_or_replace<R: Repository>(
+    state: &SharedState<R>,
+    context_realm: Option<&str>,
+    op: BulkOperation,
+    base: &str,
+    verb: &str,
+    path: &str,
+) -> serde_json::Value {
+    let method = op.method.to_ascii_uppercase();
+    let version = op.version.as_deref();
+    let id = (verb == "PUT").then(|| path.trim_start_matches("/Groups/"));
+    let expected = if let Some(id) = id {
+        match check_group_preconditions(state, id, context_realm, version, base).await {
+            Ok(expected) => expected,
+            Err((status, detail)) => {
+                return bulk_error(Some(&method), op.bulk_id, &status.to_string(), &detail);
+            }
+        }
+    } else {
+        None
+    };
+    let Some(data) = op.data else {
+        return bulk_error(Some(&method), op.bulk_id, "400", "data required");
+    };
+    let mut req = match super::parse_create_group(data) {
+        Ok(req) => req,
+        Err(e) => {
+            return bulk_error(
+                Some(&method),
+                op.bulk_id,
+                &e.status_code().to_string(),
+                &e.message(),
+            );
+        }
+    };
+    if let Some(realm_id) = context_realm {
+        req.realm = Some(realm_id.to_string());
+    }
+    let result = if let Some(id) = id {
+        replace_group_record(state, id, req, expected, context_realm).await
+    } else {
+        create_group_record(state, req)
+            .await
+            .map_err(WriteError::from)
+    };
+    let status = if id.is_some() { "200" } else { "201" };
+    match result {
+        Ok(group) => {
+            let (location, response) = group_response(group, base);
+            bulk_success(method, op.bulk_id, status, Some(location), Some(response))
+        }
+        Err(e) => bulk_write_error(Some(&method), op.bulk_id, e),
+    }
+}
+
+async fn apply_group_patch<R: Repository>(
+    state: &SharedState<R>,
+    context_realm: Option<&str>,
+    op: BulkOperation,
+    base: &str,
+    path: &str,
+) -> serde_json::Value {
+    let method = op.method.to_ascii_uppercase();
+    let version = op.version.as_deref();
+    let id = path.trim_start_matches("/Groups/");
+    let expected = match check_group_preconditions(state, id, context_realm, version, base).await {
+        Ok(expected) => expected,
+        Err((status, detail)) => {
+            return bulk_error(Some(&method), op.bulk_id, &status.to_string(), &detail);
+        }
+    };
+    let Some(data) = op.data else {
+        return bulk_error(Some(&method), op.bulk_id, "400", "data required");
+    };
+    let req = match super::parse_patch(data, "group patch") {
+        Ok(req) => req,
+        Err(e) => {
+            return bulk_error(
+                Some(&method),
+                op.bulk_id,
+                &e.status_code().to_string(),
+                &e.message(),
+            );
+        }
+    };
+    match patch_group_record(state, id, req, expected, context_realm).await {
+        Ok(group) => {
+            let (location, response) = group_response(group, base);
+            bulk_success(method, op.bulk_id, "200", Some(location), Some(response))
+        }
+        Err(e) => bulk_write_error(Some(&method), op.bulk_id, e),
+    }
+}
+
+async fn apply_user_delete<R: Repository>(
+    state: &SharedState<R>,
+    context_realm: Option<&str>,
+    op: BulkOperation,
+    base: &str,
+    path: &str,
+    query: Option<&str>,
+) -> serde_json::Value {
+    let method = op.method.to_ascii_uppercase();
+    let version = op.version.as_deref();
+    let hard_delete = match super::parse_hard_delete_query(query) {
+        Ok(value) => value,
+        Err(error) => {
+            return bulk_error(Some(&method), op.bulk_id, "400", &error.message());
+        }
+    };
+    let id = path.trim_start_matches("/Users/");
+    let expected = match check_user_preconditions(state, id, context_realm, version, base).await {
+        Ok(expected) => expected,
+        Err((status, detail)) => {
+            return bulk_error(Some(&method), op.bulk_id, &status.to_string(), &detail);
+        }
+    };
+    match delete_user_record(state, id, hard_delete, expected, context_realm).await {
+        Ok(()) => bulk_success(method, op.bulk_id, "204", None, None),
+        Err(e) => bulk_write_error(Some(&method), op.bulk_id, e),
+    }
+}
+
+async fn apply_group_delete<R: Repository>(
+    state: &SharedState<R>,
+    context_realm: Option<&str>,
+    op: BulkOperation,
+    base: &str,
+    path: &str,
+) -> serde_json::Value {
+    let method = op.method.to_ascii_uppercase();
+    let version = op.version.as_deref();
+    let id = path.trim_start_matches("/Groups/");
+    let expected = match check_group_preconditions(state, id, context_realm, version, base).await {
+        Ok(expected) => expected,
+        Err((status, detail)) => {
+            return bulk_error(Some(&method), op.bulk_id, &status.to_string(), &detail);
+        }
+    };
+    match delete_group_record(state, id, expected, context_realm).await {
+        Ok(()) => bulk_success(method, op.bulk_id, "204", None, None),
+        Err(e) => bulk_write_error(Some(&method), op.bulk_id, e),
     }
 }
 

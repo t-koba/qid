@@ -708,12 +708,10 @@ async fn logout_backchannel_does_not_follow_redirect() {
     target_task.abort();
 }
 
-async fn assert_worker_skips_delivery(
+async fn post_logout_for_worker(
     app: Router,
     state: &Arc<SharedState<SqlRepository>>,
     session_id: &str,
-    worker_state: Arc<SharedState<SqlRepository>>,
-    calls: &CapturedCalls,
 ) {
     create_participating_session(state, session_id, "par-client").await;
     let response = post_logout(
@@ -724,6 +722,13 @@ async fn assert_worker_skips_delivery(
     )
     .await;
     assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+}
+
+async fn run_worker_and_assert_no_delivery(
+    state: &Arc<SharedState<SqlRepository>>,
+    worker_state: Arc<SharedState<SqlRepository>>,
+    calls: &CapturedCalls,
+) {
     let worker = qid_oidc::start_logout_delivery_worker(worker_state).unwrap();
     // Give the worker time to pick up and reject the queued delivery.
     tokio::time::sleep(std::time::Duration::from_millis(400)).await;
@@ -740,6 +745,17 @@ async fn assert_worker_skips_delivery(
             .unwrap()
             .is_empty()
     );
+}
+
+async fn assert_worker_skips_delivery(
+    app: Router,
+    state: &Arc<SharedState<SqlRepository>>,
+    session_id: &str,
+    worker_state: Arc<SharedState<SqlRepository>>,
+    calls: &CapturedCalls,
+) {
+    post_logout_for_worker(app, state, session_id).await;
+    run_worker_and_assert_no_delivery(state, worker_state, calls).await;
 }
 
 #[tokio::test]
@@ -775,17 +791,13 @@ async fn logout_worker_rechecks_current_realm_registration_and_policy() {
     )
     .await;
 
-    // The callback URI must still match the current registration.
+    // The callback URI must still match the current registration: the intent is
+    // queued while the URI is registered, then the registration is cleared before
+    // the worker runs.
+    post_logout_for_worker(app.clone(), &state, "sid-logout-registration-recheck").await;
     registered.backchannel_logout_uri = None;
     state.repo.update_client(&registered).await.unwrap();
-    assert_worker_skips_delivery(
-        app.clone(),
-        &state,
-        "sid-logout-registration-recheck",
-        state.clone(),
-        &calls,
-    )
-    .await;
+    run_worker_and_assert_no_delivery(&state, state.clone(), &calls).await;
 
     // The issuer is part of the current realm binding for an intent.
     registered.backchannel_logout_uri = Some(format!("{origin}/logout"));

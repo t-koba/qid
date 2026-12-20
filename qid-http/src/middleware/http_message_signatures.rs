@@ -32,7 +32,7 @@ pub struct HttpMessageSignatureConfig {
     /// Requests outside the window are rejected.
     pub max_age_seconds: u64,
     /// When `true`, the middleware enforces the mandatory covered
-    /// components: `@authority`, `@method`, `@path`, `content-digest`.
+    /// components: `@method`, `@path`, `content-digest`.
     pub require_content_digest: bool,
     /// Global cap applied to the signed-ingress content-digest read+hash.
     /// Defaults to `CONTENT_DIGEST_MAX_BODY_BYTES`.
@@ -231,13 +231,22 @@ pub(super) fn verify_http_message_signature(
         ));
     }
     if config.require_content_digest {
-        let requires = parsed
-            .covered_components
-            .iter()
-            .any(|c| matches!(c.name.as_str(), "content-digest"));
-        if !requires {
-            return Err("content-digest must be covered".to_string());
+        // A signature binds only what it covers: without the request target a
+        // signed request could be replayed as another method or path.
+        for mandatory in ["@method", "@path", "content-digest"] {
+            if !parsed
+                .covered_components
+                .iter()
+                .any(|c| c.name == mandatory)
+            {
+                return Err(format!("{mandatory} must be covered"));
+            }
         }
+    }
+    // Without a timestamp the configured age window cannot apply, so a
+    // captured signature would verify forever.
+    if parsed.created.is_none() && parsed.expires.is_none() {
+        return Err("HTTP message signature must carry created or expires".to_string());
     }
     if let Some(expires) = parsed.expires
         && expires < qid_core::util::now_seconds()

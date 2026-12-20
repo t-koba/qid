@@ -1448,6 +1448,10 @@ mod tests {
         );
     }
 
+    fn timestamped(input: &str) -> String {
+        format!("{input};created={}", qid_core::util::now_seconds())
+    }
+
     fn hmac_only_config() -> HttpMessageSignatureConfig {
         HttpMessageSignatureConfig {
             shared_secret: b"test-secret-32-bytes-long-for-hmac".to_vec(),
@@ -1483,13 +1487,62 @@ mod tests {
             .unwrap();
         let error = verify_http_message_signature(
             &req,
-            "sig1=(\"@authority\");alg=\"hmac-sha256\"",
+            &timestamped("sig1=(\"@authority\");alg=\"hmac-sha256\""),
             "sig1=:aGk=:",
             &hmac_only_config(),
         )
         .expect_err("duplicate host must fail closed");
         assert!(
             error.contains("multiple host headers"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn http_signature_requires_mandatory_covered_components() {
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri("https://example.com/path")
+            .header("host", "example.com")
+            .header("content-digest", "sha-256=:aGk=:")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let config = HttpMessageSignatureConfig {
+            require_content_digest: true,
+            ..hmac_only_config()
+        };
+        for (covered, missing) in [
+            ("\"content-digest\"", "@method"),
+            ("\"@method\" \"content-digest\"", "@path"),
+            ("\"@method\" \"@path\"", "content-digest"),
+        ] {
+            let input = format!("sig1=({covered});alg=\"hmac-sha256\"");
+            let error = verify_http_message_signature(&req, &input, "sig1=:aGk=:", &config)
+                .expect_err("an incomplete mandatory set must fail closed");
+            assert!(
+                error.contains(missing),
+                "unexpected error for {covered}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn http_signature_requires_a_freshness_bound() {
+        let req = axum::http::Request::builder()
+            .method("GET")
+            .uri("https://example.com/path")
+            .header("host", "example.com")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let error = verify_http_message_signature(
+            &req,
+            "sig1=(\"@method\" \"@path\");alg=\"hmac-sha256\"",
+            "sig1=:aGk=:",
+            &hmac_only_config(),
+        )
+        .expect_err("a timestamp-less signature must fail closed");
+        assert!(
+            error.contains("created or expires"),
             "unexpected error: {error}"
         );
     }
@@ -1504,7 +1557,7 @@ mod tests {
             .unwrap();
         let error = verify_http_message_signature(
             &req,
-            "sig1=(\"@authority\");alg=\"hmac-sha256\"",
+            &timestamped("sig1=(\"@authority\");alg=\"hmac-sha256\""),
             "sig1=:aGk=:",
             &hmac_only_config(),
         )
@@ -1643,7 +1696,9 @@ mod tests {
         };
         let err = verify_http_message_signature(
             &req,
-            "sig1=(\"@method\" \"@query\" \"content-digest\");alg=\"hmac-sha256\"",
+            &timestamped(
+                "sig1=(\"@method\" \"@path\" \"@query\" \"content-digest\");alg=\"hmac-sha256\"",
+            ),
             "sig1=:aGk=:",
             &config,
         )

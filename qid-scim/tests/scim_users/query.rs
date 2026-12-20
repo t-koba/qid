@@ -47,6 +47,21 @@ async fn seed_realms(repo: &impl Repository) {
     }
 }
 
+macro_rules! both_backends {
+    ($run:ident) => {{
+        let (app, repo, path) = setup_with_store().await;
+        $run(&app, repo.as_ref()).await;
+        drop(app);
+        drop(repo);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        let db = SqliteTestDb::setup().await;
+        let app = test_app(db.repo.clone());
+        $run(&app, db.repo.as_ref()).await;
+        drop(app);
+        db.cleanup().await;
+    }};
+}
+
 #[tokio::test]
 async fn scim_users_support_external_id_filter_and_pagination() {
     let app = setup().await;
@@ -621,50 +636,17 @@ async fn scim_user_sort_routes() {
 
 #[tokio::test]
 async fn scim_user_email_filters() {
-    let (app, repo, path) = setup_with_store().await;
-    assert_user_email_filters(&app, repo.as_ref()).await;
-    drop(app);
-    drop(repo);
-
-    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
-
-    let db = SqliteTestDb::setup().await;
-    let app = test_app(db.repo.clone());
-    assert_user_email_filters(&app, db.repo.as_ref()).await;
-    drop(app);
-    db.cleanup().await;
+    both_backends!(assert_user_email_filters);
 }
 
 #[tokio::test]
 async fn scim_group_member_filters() {
-    let (app, repo, path) = setup_with_store().await;
-    assert_group_member_filters(&app, repo.as_ref()).await;
-    drop(app);
-    drop(repo);
-
-    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
-
-    let db = SqliteTestDb::setup().await;
-    let app = test_app(db.repo.clone());
-    assert_group_member_filters(&app, db.repo.as_ref()).await;
-    drop(app);
-    db.cleanup().await;
+    both_backends!(assert_group_member_filters);
 }
 
 #[tokio::test]
 async fn scim_group_sort_routes() {
-    let (app, repo, path) = setup_with_store().await;
-    assert_group_sort_routes(&app, repo.as_ref()).await;
-    drop(app);
-    drop(repo);
-
-    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
-
-    let db = SqliteTestDb::setup().await;
-    let app = test_app(db.repo.clone());
-    assert_group_sort_routes(&app, db.repo.as_ref()).await;
-    drop(app);
-    db.cleanup().await;
+    both_backends!(assert_group_sort_routes);
 }
 
 #[tokio::test]
@@ -927,6 +909,21 @@ async fn assert_invalid_list_filter(app: &Router, resource: &str, filter: &str) 
     assert_filter_error(search).await;
 }
 
+async fn assert_filter_cases(app: &Router, resource: &str, cases: &[(&str, &[&str])]) {
+    for (filter, ids) in cases {
+        let get = get_json(app, &list_filter_uri(resource, filter, ""), None).await;
+        assert_sorted_page(&get, ids.len(), 1, ids);
+        let search = post_search(
+            app,
+            &format!("{resource}/.search?realm=corp"),
+            serde_json::json!({"schemas":[SEARCH_SCHEMA], "filter":filter}).to_string(),
+        )
+        .await;
+        assert_eq!(search.status(), StatusCode::OK);
+        assert_eq!(response_json(search).await, get, "{filter}");
+    }
+}
+
 async fn assert_user_email_filters(app: &Router, repo: &impl Repository) {
     use serde_json::json;
 
@@ -975,7 +972,7 @@ async fn assert_user_email_filters(app: &Router, repo: &impl Repository) {
         "&sortBy=id&sortOrder=descending&count=1",
     );
     assert_sorted_page(&get_json(app, &uri, None).await, 2, 1, &["b"]);
-    for (filter, ids) in [
+    assert_filter_cases(app, "Users", &[
         (EMAIL_FILTER, &["a", "b"][..]),
         (
             r#"URN:IETF:params:scim:schemas:CORE:2.0:USER:Emails.VALUE eq "MaßeCafé@example.test" and URN:IETF:params:scim:schemas:CORE:2.0:USER:ACTIVE eq true"#,
@@ -1003,18 +1000,8 @@ async fn assert_user_email_filters(app: &Router, repo: &impl Repository) {
             r#"(emails.value eq "MaßeCafé@example.test" and not (active eq true)) or not (emails.value eq "MaßeCafé@example.test" or emails.value eq "MaßeCafe@example.test")"#,
             &["b", "c"][..],
         ),
-    ] {
-        let get = get_json(app, &list_filter_uri("Users", filter, ""), None).await;
-        assert_sorted_page(&get, ids.len(), 1, ids);
-        let search = post_search(
-            app,
-            "Users/.search?realm=corp",
-            json!({"schemas":[SEARCH_SCHEMA], "filter":filter}).to_string(),
-        )
+    ])
         .await;
-        assert_eq!(search.status(), StatusCode::OK);
-        assert_eq!(response_json(search).await, get, "{filter}");
-    }
     let filter = r#"emails.value co "SSECafé""#;
     let uri = list_filter_uri(
         "Users",
@@ -1150,7 +1137,7 @@ async fn assert_group_member_filters(app: &Router, repo: &impl Repository) {
         "&sortBy=id&sortOrder=descending&count=1",
     );
     assert_sorted_page(&get_json(app, &uri, None).await, 2, 1, &["b"]);
-    for (filter, ids) in [
+    assert_filter_cases(app, "Groups", &[
         (
             r#"URN:IETF:params:scim:schemas:CORE:2.0:GROUP:Members.VALUE pr and URN:IETF:params:scim:schemas:CORE:2.0:GROUP:DISPLAYname eq "Alpha""#,
             &["b"][..],
@@ -1175,18 +1162,8 @@ async fn assert_group_member_filters(app: &Router, repo: &impl Repository) {
             r#"(members.value eq "Maße Café" and not (displayName eq "Zulu")) or not (members.value eq "Maße Café" or members.value eq "")"#,
             &["b", "c", "d"][..],
         ),
-    ] {
-        let get = group_filter_page(app, filter, "").await;
-        assert_sorted_page(&get, ids.len(), 1, ids);
-        let search = post_search(
-            app,
-            "Groups/.search?realm=corp",
-            json!({"schemas":[SEARCH_SCHEMA], "filter":filter}).to_string(),
-        )
+    ])
         .await;
-        assert_eq!(search.status(), StatusCode::OK);
-        assert_eq!(response_json(search).await, get, "{filter}");
-    }
     let filter = r#"members.value co "SSE Café""#;
     let get = group_filter_page(
         app,
@@ -1467,6 +1444,17 @@ fn assert_sorted_page(page: &serde_json::Value, total: usize, start: usize, ids:
     assert_eq!(actual, ids);
 }
 
+fn assert_ids(page: serde_json::Value, expected: &[&str], context: &str) {
+    assert_eq!(page["totalResults"], expected.len(), "{context}");
+    let ids: Vec<_> = page["Resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, expected, "{context}");
+}
+
 async fn assert_user_sort_routes<R: Repository>(app: &Router, repo: &R) {
     use serde_json::json;
 
@@ -1536,23 +1524,18 @@ async fn assert_user_sort_routes<R: Repository>(app: &Router, repo: &R) {
     assert_sorted_page(&next, 7, 5, &["b", "a", "h"]);
     assert!(next["Resources"][0].get("externalId").is_none());
 
-    let unfiltered = get_json(
-        app,
-        &format!("{base}&sortBy=userName&startIndex=2&count=5"),
-        None,
-    )
-    .await;
-    assert_sorted_page(&unfiltered, 8, 2, &["d", "e", "b", "c", "h"]);
-    let qualified = get_json(
-        app,
-        &format!(
-            "{base}&sortBy={}:USERNAME&startIndex=2&count=5",
-            CORE_USER_SCHEMA.to_ascii_uppercase()
-        ),
-        None,
-    )
-    .await;
-    assert_sorted_page(&qualified, 8, 2, &["d", "e", "b", "c", "h"]);
+    for sort_by in [
+        "userName".to_owned(),
+        format!("{}:USERNAME", CORE_USER_SCHEMA.to_ascii_uppercase()),
+    ] {
+        let page = get_json(
+            app,
+            &format!("{base}&sortBy={sort_by}&startIndex=2&count=5"),
+            None,
+        )
+        .await;
+        assert_sorted_page(&page, 8, 2, &["d", "e", "b", "c", "h"]);
+    }
     let zero = get_json(app, &format!("{base}&sortBy=userName&count=0"), None).await;
     assert_sorted_page(&zero, 8, 1, &[]);
     assert!(zero.get("nextCursor").is_none());
@@ -2106,14 +2089,7 @@ async fn assert_filtered_pages(repo: qid_storage::AnyRepository) {
         ),
     ] {
         let list = get_json(&app, &list_filter_uri(resource, &filter, ""), None).await;
-        assert_eq!(list["totalResults"], expected_ids.len(), "{filter}");
-        let ids: Vec<_> = list["Resources"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|row| row["id"].as_str().unwrap())
-            .collect();
-        assert_eq!(ids, expected_ids, "{filter}");
+        assert_ids(list, expected_ids, &filter);
     }
     for filter in [
         "externalId eq false and (not (unknownAttr pr))",
@@ -2517,19 +2493,6 @@ async fn assert_custom_filters(repo: Arc<impl Repository>) {
         assert_eq!(list["Resources"][1]["id"], "d");
         assert_eq!(list["Resources"][0][SCHEMA]["StaffCode"], exact);
     }
-    let assert_ids = |list: Value, expected: &[&str], filter: &str| {
-        assert_eq!(list["totalResults"], expected.len(), "{filter}");
-        assert_eq!(
-            list["Resources"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|user| user["id"].as_str().unwrap())
-                .collect::<Vec<_>>(),
-            expected,
-            "{filter}"
-        );
-    };
     for (_, name, _, yes, no, invalid) in primitives {
         for name in [name.to_owned(), format!("{name}Many")] {
             // f has a different integer or an empty string for these fields.

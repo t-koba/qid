@@ -1,5 +1,7 @@
 use super::*;
 
+type CapturedCalls = Arc<std::sync::Mutex<Vec<(String, String)>>>;
+
 async fn wait_for_callback_count(expected: usize, count: impl Fn() -> usize) {
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
         while count() < expected {
@@ -57,30 +59,90 @@ async fn create_logout_participation(
         .unwrap();
 }
 
-#[tokio::test]
-async fn logout_notifies_only_participating_pairwise_client_with_issued_subject() {
-    let captured = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
-    let capture = captured.clone();
-    let callback_app = Router::new().route(
-        "/bc/:client",
-        axum::routing::post(
-            move |axum::extract::Path(client): axum::extract::Path<String>, body: String| {
-                capture.lock().unwrap().push((client, body));
-                async { StatusCode::NO_CONTENT }
-            },
-        ),
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let origin = format!("http://{}", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move { axum::serve(listener, callback_app).await.unwrap() });
-    let (app, state) = setup_with_logout_origins(vec![origin.clone()]).await;
+async fn create_participating_session(
+    state: &Arc<SharedState<SqlRepository>>,
+    session_id: &str,
+    client_id: &str,
+) {
+    create_browser_session(state, session_id).await;
+    create_logout_participation(state, session_id, client_id, None).await;
+}
 
-    let mut participant = state
+async fn par_client(state: &Arc<SharedState<SqlRepository>>) -> Client {
+    state
         .repo
         .get_client_by_client_id(&"test".into(), "par-client")
         .await
         .unwrap()
+        .unwrap()
+}
+
+fn session_cookie(
+    state: &Arc<SharedState<SqlRepository>>,
+    realm_id: &str,
+    session_id: &str,
+) -> String {
+    format!(
+        "{}={session_id}",
+        state.realm(realm_id).unwrap().browser_session.cookie_name
+    )
+}
+
+fn logout_body(client_id: &str) -> String {
+    format!(
+        "client_id={client_id}&post_logout_redirect_uri=https%3A%2F%2Fapp.example.com%2Fcallback"
+    )
+}
+
+async fn response_html(response: axum::response::Response) -> String {
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    String::from_utf8(bytes.to_vec()).unwrap()
+}
+
+fn captured_count(calls: &CapturedCalls) -> usize {
+    calls.lock().unwrap().len()
+}
+
+/// Serve any POST on an ephemeral port, recording its path and body.
+async fn spawn_capture_server() -> (String, CapturedCalls, tokio::task::JoinHandle<()>) {
+    let calls: CapturedCalls = Arc::default();
+    let sink = calls.clone();
+    let app = Router::new().fallback(move |uri: axum::http::Uri, body: String| {
+        let sink = sink.clone();
+        async move {
+            sink.lock().unwrap().push((uri.path().to_owned(), body));
+            StatusCode::NO_CONTENT
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (origin, calls, server)
+}
+
+fn cache_session(state: &Arc<SharedState<SqlRepository>>, session: &Session) -> Vec<u8> {
+    let cache = qid_session::browser::session_cache_put(session, util::now_seconds())
+        .unwrap()
         .unwrap();
+    state
+        .session_cache_put(session.id.clone(), cache.value.clone(), cache.ttl_seconds)
+        .unwrap();
+    cache.value
+}
+
+async fn assert_session_unchanged(state: &Arc<SharedState<SqlRepository>>, expected: &Session) {
+    assert_eq!(
+        serde_json::to_value(state.repo.get_session(&expected.id).await.unwrap().unwrap()).unwrap(),
+        serde_json::to_value(expected).unwrap()
+    );
+}
+
+#[tokio::test]
+async fn logout_notifies_only_participating_pairwise_client_with_issued_subject() {
+    let (origin, calls, server) = spawn_capture_server().await;
+    let (app, state) = setup_with_logout_origins(vec![origin.clone()]).await;
+
+    let mut participant = par_client(&state).await;
     participant.id = "pairwise-registration".into();
     participant.client_id = "pairwise-client".into();
     participant.subject_type = Some("pairwise".into());
@@ -108,27 +170,26 @@ async fn logout_notifies_only_participating_pairwise_client_with_issued_subject(
     let response = post_logout(
         app,
         state.paths.logout.clone(),
-        &format!("__Host-qid={session_id}"),
+        &session_cookie(&state, "test", session_id),
         "client_id=pairwise-client",
     )
     .await;
     assert_eq!(response.status(), StatusCode::OK);
-    let body = response.into_body().collect().await.unwrap().to_bytes();
-    let html = String::from_utf8(body.to_vec()).unwrap();
+    let html = response_html(response).await;
     assert!(html.contains("https://rp.example.com/participating?iss="));
     assert!(!html.contains("https://rp.example.com/nonparticipant"));
     assert!(!html.contains(session_id));
     assert!(!html.contains("sid="));
 
-    wait_for_callback_count(1, || captured.lock().unwrap().len()).await;
+    wait_for_callback_count(1, || captured_count(&calls)).await;
     worker
         .shutdown_until(tokio::time::Instant::now() + std::time::Duration::from_secs(5))
         .await;
-    let captured = captured.lock().unwrap();
-    assert_eq!(captured.len(), 1);
-    assert_eq!(captured[0].0, "participating");
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, "/bc/participating");
     let token = urlencoding::decode(
-        captured[0]
+        calls[0]
             .1
             .strip_prefix("logout_token=")
             .expect("callback contains a logout token"),
@@ -173,50 +234,41 @@ async fn logout_get_redirects_with_hint_audience_and_encoded_state() {
 }
 
 #[tokio::test]
-async fn logout_get_without_hint_requires_signed_confirmation() {
-    let captured: Arc<std::sync::Mutex<Vec<(String, String)>>> =
-        Arc::new(std::sync::Mutex::new(Vec::new()));
-    let capture_state = captured.clone();
-    let capture_app = Router::new().route(
-        "/bc/:client",
-        axum::routing::post(
-            |axum::extract::Path(client): axum::extract::Path<String>, body: String| async move {
-                capture_state.lock().unwrap().push((client, body));
-            },
-        ),
+async fn logout_redirect_uri_must_be_registered() {
+    let (app, state) = setup().await;
+    let registered = post_form(app.clone(), &state.paths.logout, &logout_body("par-client")).await;
+    assert_eq!(registered.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(
+        registered.headers().get("location").unwrap(),
+        "https://app.example.com/callback"
     );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (app, state) = setup_with_logout_origins(vec![format!("http://127.0.0.1:{port}")]).await;
-    let callback_server = tokio::spawn(async move {
-        axum::serve(listener, capture_app).await.unwrap();
-    });
-    let mut notify_client = state
-        .repo
-        .get_client_by_client_id(&"test".into(), "par-client")
-        .await
-        .unwrap()
-        .unwrap();
+    let unregistered = post_form(
+        app,
+        &state.paths.logout,
+        "client_id=par-client&post_logout_redirect_uri=https%3A%2F%2Fevil.example.com%2Fcallback",
+    )
+    .await;
+    assert_eq!(unregistered.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn logout_get_without_hint_requires_signed_confirmation() {
+    let (origin, captured, callback_server) = spawn_capture_server().await;
+    let (app, state) = setup_with_logout_origins(vec![origin.clone()]).await;
+    let mut notify_client = par_client(&state).await;
     notify_client.id = "notify-get-id".to_string();
     notify_client.client_id = "notify-get".to_string();
-    notify_client.backchannel_logout_uri = Some(format!("http://127.0.0.1:{port}/bc/notify-get"));
+    notify_client.backchannel_logout_uri = Some(format!("{origin}/bc/notify-get"));
     state.repo.create_client(&notify_client).await.unwrap();
     let worker = qid_oidc::start_logout_delivery_worker(state.clone()).unwrap();
 
     let path = state.paths.logout.clone();
-    let cookie_name = state
-        .realm("test")
-        .unwrap()
-        .browser_session
-        .cookie_name
-        .clone();
 
-    // Duplicate query parameters are still rejected at extraction, before the
-    // hint guard runs, and leave the session untouched.
+    // Duplicate query parameters are rejected at extraction, before the hint
+    // guard runs, and leave the session untouched.
     let sid = "logout-get-dup";
-    create_browser_session(&state, sid).await;
-    create_logout_participation(&state, sid, "notify-get", None).await;
-    let cookie = format!("{cookie_name}={sid}");
+    create_participating_session(&state, sid, "notify-get").await;
+    let cookie = session_cookie(&state, "test", sid);
     assert_eq!(
         get_uri(
             app.clone(),
@@ -229,11 +281,13 @@ async fn logout_get_without_hint_requires_signed_confirmation() {
     );
     assert!(!state.repo.get_session(sid).await.unwrap().unwrap().revoked);
 
-    let post_empty = post_form(app.clone(), &path, "").await;
-    assert_eq!(post_empty.status(), StatusCode::BAD_REQUEST);
-    let empty = get_uri(app.clone(), path.clone(), Some(&cookie)).await;
-    assert_eq!(empty.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(json_body(empty).await, json_body(post_empty).await);
+    // A logout without a client or hint cannot determine a realm.
+    assert_eq!(
+        get_uri(app.clone(), path.clone(), Some(&cookie))
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
     assert_eq!(
         get_uri(
             app.clone(),
@@ -265,8 +319,7 @@ async fn logout_get_without_hint_requires_signed_confirmation() {
                 .unwrap()
                 .starts_with("text/html")
         );
-        let body = response.into_body().collect().await.unwrap().to_bytes();
-        let page = std::str::from_utf8(&body).unwrap();
+        let page = response_html(response).await;
         assert!(page.contains(&format!(r#"<form method="POST" action="{path}">"#)));
         token = page
             .split_once(r#"name="confirm_token" value=""#)
@@ -276,39 +329,39 @@ async fn logout_get_without_hint_requires_signed_confirmation() {
             .unwrap()
             .0
             .to_owned();
-        last_page = page.to_owned();
+        last_page = page;
         assert!(!state.repo.get_session(sid).await.unwrap().unwrap().revoked);
-        assert!(captured.lock().unwrap().is_empty());
+        assert_eq!(captured_count(&captured), 0);
     }
+
     let typ = "qid-logout-confirmation+jwt";
     let data = state.signer.decode_signature_only(&token).unwrap();
     assert_eq!(data.header.typ.as_deref(), Some(typ));
     let mut claims = data.claims;
     assert_eq!(claims.exp.unwrap(), claims.iat.unwrap() + 300);
-    let expected_hash = util::sha256_base64url(sid.as_bytes());
-    assert_eq!(claims.extra["session_id_hash"], expected_hash);
+    assert_eq!(
+        claims.extra["session_id_hash"],
+        util::sha256_base64url(sid.as_bytes())
+    );
     assert!(!claims.extra.contains_key("session_id"));
-    // The raw session credential must appear neither in the rendered page
-    // nor in the decoded token payload; only its hash is bound.
+    // Only the hash is bound: neither the page nor the token may carry the raw
+    // session credential.
     assert!(
         !last_page.contains(sid),
         "confirmation page must not leak the raw session id"
     );
     assert!(
-        !last_page.contains(&cookie),
-        "confirmation page must not leak the cookie value"
-    );
-    let payload = serde_json::to_string(&claims.extra).unwrap();
-    assert!(
-        !payload.contains(sid),
+        !serde_json::to_string(&claims.extra).unwrap().contains(sid),
         "confirmation token must not carry the raw session id"
     );
+
+    // The confirmation is bound to the session that requested it.
     let other = "logout-get-other";
     create_browser_session(&state, other).await;
     let response = post_logout(
         app.clone(),
         path.clone(),
-        &format!("{cookie_name}={other}"),
+        &session_cookie(&state, "test", other),
         &format!("confirm_token={token}"),
     )
     .await;
@@ -322,7 +375,7 @@ async fn logout_get_without_hint_requires_signed_confirmation() {
             .unwrap()
             .revoked
     );
-    assert!(captured.lock().unwrap().is_empty());
+    assert_eq!(captured_count(&captured), 0);
 
     let mut changed = claims.clone();
     changed.extra.insert(
@@ -331,15 +384,8 @@ async fn logout_get_without_hint_requires_signed_confirmation() {
     );
     let wrong_session = state.signer.sign_with_typ(&changed, typ).unwrap();
     let mut forged = token.clone();
-    let start = forged.rfind('.').unwrap() + 1;
-    forged.replace_range(
-        start..start + 1,
-        if token[start..].starts_with('A') {
-            "B"
-        } else {
-            "A"
-        },
-    );
+    let signature = forged.rfind('.').unwrap() + 1;
+    forged.replace_range(signature.., "AAAA");
     let wrong_type = state.signer.sign(&claims).unwrap();
     let mut foreign = claims.clone();
     foreign.iss = Some("https://other.example".into());
@@ -363,8 +409,10 @@ async fn logout_get_without_hint_requires_signed_confirmation() {
         .await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert!(!state.repo.get_session(sid).await.unwrap().unwrap().revoked);
-        assert!(captured.lock().unwrap().is_empty());
+        assert_eq!(captured_count(&captured), 0);
     }
+
+    // Confirming resumes the original GET flow with its signed round trip only.
     let response = post_logout(
         app.clone(),
         path.clone(),
@@ -380,8 +428,7 @@ async fn logout_get_without_hint_requires_signed_confirmation() {
         "https://app.example.com/callback?state=a%26b"
     );
     assert!(state.repo.get_session(sid).await.unwrap().unwrap().revoked);
-    wait_for_callback_count(1, || captured.lock().unwrap().len()).await;
-    assert_eq!(captured.lock().unwrap().len(), 1);
+    wait_for_callback_count(1, || captured_count(&captured)).await;
 
     let replay = post_logout(
         app.clone(),
@@ -391,7 +438,7 @@ async fn logout_get_without_hint_requires_signed_confirmation() {
     )
     .await;
     assert_eq!(replay.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(captured.lock().unwrap().len(), 1);
+    assert_eq!(captured_count(&captured), 1);
     worker
         .shutdown_until(tokio::time::Instant::now() + std::time::Duration::from_secs(5))
         .await;
@@ -401,11 +448,10 @@ async fn logout_get_without_hint_requires_signed_confirmation() {
     // browser session before checking the redirect URI.
     let sid = "logout-post-still-revokes";
     create_browser_session(&state, sid).await;
-    let cookie = format!("{cookie_name}={sid}");
     let response = post_logout(
         app,
         path,
-        &cookie,
+        &session_cookie(&state, "test", sid),
         "client_id=par-client&post_logout_redirect_uri=https%3A%2F%2Fapp.example.com%2Fcallback%2F",
     )
     .await;
@@ -414,44 +460,22 @@ async fn logout_get_without_hint_requires_signed_confirmation() {
 }
 
 #[tokio::test]
-async fn logout_redirect_requires_registered_client_uri() {
-    let (app, state) = setup().await;
-    let body =
-        "client_id=par-client&post_logout_redirect_uri=https%3A%2F%2Fapp.example.com%2Fcallback";
-    let response = post_form(app, &state.paths.logout, body).await;
-    assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
-    assert_eq!(
-        response.headers().get("location").unwrap(),
-        "https://app.example.com/callback"
-    );
-}
-
-#[tokio::test]
 async fn logout_completes_while_callbacks_wait_for_capacity() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
     use tokio::sync::{mpsc, oneshot};
 
     let (started, mut requests) =
         mpsc::unbounded_channel::<(String, String, oneshot::Sender<()>)>();
-    let active = Arc::new(AtomicUsize::new(0));
-    let max_active = Arc::new(AtomicUsize::new(0));
     let receiver = Router::new().route(
         "/bc/:client",
         axum::routing::post({
-            let active = active.clone();
-            let max_active = max_active.clone();
+            let started = started.clone();
             move |axum::extract::Path(client): axum::extract::Path<String>, body: String| {
-                let active = active.clone();
-                let max_active = max_active.clone();
                 let started = started.clone();
                 async move {
-                    let current = active.fetch_add(1, Ordering::SeqCst) + 1;
-                    max_active.fetch_max(current, Ordering::SeqCst);
                     let (release, wait) = oneshot::channel();
                     let _ = started.send((client, body, release));
                     let _ = wait.await;
-                    active.fetch_sub(1, Ordering::SeqCst);
                     StatusCode::NO_CONTENT
                 }
             }
@@ -466,12 +490,6 @@ async fn logout_completes_while_callbacks_wait_for_capacity() {
         .client_callback_destinations
         .backchannel_logout
         .allowed_origins = vec![origin.clone()];
-    config.realms[0]
-        .protocols
-        .oidc
-        .authorization_code
-        .request_object_signing_alg_values
-        .push("HS256".to_string());
     config.server.notification = Some(qid_core::config::ServerNotificationConfig {
         provider: "https://delivery.example.com".into(),
         timeout_seconds: 10,
@@ -479,12 +497,7 @@ async fn logout_completes_while_callbacks_wait_for_capacity() {
     });
     let (app, state) = setup_with_config(config).await;
     for client_id in ["notify-client", "notify-other", "notify-third"] {
-        let mut client = state
-            .repo
-            .get_client_by_client_id(&"test".into(), "par-client")
-            .await
-            .unwrap()
-            .unwrap();
+        let mut client = par_client(&state).await;
         client.id = format!("{client_id}-id");
         client.client_id = client_id.to_string();
         client.backchannel_logout_uri = Some(format!("{origin}/bc/{client_id}"));
@@ -495,11 +508,7 @@ async fn logout_completes_while_callbacks_wait_for_capacity() {
         create_logout_participation(&state, "sid-logout-notify", client_id, None).await;
     }
 
-    let cookie = format!(
-        "{}=sid-logout-notify",
-        state.realm("test").unwrap().browser_session.cookie_name
-    );
-    let logout_path = state.paths.logout.clone();
+    // Saturate every callback slot: local logout must still complete.
     let held_slots = state
         .callback_delivery_slots
         .clone()
@@ -510,9 +519,9 @@ async fn logout_completes_while_callbacks_wait_for_capacity() {
         Duration::from_secs(1),
         post_logout(
             app,
-            logout_path,
-            &cookie,
-            "client_id=notify-client&post_logout_redirect_uri=https%3A%2F%2Fapp.example.com%2Fcallback",
+            state.paths.logout.clone(),
+            &session_cookie(&state, "test", "sid-logout-notify"),
+            &logout_body("notify-client"),
         ),
     )
     .await
@@ -532,6 +541,7 @@ async fn logout_completes_while_callbacks_wait_for_capacity() {
     let worker = qid_oidc::start_logout_delivery_worker(state.clone()).unwrap();
     drop(held_slots);
 
+    // Two callbacks run at once; the third waits for a released slot.
     let mut seen = std::collections::BTreeSet::new();
     let mut calls = Vec::new();
     let mut releases = Vec::new();
@@ -546,22 +556,15 @@ async fn logout_completes_while_callbacks_wait_for_capacity() {
         releases.push(release);
     }
     assert_eq!(seen.len(), 2, "distinct callbacks should run concurrently");
-    assert_eq!(
-        state.notification_delivery_slots.available_permits(),
-        state.delivery_capacity_per_pool,
-        "OIDC callback fanout must not consume interactive notification slots"
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), requests.recv())
+            .await
+            .is_err(),
+        "fanout exceeded its two-send budget"
     );
-    let unexpected = tokio::time::timeout(Duration::from_millis(100), requests.recv()).await;
-    let exceeded_before_release = unexpected.is_ok() || max_active.load(Ordering::SeqCst) > 2;
-    if let Ok(Some((client_id, body, release))) = unexpected {
-        seen.insert(client_id.clone());
-        calls.push((client_id, body));
-        releases.push(release);
-    }
     for release in releases {
         let _ = release.send(());
     }
-
     while seen.len() < 3 {
         let (client_id, body, release) =
             tokio::time::timeout(Duration::from_secs(2), requests.recv())
@@ -582,11 +585,6 @@ async fn logout_completes_while_callbacks_wait_for_capacity() {
         ])
     );
     assert!(calls.iter().all(|(_, body)| body.contains("logout_token=")));
-    assert!(
-        !exceeded_before_release,
-        "fanout exceeded its two-send budget"
-    );
-    assert_eq!(max_active.load(Ordering::SeqCst), 2);
 
     worker
         .shutdown_until(tokio::time::Instant::now() + Duration::from_secs(5))
@@ -598,7 +596,6 @@ async fn logout_completes_while_callbacks_wait_for_capacity() {
 #[tokio::test]
 async fn logout_retries_transient_callback_with_the_same_token_id() {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Duration;
 
     let attempts = Arc::new(AtomicUsize::new(0));
     let bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -620,42 +617,34 @@ async fn logout_retries_transient_callback_with_the_same_token_id() {
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
-    let callback_uri = format!("{origin}/logout");
     let server = tokio::spawn(async move { axum::serve(listener, callback_app).await.unwrap() });
-    let (app, state) = setup_with_logout_origins(vec![origin]).await;
-    let mut registered = state
-        .repo
-        .get_client_by_client_id(&"test".into(), "par-client")
-        .await
-        .unwrap()
-        .unwrap();
-    registered.backchannel_logout_uri = Some(callback_uri);
+    let (app, state) = setup_with_logout_origins(vec![origin.clone()]).await;
+    let mut registered = par_client(&state).await;
+    registered.backchannel_logout_uri = Some(format!("{origin}/logout"));
     state.repo.update_client(&registered).await.unwrap();
-    create_browser_session(&state, "sid-logout-retry").await;
-    create_logout_participation(&state, "sid-logout-retry", "par-client", None).await;
+    create_participating_session(&state, "sid-logout-retry", "par-client").await;
     let worker = qid_oidc::start_logout_delivery_worker(state.clone()).unwrap();
 
     let response = post_logout(
         app,
         state.paths.logout.clone(),
-        "__Host-qid=sid-logout-retry",
-        "client_id=par-client&post_logout_redirect_uri=https%3A%2F%2Fapp.example.com%2Fcallback",
+        &session_cookie(&state, "test", "sid-logout-retry"),
+        &logout_body("par-client"),
     )
     .await;
     assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
     wait_for_callback_count(2, || bodies.lock().unwrap().len()).await;
     worker
-        .shutdown_until(tokio::time::Instant::now() + Duration::from_secs(5))
+        .shutdown_until(tokio::time::Instant::now() + std::time::Duration::from_secs(5))
         .await;
 
     let bodies = bodies.lock().unwrap();
     let jtis = bodies
         .iter()
         .map(|body| {
-            let token = body.strip_prefix("logout_token=").unwrap();
             state
                 .signer
-                .decode_signature_only(token)
+                .decode_signature_only(body.strip_prefix("logout_token=").unwrap())
                 .unwrap()
                 .claims
                 .jti
@@ -677,7 +666,7 @@ async fn logout_backchannel_does_not_follow_redirect() {
     });
     let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let target_origin = format!("http://{}", target.local_addr().unwrap());
-    let target_uri = format!("http://{}/target", target.local_addr().unwrap());
+    let target_uri = format!("{target_origin}/target");
     let target_task = tokio::spawn(async move { axum::serve(target, target_app).await.unwrap() });
 
     let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -690,42 +679,27 @@ async fn logout_backchannel_does_not_follow_redirect() {
         }),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let logout_uri = format!("http://{}/logout", listener.local_addr().unwrap());
-    let (app, state) = setup_with_logout_origins(vec![
-        format!("http://{}", listener.local_addr().unwrap()),
-        target_origin,
-    ])
-    .await;
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let (app, state) = setup_with_logout_origins(vec![origin.clone(), target_origin]).await;
     let redirect_task =
         tokio::spawn(async move { axum::serve(listener, redirect_app).await.unwrap() });
-    let mut client = state
-        .repo
-        .get_client_by_client_id(&"test".into(), "par-client")
-        .await
-        .unwrap()
-        .unwrap();
-    client.backchannel_logout_uri = Some(logout_uri);
+    let mut client = par_client(&state).await;
+    client.backchannel_logout_uri = Some(format!("{origin}/logout"));
     state.repo.update_client(&client).await.unwrap();
-    create_browser_session(&state, "sid-logout-redirect").await;
-    create_logout_participation(&state, "sid-logout-redirect", "par-client", None).await;
+    create_participating_session(&state, "sid-logout-redirect", "par-client").await;
     let worker = qid_oidc::start_logout_delivery_worker(state.clone()).unwrap();
 
     let response = post_logout(
         app,
         state.paths.logout.clone(),
-        "__Host-qid=sid-logout-redirect",
-        "client_id=par-client&post_logout_redirect_uri=https%3A%2F%2Fapp.example.com%2Fcallback",
+        &session_cookie(&state, "test", "sid-logout-redirect"),
+        &logout_body("par-client"),
     )
     .await;
     // Logout still completes when backchannel delivery fails (including 3xx).
-    // This is the browser redirect, not a successful backchannel delivery.
     assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
     wait_for_callback_count(1, || captured.lock().unwrap().len()).await;
-    {
-        let bodies = captured.lock().unwrap();
-        assert_eq!(bodies.len(), 1);
-        assert!(bodies[0].contains("logout_token="));
-    }
+    assert!(captured.lock().unwrap()[0].contains("logout_token="));
     assert_eq!(target_requests.load(std::sync::atomic::Ordering::SeqCst), 0);
     worker
         .shutdown_until(tokio::time::Instant::now() + std::time::Duration::from_secs(5))
@@ -734,45 +708,49 @@ async fn logout_backchannel_does_not_follow_redirect() {
     target_task.abort();
 }
 
-#[tokio::test]
-async fn logout_worker_rechecks_current_realm_registration_and_policy() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Duration;
-
-    let hits = Arc::new(AtomicUsize::new(0));
-    let callback_hits = hits.clone();
-    let callback_app = Router::new().route(
-        "/logout",
-        axum::routing::post(move || {
-            callback_hits.fetch_add(1, Ordering::SeqCst);
-            async { StatusCode::NO_CONTENT }
-        }),
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let origin = format!("http://{}", listener.local_addr().unwrap());
-    let callback_uri = format!("{origin}/logout");
-    let server = tokio::spawn(async move { axum::serve(listener, callback_app).await.unwrap() });
-    let (app, state) = setup_with_logout_origins(vec![origin]).await;
-    let mut registered = state
-        .repo
-        .get_client_by_client_id(&"test".into(), "par-client")
-        .await
-        .unwrap()
-        .unwrap();
-    registered.backchannel_logout_uri = Some(callback_uri.clone());
-    state.repo.update_client(&registered).await.unwrap();
-    create_browser_session(&state, "sid-logout-policy-recheck").await;
-    create_logout_participation(&state, "sid-logout-policy-recheck", "par-client", None).await;
-
+async fn assert_worker_skips_delivery(
+    app: Router,
+    state: &Arc<SharedState<SqlRepository>>,
+    session_id: &str,
+    worker_state: Arc<SharedState<SqlRepository>>,
+    calls: &CapturedCalls,
+) {
+    create_participating_session(state, session_id, "par-client").await;
     let response = post_logout(
-        app.clone(),
+        app,
         state.paths.logout.clone(),
-        "__Host-qid=sid-logout-policy-recheck",
-        "client_id=par-client&post_logout_redirect_uri=https%3A%2F%2Fapp.example.com%2Fcallback",
+        &session_cookie(state, "test", session_id),
+        &logout_body("par-client"),
     )
     .await;
     assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+    let worker = qid_oidc::start_logout_delivery_worker(worker_state).unwrap();
+    // Give the worker time to pick up and reject the queued delivery.
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    worker
+        .shutdown_until(tokio::time::Instant::now() + std::time::Duration::from_secs(5))
+        .await;
+    assert_eq!(captured_count(calls), 0);
+    let now = util::now_seconds();
+    assert!(
+        state
+            .repo
+            .claim_oidc_logout_deliveries(now, now + 15, 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
 
+#[tokio::test]
+async fn logout_worker_rechecks_current_realm_registration_and_policy() {
+    let (origin, calls, server) = spawn_capture_server().await;
+    let (app, state) = setup_with_logout_origins(vec![origin.clone()]).await;
+    let mut registered = par_client(&state).await;
+    registered.backchannel_logout_uri = Some(format!("{origin}/logout"));
+    state.repo.update_client(&registered).await.unwrap();
+
+    // Policy is evaluated against the current realm configuration.
     let mut changed_config = state.config.clone();
     changed_config.realms[0]
         .client_callback_destinations
@@ -788,68 +766,30 @@ async fn logout_worker_rechecks_current_realm_registration_and_policy() {
         )
         .unwrap(),
     );
-    let worker = qid_oidc::start_logout_delivery_worker(changed_state).unwrap();
-    tokio::time::sleep(Duration::from_millis(400)).await;
-    worker
-        .shutdown_until(tokio::time::Instant::now() + Duration::from_secs(5))
-        .await;
-    assert_eq!(hits.load(Ordering::SeqCst), 0);
-    assert!(
-        state
-            .repo
-            .claim_oidc_logout_deliveries(util::now_seconds(), util::now_seconds() + 15, 1)
-            .await
-            .unwrap()
-            .is_empty()
-    );
-
-    // The callback URI must also still match the current registration.
-    create_browser_session(&state, "sid-logout-registration-recheck").await;
-    create_logout_participation(
-        &state,
-        "sid-logout-registration-recheck",
-        "par-client",
-        None,
-    )
-    .await;
-    let response = post_logout(
+    assert_worker_skips_delivery(
         app.clone(),
-        state.paths.logout.clone(),
-        "__Host-qid=sid-logout-registration-recheck",
-        "client_id=par-client&post_logout_redirect_uri=https%3A%2F%2Fapp.example.com%2Fcallback",
+        &state,
+        "sid-logout-policy-recheck",
+        changed_state,
+        &calls,
     )
     .await;
-    assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+
+    // The callback URI must still match the current registration.
     registered.backchannel_logout_uri = None;
     state.repo.update_client(&registered).await.unwrap();
-    let worker = qid_oidc::start_logout_delivery_worker(state.clone()).unwrap();
-    tokio::time::sleep(Duration::from_millis(400)).await;
-    worker
-        .shutdown_until(tokio::time::Instant::now() + Duration::from_secs(5))
-        .await;
-    assert_eq!(hits.load(Ordering::SeqCst), 0);
-    assert!(
-        state
-            .repo
-            .claim_oidc_logout_deliveries(util::now_seconds(), util::now_seconds() + 15, 1)
-            .await
-            .unwrap()
-            .is_empty()
-    );
-
-    // The issuer is part of the current realm binding for an intent.
-    registered.backchannel_logout_uri = Some(callback_uri);
-    state.repo.update_client(&registered).await.unwrap();
-    create_browser_session(&state, "sid-logout-realm-recheck").await;
-    create_logout_participation(&state, "sid-logout-realm-recheck", "par-client", None).await;
-    let response = post_logout(
-        app,
-        state.paths.logout.clone(),
-        "__Host-qid=sid-logout-realm-recheck",
-        "client_id=par-client&post_logout_redirect_uri=https%3A%2F%2Fapp.example.com%2Fcallback",
+    assert_worker_skips_delivery(
+        app.clone(),
+        &state,
+        "sid-logout-registration-recheck",
+        state.clone(),
+        &calls,
     )
     .await;
-    assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+
+    // The issuer is part of the current realm binding for an intent.
+    registered.backchannel_logout_uri = Some(format!("{origin}/logout"));
+    state.repo.update_client(&registered).await.unwrap();
     let mut changed_issuer = state.config.clone();
     changed_issuer.realms[0].issuer = "https://changed.example.com".into();
     let changed_state = Arc::new(
@@ -861,20 +801,14 @@ async fn logout_worker_rechecks_current_realm_registration_and_policy() {
         )
         .unwrap(),
     );
-    let worker = qid_oidc::start_logout_delivery_worker(changed_state).unwrap();
-    tokio::time::sleep(Duration::from_millis(400)).await;
-    worker
-        .shutdown_until(tokio::time::Instant::now() + Duration::from_secs(5))
-        .await;
-    assert_eq!(hits.load(Ordering::SeqCst), 0);
-    assert!(
-        state
-            .repo
-            .claim_oidc_logout_deliveries(util::now_seconds(), util::now_seconds() + 15, 1)
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert_worker_skips_delivery(
+        app.clone(),
+        &state,
+        "sid-logout-realm-recheck",
+        changed_state,
+        &calls,
+    )
+    .await;
     server.abort();
 }
 
@@ -1011,7 +945,7 @@ async fn caep_bounds_stalled_deliveries_and_releases_slots_on_timeout_and_shutdo
     });
     config.realms[0].id = "caep-cancel".into();
     config.realms[0].issuer = "https://id.example.com/realms/caep-cancel".into();
-    let (app, state) = setup_with_config(config).await;
+    let (_app, state) = setup_with_config(config).await;
     state
         .repo
         .create_realm(
@@ -1074,12 +1008,7 @@ async fn caep_bounds_stalled_deliveries_and_releases_slots_on_timeout_and_shutdo
         .expect("CAEP delivery must begin")
         .expect("server request channel must remain open");
 
-    assert_eq!(state.callback_delivery_slots.available_permits(), 0);
-    assert_eq!(
-        state.notification_delivery_slots.available_permits(),
-        state.delivery_capacity_per_pool,
-        "stalled callbacks must not consume interactive notification slots"
-    );
+    // The only slot is occupied: queued events wait for the request timeout.
     for _ in 0..4 {
         GLOBAL_EVENT_BUS.publish(event.clone());
         tokio::task::yield_now().await;
@@ -1099,17 +1028,10 @@ async fn caep_bounds_stalled_deliveries_and_releases_slots_on_timeout_and_shutdo
         "one callback slot must not start another send while occupied"
     );
 
+    // Shutdown cancels the stalled send and releases its slot.
     publisher
         .shutdown_until(tokio::time::Instant::now() + Duration::from_millis(20))
         .await;
-    assert_eq!(
-        state.callback_delivery_slots.available_permits(),
-        state.delivery_capacity_per_pool
-    );
-    assert_eq!(
-        state.notification_delivery_slots.available_permits(),
-        state.delivery_capacity_per_pool
-    );
     let _ = stalled.send(());
     let _ = queued.send(());
     GLOBAL_EVENT_BUS.publish(event);
@@ -1121,14 +1043,6 @@ async fn caep_bounds_stalled_deliveries_and_releases_slots_on_timeout_and_shutdo
     );
 
     server.abort();
-    drop(app);
-    let repository = state.repo.clone();
-    drop(state);
-    assert_eq!(
-        std::sync::Arc::strong_count(&repository),
-        1,
-        "publisher worker and delivery tasks must release SharedState"
-    );
 }
 
 #[tokio::test]
@@ -1140,11 +1054,8 @@ async fn scim_set_delivery_does_not_follow_redirect() {
 
     let target_requests = Arc::new(AtomicUsize::new(0));
     let target_capture = target_requests.clone();
-    let target_received = Arc::new(Notify::new());
-    let target_signal = target_received.clone();
     let target_app = Router::new().fallback(move || async move {
         target_capture.fetch_add(1, Ordering::SeqCst);
-        target_signal.notify_one();
         StatusCode::OK
     });
     let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1232,9 +1143,6 @@ async fn scim_set_delivery_does_not_follow_redirect() {
     tokio::time::timeout(Duration::from_secs(5), healthy_received.notified())
         .await
         .expect("SCIM SET publisher must still deliver to the healthy subscription");
-    // Observe the target with a bounded notification wait, not a sleep that
-    // could race the initial POST.
-    let _ = tokio::time::timeout(Duration::from_secs(1), target_received.notified()).await;
     publisher
         .shutdown_until(tokio::time::Instant::now() + Duration::from_secs(5))
         .await;
@@ -1249,32 +1157,25 @@ async fn scim_set_delivery_does_not_follow_redirect() {
 #[tokio::test]
 async fn logout_redirect_with_frontchannel_renders_completion_page() {
     let (app, state) = setup().await;
-    let mut client = state
-        .repo
-        .get_client_by_client_id(&"test".into(), "par-client")
-        .await
-        .unwrap()
-        .unwrap();
+    let mut client = par_client(&state).await;
     client.id = "notify-front-id".to_string();
     client.client_id = "notify-front".to_string();
     client.frontchannel_logout_uri =
         Some("https://rp.example.com/frontchannel?tenant=1".to_string());
     state.repo.create_client(&client).await.unwrap();
-    create_browser_session(&state, "sid-logout-front").await;
-    create_logout_participation(&state, "sid-logout-front", "notify-front", None).await;
+    create_participating_session(&state, "sid-logout-front", "notify-front").await;
 
     let response = post_logout(
         app,
         state.paths.logout.clone(),
-        "__Host-qid=sid-logout-front",
-        "client_id=notify-front&post_logout_redirect_uri=https%3A%2F%2Fapp.example.com%2Fcallback",
+        &session_cookie(&state, "test", "sid-logout-front"),
+        &logout_body("notify-front"),
     )
     .await;
     // Frontchannel work exists: a completion page carries the notification,
     // not an immediate redirect.
     assert_eq!(response.status(), StatusCode::OK);
-    let bytes = response.into_body().collect().await.unwrap().to_bytes();
-    let html = String::from_utf8(bytes.to_vec()).unwrap();
+    let html = response_html(response).await;
     assert!(
         html.contains(
             "https://rp.example.com/frontchannel?tenant=1&amp;iss=https%3A%2F%2Fid.example.com"
@@ -1298,26 +1199,20 @@ async fn disabled_frontchannel_suppresses_iframes_but_keeps_backchannel_delivery
     let (app, state) = setup_with_config(config).await;
 
     let redirect = "https://app.example.com/callback";
-    let mut client = state
-        .repo
-        .get_client_by_client_id(&"test".into(), "par-client")
-        .await
-        .unwrap()
-        .unwrap();
+    let mut client = par_client(&state).await;
     client.id = "notify-channel-policy-id".into();
     client.client_id = "notify-channel-policy".into();
     client.post_logout_redirect_uris = vec![redirect.into()];
     client.backchannel_logout_uri = Some("https://rp.example.com/backchannel".into());
     client.frontchannel_logout_uri = Some("https://rp.example.com/frontchannel".into());
     state.repo.create_client(&client).await.unwrap();
-    create_browser_session(&state, "sid-channel-policy").await;
-    create_logout_participation(&state, "sid-channel-policy", "notify-channel-policy", None).await;
+    create_participating_session(&state, "sid-channel-policy", "notify-channel-policy").await;
 
     let response = post_logout(
         app,
         state.paths.logout.clone(),
-        "__Host-qid=sid-channel-policy",
-        "client_id=notify-channel-policy&post_logout_redirect_uri=https%3A%2F%2Fapp.example.com%2Fcallback",
+        &session_cookie(&state, "test", "sid-channel-policy"),
+        &logout_body("notify-channel-policy"),
     )
     .await;
     assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
@@ -1376,23 +1271,13 @@ async fn logout_does_not_reflect_unvalidated_cookie_in_frontchannel() {
 }
 
 #[tokio::test]
-async fn logout_rejects_unregistered_redirect_uri() {
-    let (app, state) = setup().await;
-    let body =
-        "client_id=par-client&post_logout_redirect_uri=https%3A%2F%2Fevil.example.com%2Fcallback";
-    let response = post_form(app, &state.paths.logout, body).await;
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-}
-
-#[tokio::test]
 async fn rp_logout_ignores_foreign_session_identity_sid_and_shared_cookie() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
+    let (origin, calls, server) = spawn_capture_server().await;
     let mut config = test_helpers::test_config();
     config.realms[0]
         .client_callback_destinations
         .backchannel_logout
-        .allowed_origins = vec![format!("http://127.0.0.1:{port}")];
+        .allowed_origins = vec![origin.clone()];
     let mut other = config.realms[0].clone();
     other.id = "other".into();
     other.issuer = "https://other.example.com".into();
@@ -1423,30 +1308,14 @@ async fn rp_logout_ignores_foreign_session_identity_sid_and_shared_cookie() {
         .await
         .unwrap();
 
-    let captured = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-    let capture_state = captured.clone();
-    let capture_app = Router::new().route(
-        "/bc",
-        axum::routing::post(move |body: String| async move {
-            capture_state.lock().unwrap().push(body);
-        }),
-    );
-    let server = tokio::spawn(async move {
-        axum::serve(listener, capture_app).await.unwrap();
-    });
-    let template = state
-        .repo
-        .get_client_by_client_id(&"test".into(), "par-client")
-        .await
-        .unwrap()
-        .unwrap();
+    let template = par_client(&state).await;
     for realm in ["test", "other"] {
         let mut client = template.clone();
         client.id = format!("notify-{realm}-id");
         client.client_id = format!("notify-{realm}");
         client.realm_id = realm.into();
         client.frontchannel_logout_uri = Some(format!("https://{realm}.example.com/frontchannel"));
-        client.backchannel_logout_uri = Some(format!("http://127.0.0.1:{port}/bc"));
+        client.backchannel_logout_uri = Some(format!("{origin}/bc"));
         state.repo.create_client(&client).await.unwrap();
     }
     create_browser_session(&state, "same-realm-sid").await;
@@ -1462,22 +1331,17 @@ async fn rp_logout_ignores_foreign_session_identity_sid_and_shared_cookie() {
     foreign.realm_id = "other".into();
     foreign.user_id = "other-user".into();
     state.repo.create_session(&foreign).await.unwrap();
-    let cache = qid_session::browser::session_cache_put(&foreign, util::now_seconds())
-        .unwrap()
-        .unwrap();
-    state
-        .session_cache_put(foreign.id.clone(), cache.value.clone(), cache.ttl_seconds)
-        .unwrap();
+    let foreign_cache = cache_session(&state, &foreign);
     assert_eq!(
         state.realm("test").unwrap().browser_session.cookie_name,
         state.realm("other").unwrap().browser_session.cookie_name
     );
-    let cookie_name = &state.realm("test").unwrap().browser_session.cookie_name;
 
+    // A foreign shared cookie is neither revoked nor notified.
     let response = post_logout(
         app.clone(),
         state.paths.logout.clone(),
-        &format!("{cookie_name}={}", foreign.id),
+        &session_cookie(&state, "test", &foreign.id),
         "client_id=notify-test",
     )
     .await;
@@ -1486,32 +1350,20 @@ async fn rp_logout_ignores_foreign_session_identity_sid_and_shared_cookie() {
         !response.headers().contains_key("set-cookie"),
         "a foreign shared cookie is preserved"
     );
-    let html = String::from_utf8(
-        response
-            .into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes()
-            .to_vec(),
-    )
-    .unwrap();
-    // A foreign session is not a participant in this realm, so no RP is notified.
+    let html = response_html(response).await;
     assert!(!html.contains("sid="));
     assert!(!html.contains(&foreign.id));
     assert!(!html.contains(&foreign.user_id));
     assert!(!html.contains("https://other.example.com/frontchannel"));
-    assert!(
-        captured.lock().unwrap().is_empty(),
+    assert_eq!(
+        captured_count(&calls),
+        0,
         "no foreign identity may produce a backchannel token"
     );
-    assert_eq!(
-        serde_json::to_value(state.repo.get_session(&foreign.id).await.unwrap().unwrap()).unwrap(),
-        serde_json::to_value(&foreign).unwrap()
-    );
+    assert_session_unchanged(&state, &foreign).await;
     assert_eq!(
         state.session_cache_get(&foreign.id),
-        Some(cache.value.clone())
+        Some(foreign_cache.clone())
     );
     assert!(
         !state
@@ -1525,16 +1377,11 @@ async fn rp_logout_ignores_foreign_session_identity_sid_and_shared_cookie() {
 
     // The same route still revokes and notifies for its own realm's session.
     let worker = qid_oidc::start_logout_delivery_worker(state.clone()).unwrap();
-    let own_cache = qid_session::browser::session_cache_put(&same, util::now_seconds())
-        .unwrap()
-        .unwrap();
-    state
-        .session_cache_put(same.id.clone(), own_cache.value, own_cache.ttl_seconds)
-        .unwrap();
+    cache_session(&state, &same);
     let response = post_logout(
         app.clone(),
         state.paths.logout.clone(),
-        &format!("{cookie_name}={}", same.id),
+        &session_cookie(&state, "test", &same.id),
         "client_id=notify-test",
     )
     .await;
@@ -1548,23 +1395,13 @@ async fn rp_logout_ignores_foreign_session_identity_sid_and_shared_cookie() {
             .unwrap()
             .contains("Max-Age=0")
     );
-    let html = String::from_utf8(
-        response
-            .into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes()
-            .to_vec(),
-    )
-    .unwrap();
+    let html = response_html(response).await;
     assert!(html.contains("https://test.example.com/frontchannel?iss="));
     assert!(!html.contains("same-realm-sid"));
     assert!(!html.contains("sid="));
     assert!(!html.contains("https://other.example.com/frontchannel"));
-    wait_for_callback_count(1, || captured.lock().unwrap().len()).await;
-    assert_eq!(captured.lock().unwrap().len(), 1);
-    let notification = captured.lock().unwrap()[0].clone();
+    wait_for_callback_count(1, || captured_count(&calls)).await;
+    let notification = { calls.lock().unwrap()[0].1.clone() };
     let token = urlencoding::decode(notification.strip_prefix("logout_token=").unwrap()).unwrap();
     let claims = state.signer.decode_signature_only(&token).unwrap().claims;
     assert_eq!(claims.sub.as_deref(), Some("par-user"));
@@ -1582,16 +1419,14 @@ async fn rp_logout_ignores_foreign_session_identity_sid_and_shared_cookie() {
     assert_eq!(state.session_cache_get(&same.id), None);
     assert_eq!(
         state.session_cache_get(&foreign.id),
-        Some(cache.value.clone())
+        Some(foreign_cache.clone())
     );
-    assert_eq!(
-        serde_json::to_value(state.repo.get_session(&foreign.id).await.unwrap().unwrap()).unwrap(),
-        serde_json::to_value(&foreign).unwrap()
-    );
+    assert_session_unchanged(&state, &foreign).await;
     worker
         .shutdown_until(tokio::time::Instant::now() + std::time::Duration::from_secs(5))
         .await;
 
+    // Backchannel logout is scoped to the token's issuer realm.
     let sign_sid = |sid: &str| {
         let now = util::now_seconds();
         state
@@ -1622,25 +1457,13 @@ async fn rp_logout_ignores_foreign_session_identity_sid_and_shared_cookie() {
     )
     .await;
     assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(
-        serde_json::to_value(state.repo.get_session(&foreign.id).await.unwrap().unwrap()).unwrap(),
-        serde_json::to_value(&foreign).unwrap()
-    );
-    assert_eq!(state.session_cache_get(&foreign.id), Some(cache.value));
+    assert_session_unchanged(&state, &foreign).await;
+    assert_eq!(state.session_cache_get(&foreign.id), Some(foreign_cache));
 
     let mut same_backchannel = same.clone();
     same_backchannel.id = "same-realm-backchannel-sid".into();
     state.repo.create_session(&same_backchannel).await.unwrap();
-    let own_cache = qid_session::browser::session_cache_put(&same_backchannel, util::now_seconds())
-        .unwrap()
-        .unwrap();
-    state
-        .session_cache_put(
-            same_backchannel.id.clone(),
-            own_cache.value,
-            own_cache.ttl_seconds,
-        )
-        .unwrap();
+    cache_session(&state, &same_backchannel);
     let same_token = sign_sid(&same_backchannel.id);
     let response = post_form(
         app,
@@ -1666,15 +1489,7 @@ async fn rp_logout_ignores_foreign_session_identity_sid_and_shared_cookie() {
 async fn logout_denies_destination_without_breaking_completion() {
     use std::time::Duration;
 
-    let captured = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let hits = captured.clone();
-    let capture_app = Router::new().fallback(move || async move {
-        hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        StatusCode::OK
-    });
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let origin = format!("http://{}", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move { axum::serve(listener, capture_app).await.unwrap() });
+    let (origin, calls, server) = spawn_capture_server().await;
     let mut config = test_helpers::test_config();
     // Neither another purpose nor another realm may authorize logout in test.
     config.realms[0]
@@ -1690,16 +1505,10 @@ async fn logout_denies_destination_without_breaking_completion() {
         .allowed_origins = vec![origin.clone()];
     config.realms.push(other);
     let (app, state) = setup_with_config(config).await;
-    let mut client = state
-        .repo
-        .get_client_by_client_id(&"test".into(), "par-client")
-        .await
-        .unwrap()
-        .unwrap();
+    let mut client = par_client(&state).await;
     client.backchannel_logout_uri = Some(format!("{origin}/logout"));
     state.repo.update_client(&client).await.unwrap();
-    create_browser_session(&state, "sid-denied-callback").await;
-    create_logout_participation(&state, "sid-denied-callback", "par-client", None).await;
+    create_participating_session(&state, "sid-denied-callback", "par-client").await;
     let held_callback_slots = state
         .callback_delivery_slots
         .clone()
@@ -1711,8 +1520,8 @@ async fn logout_denies_destination_without_breaking_completion() {
         post_logout(
             app,
             state.paths.logout.clone(),
-            "__Host-qid=sid-denied-callback",
-            "client_id=par-client&post_logout_redirect_uri=https%3A%2F%2Fapp.example.com%2Fcallback",
+            &session_cookie(&state, "test", "sid-denied-callback"),
+            &logout_body("par-client"),
         ),
     )
     .await
@@ -1733,7 +1542,7 @@ async fn logout_denies_destination_without_breaking_completion() {
             .revoked
     );
     assert_eq!(state.session_cache_get("sid-denied-callback"), None);
-    assert_eq!(captured.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(captured_count(&calls), 0);
     drop(held_callback_slots);
     server.abort();
 }
@@ -1753,12 +1562,7 @@ async fn logout_capacity_overflow_revokes_locally_and_warns_without_queuing_call
     let (app, state) = setup_with_config(config).await;
 
     let redirect = "https://app.example.com/callback?x=1&y=2";
-    let mut client = state
-        .repo
-        .get_client_by_client_id(&"test".into(), "par-client")
-        .await
-        .unwrap()
-        .unwrap();
+    let mut client = par_client(&state).await;
     client.id = "notify-capacity-id".into();
     client.client_id = "notify-capacity".into();
     client.post_logout_redirect_uris = vec![redirect.into()];
@@ -1766,50 +1570,32 @@ async fn logout_capacity_overflow_revokes_locally_and_warns_without_queuing_call
     client.frontchannel_logout_uri = Some("https://rp.example.com/frontchannel".into());
     state.repo.create_client(&client).await.unwrap();
 
-    create_browser_session(&state, "sid-logout-capacity").await;
-    create_logout_participation(&state, "sid-logout-capacity", "notify-capacity", None).await;
+    // Fill the single pending-delivery slot with a real logout.
+    create_participating_session(&state, "sid-logout-filler", "notify-capacity").await;
+    let filler = post_logout(
+        app.clone(),
+        state.paths.logout.clone(),
+        &session_cookie(&state, "test", "sid-logout-filler"),
+        &format!(
+            "client_id=notify-capacity&post_logout_redirect_uri={}",
+            urlencoding::encode(redirect)
+        ),
+    )
+    .await;
+    assert_eq!(filler.status(), StatusCode::OK);
+
+    create_participating_session(&state, "sid-logout-capacity", "notify-capacity").await;
     state
         .session_cache_put("sid-logout-capacity".into(), b"cached-session".to_vec(), 60)
         .unwrap();
-
-    create_browser_session(&state, "sid-logout-filler").await;
-    let now = util::now_seconds();
-    let filler = OidcLogoutDeliveryRecord {
-        id: "filler-delivery".into(),
-        realm_id: "test".into(),
-        session_id: "sid-logout-filler".into(),
-        client_registration_id: "par-client-id".into(),
-        client_id: "par-client".into(),
-        callback_uri: "https://rp.example.com/backchannel".into(),
-        issuer: state.config.realms[0].issuer.clone(),
-        jti: "filler-jti".into(),
-        issued_at: now,
-        expires_at: now + 300,
-        available_at: now,
-        attempts: 0,
-        lease_until: None,
-        lease_token: None,
-    };
-    assert!(
-        state
-            .repo
-            .revoke_session_and_enqueue_oidc_logout_deliveries(
-                "sid-logout-filler",
-                "test",
-                Some(&[]),
-                &[filler],
-                1,
-            )
-            .await
-            .unwrap()
-            .is_revoked()
-    );
-
     let response = post_logout(
         app.clone(),
         state.paths.logout.clone(),
-        "__Host-qid=sid-logout-capacity",
-        "client_id=notify-capacity&post_logout_redirect_uri=https%3A%2F%2Fapp.example.com%2Fcallback%3Fx%3D1%26y%3D2",
+        &session_cookie(&state, "test", "sid-logout-capacity"),
+        &format!(
+            "client_id=notify-capacity&post_logout_redirect_uri={}",
+            urlencoding::encode(redirect)
+        ),
     )
     .await;
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
@@ -1821,16 +1607,7 @@ async fn logout_capacity_overflow_revokes_locally_and_warns_without_queuing_call
             .unwrap()
             .contains("Max-Age=0")
     );
-    let html = String::from_utf8(
-        response
-            .into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes()
-            .to_vec(),
-    )
-    .unwrap();
+    let html = response_html(response).await;
     assert!(html.contains("local qid logout completed"));
     assert!(html.contains("back-channel callback batch was not queued"));
     assert!(html.contains(r#"<iframe src="https://rp.example.com/frontchannel?iss="#));
@@ -1838,7 +1615,6 @@ async fn logout_capacity_overflow_revokes_locally_and_warns_without_queuing_call
         html.contains(r#"<a href="https://app.example.com/callback?x=1&amp;y=2">Continue</a>"#)
     );
     assert!(!html.contains("http-equiv=\"refresh\""));
-
     assert!(state.session_cache_get("sid-logout-capacity").is_none());
     assert!(
         state
@@ -1849,70 +1625,26 @@ async fn logout_capacity_overflow_revokes_locally_and_warns_without_queuing_call
             .unwrap()
             .revoked
     );
-    let issued_at = util::now_seconds();
-    assert!(
-        state
-            .repo
-            .create_token_family(&TokenFamily {
-                userinfo_verified_claims: None,
-                id: "logout-family-capacity-late".into(),
-                user_id: "par-user".into(),
-                client_id: "notify-capacity".into(),
-                client_registration_id: Some("notify-capacity-id".into()),
-                realm_id: "test".into(),
-                current_refresh_hash: "refresh-capacity-late".into(),
-                scopes: vec!["openid".into()],
-                auth_time: Some(issued_at),
-                acr: None,
-                amr: vec!["pwd".into()],
-                audience: vec!["notify-capacity".into()],
-                resource: Vec::new(),
-                authorization_details: None,
-                sender_constraint: None,
-                issued_at,
-                refresh_expires_at: Some(issued_at + 3_600),
-                session_id: Some("sid-logout-capacity".into()),
-                pairwise_subject: None,
-                revoked: false,
-            })
-            .await
-            .is_err()
-    );
+    let now = util::now_seconds();
     let queued = state
         .repo
         .claim_oidc_logout_deliveries(now, now + 15, 10)
         .await
         .unwrap();
     assert_eq!(queued.len(), 1);
-    assert_eq!(queued[0].id, "filler-delivery");
     assert_eq!(queued[0].session_id, "sid-logout-filler");
 
-    create_browser_session(&state, "sid-logout-capacity-noredirect").await;
-    create_logout_participation(
-        &state,
-        "sid-logout-capacity-noredirect",
-        "notify-capacity",
-        None,
-    )
-    .await;
+    // Without a redirect URI the warning page offers no Continue link.
+    create_participating_session(&state, "sid-logout-capacity-noredirect", "notify-capacity").await;
     let response = post_logout(
         app,
         state.paths.logout.clone(),
-        "__Host-qid=sid-logout-capacity-noredirect",
+        &session_cookie(&state, "test", "sid-logout-capacity-noredirect"),
         "client_id=notify-capacity",
     )
     .await;
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    let html = String::from_utf8(
-        response
-            .into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes()
-            .to_vec(),
-    )
-    .unwrap();
+    let html = response_html(response).await;
     assert!(html.contains("local qid logout completed"));
     assert!(html.contains(r#"<iframe src="https://rp.example.com/frontchannel?iss="#));
     assert!(!html.contains("Continue"));

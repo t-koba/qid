@@ -58,124 +58,190 @@ impl PolicyEngine for NativePolicyEngine {
         let mut trace: Vec<String> = Vec::new();
 
         if let Some(bundle) = &self.bundle {
-            for rule in &bundle.rules {
-                if rule.rule_type != RuleType::Forbid {
-                    continue;
-                }
-                trace.push(format!("Evaluating forbid rule: {}", rule.name));
-                let outcome = rule_matches(rule, ctx, self.rebac_evaluator.as_deref()).await;
-                match outcome {
-                    RuleEvaluation::NoMatch => trace.push(format!("Rule {}: no match", rule.name)),
-                    RuleEvaluation::Match | RuleEvaluation::Indeterminate => {
-                        if outcome == RuleEvaluation::Match {
-                            matched_rules.push(rule.name.clone());
-                            trace.push(format!("Rule {}: MATCH (forbid)", rule.name));
-                        } else {
-                            trace.push(format!(
-                                "Rule {}: INDETERMINATE (forbid; failing closed)",
-                                rule.name
-                            ));
-                        }
-                        record_metrics(_start);
-                        return DecisionDetails {
-                            obligations: Vec::new(),
-                            context: None,
-                            decision: Decision::Deny,
-                            policy_id: rule.name.clone(),
-                            rate_limit_profile: None,
-                            policy_tags: vec![format!("qid:forbid:{}", rule.name)],
-                            inject_headers: None,
-                            pep: rule.pep.clone(),
-                            matched_rules,
-                            trace,
-                        };
-                    }
-                }
+            if let Some(details) = self
+                .evaluate_forbid_rules(bundle, ctx, _start, &mut matched_rules, &mut trace)
+                .await
+            {
+                return details;
             }
-
-            for rule in &bundle.rules {
-                if rule.rule_type != RuleType::StepUp {
-                    continue;
-                }
-                trace.push(format!("Evaluating step-up rule: {}", rule.name));
-                let outcome = rule_matches(rule, ctx, self.rebac_evaluator.as_deref()).await;
-                match outcome {
-                    RuleEvaluation::NoMatch => trace.push(format!("Rule {}: no match", rule.name)),
-                    RuleEvaluation::Match => {
-                        trace.push(format!("Rule {}: MATCH (step-up)", rule.name));
-                        matched_rules.push(rule.name.clone());
-                        record_metrics(_start);
-                        return DecisionDetails {
-                            obligations: Vec::new(),
-                            context: None,
-                            decision: Decision::StepUp,
-                            policy_id: rule.name.clone(),
-                            rate_limit_profile: None,
-                            policy_tags: vec![format!("qid:step-up:{}", rule.name)],
-                            inject_headers: None,
-                            pep: rule.pep.clone(),
-                            matched_rules,
-                            trace,
-                        };
-                    }
-                    RuleEvaluation::Indeterminate => {
-                        trace.push(format!(
-                            "Rule {}: INDETERMINATE (step-up; failing closed)",
-                            rule.name
-                        ));
-                        record_metrics(_start);
-                        return DecisionDetails {
-                            obligations: Vec::new(),
-                            context: None,
-                            decision: Decision::Deny,
-                            policy_id: rule.name.clone(),
-                            rate_limit_profile: None,
-                            policy_tags: vec![format!("qid:indeterminate:{}", rule.name)],
-                            inject_headers: None,
-                            pep: rule.pep.clone(),
-                            matched_rules,
-                            trace,
-                        };
-                    }
-                }
+            if let Some(details) = self
+                .evaluate_step_up_rules(bundle, ctx, _start, &mut matched_rules, &mut trace)
+                .await
+            {
+                return details;
             }
-
-            for rule in &bundle.rules {
-                if rule.rule_type != RuleType::Allow {
-                    continue;
-                }
-                trace.push(format!("Evaluating allow rule: {}", rule.name));
-                match rule_matches(rule, ctx, self.rebac_evaluator.as_deref()).await {
-                    RuleEvaluation::Match => {
-                        trace.push(format!("Rule {}: MATCH (allow)", rule.name));
-                        matched_rules.push(rule.name.clone());
-                        record_metrics(_start);
-                        return DecisionDetails {
-                            obligations: Vec::new(),
-                            context: None,
-                            decision: Decision::Allow,
-                            policy_id: rule.name.clone(),
-                            rate_limit_profile: rule.rate_limit_profile.clone(),
-                            policy_tags: vec![format!("qid:allow:{}", rule.name)],
-                            inject_headers: rule.inject_headers.clone(),
-                            pep: rule.pep.clone(),
-                            matched_rules,
-                            trace,
-                        };
-                    }
-                    RuleEvaluation::NoMatch => {
-                        trace.push(format!("Rule {}: no match", rule.name));
-                    }
-                    RuleEvaluation::Indeterminate => {
-                        trace.push(format!(
-                            "Rule {}: INDETERMINATE (allow; not granting)",
-                            rule.name
-                        ));
-                    }
-                }
+            if let Some(details) = self
+                .evaluate_allow_rules(bundle, ctx, _start, &mut matched_rules, &mut trace)
+                .await
+            {
+                return details;
             }
         }
 
+        self.default_decision(_start, matched_rules, trace)
+    }
+}
+
+impl NativePolicyEngine {
+    /// Evaluate every forbid rule in order, denying on the first match or
+    /// indeterminate outcome.
+    async fn evaluate_forbid_rules(
+        &self,
+        bundle: &PolicyBundle,
+        ctx: &PolicyContext,
+        start: std::time::Instant,
+        matched_rules: &mut Vec<String>,
+        trace: &mut Vec<String>,
+    ) -> Option<DecisionDetails> {
+        for rule in &bundle.rules {
+            if rule.rule_type != RuleType::Forbid {
+                continue;
+            }
+            trace.push(format!("Evaluating forbid rule: {}", rule.name));
+            let outcome = rule_matches(rule, ctx, self.rebac_evaluator.as_deref()).await;
+            match outcome {
+                RuleEvaluation::NoMatch => trace.push(format!("Rule {}: no match", rule.name)),
+                RuleEvaluation::Match | RuleEvaluation::Indeterminate => {
+                    if outcome == RuleEvaluation::Match {
+                        matched_rules.push(rule.name.clone());
+                        trace.push(format!("Rule {}: MATCH (forbid)", rule.name));
+                    } else {
+                        trace.push(format!(
+                            "Rule {}: INDETERMINATE (forbid; failing closed)",
+                            rule.name
+                        ));
+                    }
+                    record_metrics(start);
+                    return Some(DecisionDetails {
+                        obligations: Vec::new(),
+                        context: None,
+                        decision: Decision::Deny,
+                        policy_id: rule.name.clone(),
+                        rate_limit_profile: None,
+                        policy_tags: vec![format!("qid:forbid:{}", rule.name)],
+                        inject_headers: None,
+                        pep: rule.pep.clone(),
+                        matched_rules: std::mem::take(matched_rules),
+                        trace: std::mem::take(trace),
+                    });
+                }
+            }
+        }
+        None
+    }
+
+    /// Evaluate every step-up rule in order, returning a step-up decision on
+    /// the first match and denying on the first indeterminate outcome.
+    async fn evaluate_step_up_rules(
+        &self,
+        bundle: &PolicyBundle,
+        ctx: &PolicyContext,
+        start: std::time::Instant,
+        matched_rules: &mut Vec<String>,
+        trace: &mut Vec<String>,
+    ) -> Option<DecisionDetails> {
+        for rule in &bundle.rules {
+            if rule.rule_type != RuleType::StepUp {
+                continue;
+            }
+            trace.push(format!("Evaluating step-up rule: {}", rule.name));
+            let outcome = rule_matches(rule, ctx, self.rebac_evaluator.as_deref()).await;
+            match outcome {
+                RuleEvaluation::NoMatch => trace.push(format!("Rule {}: no match", rule.name)),
+                RuleEvaluation::Match => {
+                    trace.push(format!("Rule {}: MATCH (step-up)", rule.name));
+                    matched_rules.push(rule.name.clone());
+                    record_metrics(start);
+                    return Some(DecisionDetails {
+                        obligations: Vec::new(),
+                        context: None,
+                        decision: Decision::StepUp,
+                        policy_id: rule.name.clone(),
+                        rate_limit_profile: None,
+                        policy_tags: vec![format!("qid:step-up:{}", rule.name)],
+                        inject_headers: None,
+                        pep: rule.pep.clone(),
+                        matched_rules: std::mem::take(matched_rules),
+                        trace: std::mem::take(trace),
+                    });
+                }
+                RuleEvaluation::Indeterminate => {
+                    trace.push(format!(
+                        "Rule {}: INDETERMINATE (step-up; failing closed)",
+                        rule.name
+                    ));
+                    record_metrics(start);
+                    return Some(DecisionDetails {
+                        obligations: Vec::new(),
+                        context: None,
+                        decision: Decision::Deny,
+                        policy_id: rule.name.clone(),
+                        rate_limit_profile: None,
+                        policy_tags: vec![format!("qid:indeterminate:{}", rule.name)],
+                        inject_headers: None,
+                        pep: rule.pep.clone(),
+                        matched_rules: std::mem::take(matched_rules),
+                        trace: std::mem::take(trace),
+                    });
+                }
+            }
+        }
+        None
+    }
+
+    /// Evaluate every allow rule in order, granting on the first match.
+    async fn evaluate_allow_rules(
+        &self,
+        bundle: &PolicyBundle,
+        ctx: &PolicyContext,
+        start: std::time::Instant,
+        matched_rules: &mut Vec<String>,
+        trace: &mut Vec<String>,
+    ) -> Option<DecisionDetails> {
+        for rule in &bundle.rules {
+            if rule.rule_type != RuleType::Allow {
+                continue;
+            }
+            trace.push(format!("Evaluating allow rule: {}", rule.name));
+            match rule_matches(rule, ctx, self.rebac_evaluator.as_deref()).await {
+                RuleEvaluation::Match => {
+                    trace.push(format!("Rule {}: MATCH (allow)", rule.name));
+                    matched_rules.push(rule.name.clone());
+                    record_metrics(start);
+                    return Some(DecisionDetails {
+                        obligations: Vec::new(),
+                        context: None,
+                        decision: Decision::Allow,
+                        policy_id: rule.name.clone(),
+                        rate_limit_profile: rule.rate_limit_profile.clone(),
+                        policy_tags: vec![format!("qid:allow:{}", rule.name)],
+                        inject_headers: rule.inject_headers.clone(),
+                        pep: rule.pep.clone(),
+                        matched_rules: std::mem::take(matched_rules),
+                        trace: std::mem::take(trace),
+                    });
+                }
+                RuleEvaluation::NoMatch => {
+                    trace.push(format!("Rule {}: no match", rule.name));
+                }
+                RuleEvaluation::Indeterminate => {
+                    trace.push(format!(
+                        "Rule {}: INDETERMINATE (allow; not granting)",
+                        rule.name
+                    ));
+                }
+            }
+        }
+        None
+    }
+
+    /// Fall back to the bundle's configured default when no rule decided.
+    fn default_decision(
+        &self,
+        start: std::time::Instant,
+        matched_rules: Vec<String>,
+        mut trace: Vec<String>,
+    ) -> DecisionDetails {
         // No rule matched: honor the bundle's configured default instead of
         // silently denying. Indeterminate forbid/step-up rules were denied
         // above; without a bundle there is no configuration to honor.
@@ -185,7 +251,7 @@ impl PolicyEngine for NativePolicyEngine {
             .map(|bundle| bundle.default_decision.clone())
             .unwrap_or(Decision::Deny);
         trace.push(format!("No matching rule; default {}", default.as_str()));
-        record_metrics(_start);
+        record_metrics(start);
         DecisionDetails {
             obligations: Vec::new(),
             context: None,

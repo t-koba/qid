@@ -1909,9 +1909,15 @@ mod person_token_tests {
     }
 
     #[tokio::test]
-    async fn deny_flow_polls_denied_and_rejects_reuse() {
+    async fn interaction_states_report_outcomes_and_terminal_codes_reject_reuse() {
         let fixture = fixture().await;
         let now = qid_core::util::now_seconds();
+        let host = {
+            let mut headers = HeaderMap::new();
+            headers.insert("host", HeaderValue::from_static("ps.example.com"));
+            headers
+        };
+
         let (id, code) = open_interaction(
             &fixture,
             now,
@@ -1922,11 +1928,18 @@ mod person_token_tests {
             }),
         )
         .await;
-        let host = {
-            let mut headers = HeaderMap::new();
-            headers.insert("host", HeaderValue::from_static("ps.example.com"));
-            headers
-        };
+        let (other_jwk, other_private) = enroll_second_agent(&fixture).await;
+        // A foreign agent cannot observe the pending interaction.
+        let poll = format!("/person-token/pending/{id}");
+        let (status, _, json) = send(
+            fixture.app.clone(),
+            Method::GET,
+            &poll,
+            signed_headers("GET", &poll, &other_jwk, &other_private, now + 1, "poll"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{json}");
         // A mismatched session cannot decide.
         let (status, _, _) = send(
             fixture.app.clone(),
@@ -1949,8 +1962,7 @@ mod person_token_tests {
         assert_eq!(status, StatusCode::OK, "{json}");
         assert_eq!(json["status"], "denied");
 
-        // The agent poll observes the denial.
-        let poll = format!("/person-token/pending/{id}");
+        // The bound agent observes the denial.
         let (status, _, json) = send(
             fixture.app.clone(),
             Method::GET,
@@ -1970,17 +1982,64 @@ mod person_token_tests {
         assert_eq!(json["error"], "denied");
         assert_eq!(json["status"], "denied");
 
-        // Reusing the code is gone.
+        // An expired interaction is reported as expired on lookup...
+        let (grouped, normalized) = generate_interaction_code();
+        let thumbprint = qid_core::aauth::jwk_thumbprint(&fixture.public_jwk).expect("thumbprint");
+        fixture
+            .state
+            .repo
+            .put_aauth_person_token_interaction(&qid_core::aauth::PersonTokenInteraction {
+                id: ulid::Ulid::new().to_string(),
+                code_hash: interaction_code_hash(&normalized),
+                realm_id: REALM.into(),
+                person_server_issuer: ISSUER.into(),
+                agent_id: AGENT.into(),
+                agent_key_thumbprint: thumbprint,
+                user_id: OWNER.into(),
+                resource: "https://expired.example.com".into(),
+                status: qid_core::aauth::PersonTokenInteractionStatus::Pending,
+                created_at: now - 700,
+                expires_at: now - 100,
+                decided_at: None,
+            })
+            .await
+            .expect("store expired interaction");
+        let uri = format!(
+            "{PERSON_TOKEN_INTERACTION_PATH}?code={}",
+            grouped.replace('-', "%2D")
+        );
         let (status, _, json) = send(
             fixture.app.clone(),
-            Method::POST,
-            PERSON_TOKEN_INTERACTION_PATH,
-            with_session(host, OWNER_SESSION),
-            Some(serde_json::json!({"code": code, "decision": "approve"})),
+            Method::GET,
+            &uri,
+            with_session(host.clone(), OWNER_SESSION),
+            None,
         )
         .await;
-        assert_eq!(status, StatusCode::GONE, "{json}");
-        assert_eq!(json["error"], "invalid_code");
+        assert_eq!(status, StatusCode::REQUEST_TIMEOUT, "{json}");
+        assert_eq!(json["error"], "expired");
+
+        // ...and terminal codes cannot be decided again.
+        for (name, code, expected_status, expected_error) in [
+            ("denied", code.as_str(), StatusCode::GONE, "invalid_code"),
+            (
+                "expired",
+                grouped.as_str(),
+                StatusCode::CONFLICT,
+                "interaction_unavailable",
+            ),
+        ] {
+            let (status, _, json) = send(
+                fixture.app.clone(),
+                Method::POST,
+                PERSON_TOKEN_INTERACTION_PATH,
+                with_session(host.clone(), OWNER_SESSION),
+                Some(serde_json::json!({"code": code, "decision": "approve"})),
+            )
+            .await;
+            assert_eq!(status, expected_status, "{name}: {json}");
+            assert_eq!(json["error"], expected_error, "{name}");
+        }
         fixture.close().await;
     }
 
@@ -2241,65 +2300,6 @@ mod person_token_tests {
         .await;
         assert_eq!(status, StatusCode::GONE, "{json}");
         assert_eq!(json["error"], "invalid_code");
-        fixture.close().await;
-    }
-
-    #[tokio::test]
-    async fn expired_interaction_reports_expired() {
-        let fixture = fixture().await;
-        let now = qid_core::util::now_seconds();
-        let (grouped, normalized) = generate_interaction_code();
-        let _ = grouped;
-        let thumbprint = qid_core::aauth::jwk_thumbprint(&fixture.public_jwk).expect("thumbprint");
-        fixture
-            .state
-            .repo
-            .put_aauth_person_token_interaction(&qid_core::aauth::PersonTokenInteraction {
-                id: ulid::Ulid::new().to_string(),
-                code_hash: interaction_code_hash(&normalized),
-                realm_id: REALM.into(),
-                person_server_issuer: ISSUER.into(),
-                agent_id: AGENT.into(),
-                agent_key_thumbprint: thumbprint,
-                user_id: OWNER.into(),
-                resource: "https://expired.example.com".into(),
-                status: qid_core::aauth::PersonTokenInteractionStatus::Pending,
-                created_at: now - 700,
-                expires_at: now - 100,
-                decided_at: None,
-            })
-            .await
-            .expect("store expired interaction");
-        let host = {
-            let mut headers = HeaderMap::new();
-            headers.insert("host", HeaderValue::from_static("ps.example.com"));
-            headers
-        };
-        let uri = format!(
-            "{PERSON_TOKEN_INTERACTION_PATH}?code={}",
-            grouped.replace('-', "%2D")
-        );
-        let (status, _, json) = send(
-            fixture.app.clone(),
-            Method::GET,
-            &uri,
-            with_session(host.clone(), OWNER_SESSION),
-            None,
-        )
-        .await;
-        assert_eq!(status, StatusCode::REQUEST_TIMEOUT, "{json}");
-        assert_eq!(json["error"], "expired");
-
-        let (status, _, json) = send(
-            fixture.app.clone(),
-            Method::POST,
-            PERSON_TOKEN_INTERACTION_PATH,
-            with_session(host, OWNER_SESSION),
-            Some(serde_json::json!({"code": grouped, "decision": "approve"})),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CONFLICT, "{json}");
-        assert_eq!(json["error"], "interaction_unavailable");
         fixture.close().await;
     }
 
@@ -2662,34 +2662,6 @@ mod person_token_tests {
             jsonwebtoken::decode::<serde_json::Value>(token, &decoding, &wrong_audience).is_err(),
             "wrong audience must not validate"
         );
-        fixture.close().await;
-    }
-
-    #[tokio::test]
-    async fn wrong_agent_poll_is_not_found() {
-        let fixture = fixture().await;
-        let now = qid_core::util::now_seconds();
-        let (id, _) = open_interaction(
-            &fixture,
-            now,
-            "open",
-            serde_json::json!({
-                "resource": RESOURCE,
-                "capabilities": ["interaction"],
-            }),
-        )
-        .await;
-        let (other_jwk, other_private) = enroll_second_agent(&fixture).await;
-        let poll = format!("/person-token/pending/{id}");
-        let (status, _, json) = send(
-            fixture.app.clone(),
-            Method::GET,
-            &poll,
-            signed_headers("GET", &poll, &other_jwk, &other_private, now + 1, "poll"),
-            None,
-        )
-        .await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "{json}");
         fixture.close().await;
     }
 }

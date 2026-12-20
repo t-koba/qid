@@ -245,9 +245,9 @@ mod tests;
 mod interaction;
 mod signature;
 
-use self::signature::verify_content_digest;
 #[cfg(test)]
-use self::signature::{P256_ORDER_HALF, signature_base};
+use self::signature::signature_base;
+use self::signature::verify_content_digest;
 pub use signature::{
     AAUTH_SIGNATURE_FRESHNESS_WINDOW_SECONDS, AauthSignedRequest, AauthVerifyError,
     PendingAauthPostReplay, extract_signed_request, record_verified_post_request,

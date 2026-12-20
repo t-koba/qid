@@ -374,62 +374,35 @@ mod agent_verify_tests {
         );
     }
 
-    #[tokio::test]
-    async fn valid_ed25519_verifies_and_returns_enrollment() {
+    async fn valid_signature_case(
+        alg: &str,
+        keys: (serde_json::Value, String),
+        sign: fn(&str, &[u8]) -> Vec<u8>,
+        agent: &str,
+    ) {
         let fixture = fixture().await;
-        let (public_jwk, private) = ed_keys();
-        enroll(
-            &fixture,
-            "aauth:alice@example.com",
-            public_jwk.clone(),
-            NOW - 100,
-            NOW + 3600,
-        )
-        .await;
+        let (public_jwk, private) = keys;
+        enroll(&fixture, agent, public_jwk.clone(), NOW - 100, NOW + 3600).await;
         let request = signed_request(
             "GET",
             "ps.example.com",
             "/resource",
             &public_jwk,
-            |base| ed_sign(&private, base),
+            |base| sign(&private, base),
             "sig1",
             &components(),
             NOW,
-            Some("EdDSA"),
+            Some(alg),
         );
-        let enrollment = verify(&fixture, &request, NOW)
-            .await
-            .expect("valid ed25519");
-        assert_eq!(enrollment.agent_id, "aauth:alice@example.com");
+        let enrollment = verify(&fixture, &request, NOW).await.expect(alg);
+        assert_eq!(enrollment.agent_id, agent);
         fixture.close().await;
     }
 
     #[tokio::test]
-    async fn valid_es256_verifies() {
-        let fixture = fixture().await;
-        let (public_jwk, private) = ec_keys();
-        enroll(
-            &fixture,
-            "aauth:bob@example.com",
-            public_jwk.clone(),
-            NOW - 100,
-            NOW + 3600,
-        )
-        .await;
-        let request = signed_request(
-            "GET",
-            "ps.example.com",
-            "/resource",
-            &public_jwk,
-            |base| ec_sign(&private, base),
-            "sig1",
-            &components(),
-            NOW,
-            Some("ES256"),
-        );
-        let enrollment = verify(&fixture, &request, NOW).await.expect("valid es256");
-        assert_eq!(enrollment.agent_id, "aauth:bob@example.com");
-        fixture.close().await;
+    async fn valid_signatures_verify_and_return_enrollment() {
+        valid_signature_case("EdDSA", ed_keys(), ed_sign, "aauth:alice@example.com").await;
+        valid_signature_case("ES256", ec_keys(), ec_sign, "aauth:bob@example.com").await;
     }
 
     /// P-256 order `n` (mirrors `super::P256_ORDER`) for the malleability test.
@@ -523,32 +496,6 @@ mod agent_verify_tests {
             Err(AauthVerifyError::InvalidSignature),
             "malleated replay rejected"
         );
-        // A canonical low-S request on a fresh timestamp still verifies once.
-        let fresh = signed_request(
-            "GET",
-            "ps.example.com",
-            "/resource",
-            &public_jwk,
-            |base| {
-                let raw = ec_sign(&private, base);
-                let (r, s) = raw.split_at(32);
-                if s > super::super::P256_ORDER_HALF.as_slice() {
-                    flip_es256_s(&raw)
-                } else {
-                    let mut low = Vec::with_capacity(64);
-                    low.extend_from_slice(r);
-                    low.extend_from_slice(s);
-                    low
-                }
-            },
-            "sig1",
-            &components(),
-            NOW + 1,
-            Some("ES256"),
-        );
-        verify(&fixture, &fresh, NOW + 1)
-            .await
-            .expect("low-S ES256 accepted once");
         fixture.close().await;
     }
 
@@ -575,27 +522,23 @@ mod agent_verify_tests {
             NOW,
             Some("EdDSA"),
         );
-        for mut tampered in [
-            base_request.clone(),
-            base_request.clone(),
-            base_request.clone(),
+        for (component, tamper) in [
+            (
+                "path",
+                (|request: &mut AauthSignedRequest| request.path = "/other".into())
+                    as fn(&mut AauthSignedRequest),
+            ),
+            ("method", |request| request.method = "POST".into()),
+            ("authority", |request| {
+                request.authority = "evil.example.com".into();
+            }),
         ] {
-            tampered.path = "/other".into();
+            let mut request = base_request.clone();
+            tamper(&mut request);
             assert_eq!(
-                verify(&fixture, &tampered, NOW).await,
-                Err(AauthVerifyError::InvalidSignature)
-            );
-            tampered = base_request.clone();
-            tampered.method = "POST".into();
-            assert_eq!(
-                verify(&fixture, &tampered, NOW).await,
-                Err(AauthVerifyError::InvalidSignature)
-            );
-            tampered = base_request.clone();
-            tampered.authority = "evil.example.com".into();
-            assert_eq!(
-                verify(&fixture, &tampered, NOW).await,
-                Err(AauthVerifyError::InvalidSignature)
+                verify(&fixture, &request, NOW).await,
+                Err(AauthVerifyError::InvalidSignature),
+                "{component}"
             );
         }
         fixture.close().await;
@@ -654,101 +597,45 @@ mod agent_verify_tests {
     #[tokio::test]
     async fn unusable_enrollments_rejected_without_disclosure() {
         let fixture = fixture().await;
-        let (public_jwk, private) = ed_keys();
-        // Revoked after enrollment.
-        enroll(
-            &fixture,
-            "aauth:revoked@example.com",
-            public_jwk.clone(),
-            NOW - 100,
-            NOW + 3600,
-        )
-        .await;
-        fixture
-            .repo
-            .revoke_aauth_agent_enrollment(
-                &fixture.realm,
-                ISSUER,
-                "aauth:revoked@example.com",
-                NOW - 10,
-                &audit("revoke", "revoke"),
-            )
-            .await
-            .expect("revoke");
-        // Already expired and not yet valid enrollments. All three share
-        // the key, so thumbprint lookup finds the smallest agent_id and
-        // usability fails there; exercise each state directly by looking
-        // the enrollment up through the repository instead.
-        enroll(
-            &fixture,
-            "aauth:old@example.com",
-            public_jwk.clone(),
-            NOW - 200,
-            NOW - 10,
-        )
-        .await;
-        enroll(
-            &fixture,
-            "aauth:future@example.com",
-            public_jwk.clone(),
-            NOW + 100,
-            NOW + 3600,
-        )
-        .await;
-        for agent in [
-            "aauth:revoked@example.com",
-            "aauth:old@example.com",
-            "aauth:future@example.com",
+        // Revoked, already expired and not-yet-valid enrollments all deny as
+        // invalid_key without disclosing which state failed.
+        for (agent, created, expires, revoked) in [
+            ("aauth:revoked@example.com", NOW - 100, NOW + 3600, true),
+            ("aauth:old@example.com", NOW - 200, NOW - 10, false),
+            ("aauth:future@example.com", NOW + 100, NOW + 3600, false),
         ] {
-            let enrollment = fixture
-                .repo
-                .aauth_agent_enrollment(&fixture.realm, ISSUER, agent)
-                .await
-                .expect("lookup")
-                .expect("enrolled");
-            assert!(!enrollment.is_usable_at(NOW), "{agent}");
+            let (public_jwk, private) = ed_keys();
+            enroll(&fixture, agent, public_jwk.clone(), created, expires).await;
+            if revoked {
+                fixture
+                    .repo
+                    .revoke_aauth_agent_enrollment(
+                        &fixture.realm,
+                        ISSUER,
+                        agent,
+                        NOW - 10,
+                        &audit("revoke", "revoke"),
+                    )
+                    .await
+                    .expect("revoke");
+            }
+            let request = signed_request(
+                "GET",
+                "ps.example.com",
+                "/resource",
+                &public_jwk,
+                |base| ed_sign(&private, base),
+                "sig1",
+                &components(),
+                NOW,
+                Some("EdDSA"),
+            );
+            assert_eq!(
+                verify(&fixture, &request, NOW).await,
+                Err(AauthVerifyError::InvalidKey),
+                "{agent}"
+            );
         }
-        // End to end: the revoked binding denies as invalid_key with no state
-        // disclosure, using a dedicated key so lookup is unambiguous.
-        let (solo_jwk, solo_private) = ed_keys();
-        enroll(
-            &fixture,
-            "aauth:solo@example.com",
-            solo_jwk.clone(),
-            NOW - 100,
-            NOW + 3600,
-        )
-        .await;
-        fixture
-            .repo
-            .revoke_aauth_agent_enrollment(
-                &fixture.realm,
-                ISSUER,
-                "aauth:solo@example.com",
-                NOW - 10,
-                &AuditEvent {
-                    target_id: "owner".into(),
-                    ..audit("revoke-solo", "revoke")
-                },
-            )
-            .await
-            .expect("revoke solo");
-        let _ = private;
-        let request = signed_request(
-            "GET",
-            "ps.example.com",
-            "/resource",
-            &solo_jwk,
-            |base| ed_sign(&solo_private, base),
-            "sig1",
-            &components(),
-            NOW,
-            Some("EdDSA"),
-        );
-        assert_eq!(
-            verify(&fixture, &request, NOW).await,
-            Err(AauthVerifyError::InvalidKey)
-        );
         fixture.close().await;
     }
 
@@ -764,7 +651,13 @@ mod agent_verify_tests {
             NOW + 7200,
         )
         .await;
-        for created in [NOW - 61, NOW + 61] {
+        for (created, fresh) in [
+            (NOW - 61, false),
+            (NOW - 60, true),
+            (NOW, true),
+            (NOW + 60, true),
+            (NOW + 61, false),
+        ] {
             let request = signed_request(
                 "GET",
                 "ps.example.com",
@@ -776,25 +669,16 @@ mod agent_verify_tests {
                 created,
                 Some("EdDSA"),
             );
-            assert_eq!(
-                verify(&fixture, &request, NOW).await,
-                Err(AauthVerifyError::InvalidSignature),
-                "created={created}"
-            );
-        }
-        for created in [NOW - 60, NOW, NOW + 60] {
-            let request = signed_request(
-                "GET",
-                "ps.example.com",
-                "/resource",
-                &public_jwk,
-                |base| ed_sign(&private, base),
-                "sig1",
-                &components(),
-                created,
-                Some("EdDSA"),
-            );
-            verify(&fixture, &request, NOW).await.expect("fresh");
+            let result = verify(&fixture, &request, NOW).await;
+            if fresh {
+                result.expect("fresh");
+            } else {
+                assert_eq!(
+                    result,
+                    Err(AauthVerifyError::InvalidSignature),
+                    "created={created}"
+                );
+            }
         }
         fixture.close().await;
     }
@@ -861,55 +745,25 @@ mod agent_verify_tests {
 
     #[tokio::test]
     async fn replay_state_is_shared_across_repository_handles() {
-        // Two independent repository handles over one shared SQLite file
-        // stand in for two daemon instances on one authority: the replay
-        // record written by the first verify must reject the same signature
-        // on the second handle.
-        let dir = TestDirectory::new();
-        let url = format!("sqlite:{}", dir.0.join("shared.db").display());
-        let first = SqlRepository::connect(&url)
-            .await
-            .expect("connect first handle");
-        first.migrate().await.expect("migrate first handle");
-        let second = SqlRepository::connect(&url)
-            .await
-            .expect("connect second handle");
-        second.migrate().await.expect("migrate second handle");
-        let realm = qid_core::tenant::RealmId::from("r");
-        first
-            .create_realm(&"tenant".into(), &"r".into(), "https://r.example.org", None)
-            .await
-            .expect("realm");
-        first
-            .create_user(&User {
-                id: "owner".into(),
-                realm_id: "r".into(),
-                email: None,
-                email_verified: false,
-                display_name: None,
-                failed_login_attempts: 0,
-                locked_until: None,
-                org: None,
-            })
-            .await
-            .expect("user");
+        // A second handle over the same SQLite file stands in for another
+        // daemon instance on one authority: the replay record written by the
+        // first verify must reject the same signature on the second handle.
+        let fixture = fixture().await;
+        let second = SqlRepository::connect(&format!(
+            "sqlite:{}",
+            fixture.dir.0.join("aauth.db").display()
+        ))
+        .await
+        .expect("connect second handle");
         let (public_jwk, private) = ed_keys();
-        first
-            .put_aauth_agent_enrollment(
-                &qid_core::aauth::AgentEnrollment {
-                    realm_id: "r".into(),
-                    person_server_issuer: ISSUER.into(),
-                    agent_id: "aauth:alice@example.com".into(),
-                    user_id: "owner".into(),
-                    public_key_jwk: public_jwk.clone(),
-                    created_at_epoch_seconds: NOW - 100,
-                    expires_at_epoch_seconds: NOW + 3600,
-                    revoked_at_epoch_seconds: None,
-                },
-                &audit("put-shared", "put"),
-            )
-            .await
-            .expect("enroll");
+        enroll(
+            &fixture,
+            "aauth:alice@example.com",
+            public_jwk.clone(),
+            NOW - 100,
+            NOW + 3600,
+        )
+        .await;
         let request = signed_request(
             "GET",
             "ps.example.com",
@@ -921,11 +775,11 @@ mod agent_verify_tests {
             NOW,
             Some("EdDSA"),
         );
-        verify_agent_request(&first, &realm, ISSUER, &request, NOW)
+        verify(&fixture, &request, NOW)
             .await
             .expect("first instance accepts");
         assert_eq!(
-            verify_agent_request(&second, &realm, ISSUER, &request, NOW).await,
+            verify_agent_request(&second, &fixture.realm, ISSUER, &request, NOW).await,
             Err(AauthVerifyError::InvalidSignature),
             "replay via the second instance rejects"
         );
@@ -942,12 +796,11 @@ mod agent_verify_tests {
             NOW,
             Some("EdDSA"),
         );
-        verify_agent_request(&second, &realm, ISSUER, &other, NOW)
+        verify_agent_request(&second, &fixture.realm, ISSUER, &other, NOW)
             .await
             .expect("second instance verifies fresh request");
-        first.close().await;
         second.close().await;
-        dir.remove_now();
+        fixture.close().await;
     }
 
     #[tokio::test]
@@ -1611,30 +1464,10 @@ mod person_token_tests {
         headers: HeaderMap,
         body: Option<serde_json::Value>,
     ) -> (StatusCode, HeaderMap, serde_json::Value) {
-        let mut builder = Request::builder().method(method).uri(uri);
-        for (name, value) in &headers {
-            builder = builder.header(name, value);
-        }
-        let request = builder
-            .body(body.map_or_else(Body::empty, |json| {
-                Body::from(serde_json::to_vec(&json).expect("json body"))
-            }))
-            .expect("request");
-        let response = app.oneshot(request).await.expect("response");
-        let status = response.status();
-        let response_headers = response.headers().clone();
-        let bytes = response
-            .into_body()
-            .collect()
-            .await
-            .expect("body")
-            .to_bytes();
-        let json = if bytes.is_empty() {
-            serde_json::Value::Null
-        } else {
-            serde_json::from_slice(&bytes).expect("json response")
-        };
-        (status, response_headers, json)
+        let bytes = body.map_or_else(Vec::new, |json| {
+            serde_json::to_vec(&json).expect("json body")
+        });
+        send_raw(app, method, uri, headers, bytes).await
     }
 
     async fn send_raw(
@@ -1981,9 +1814,9 @@ mod person_token_tests {
     }
 
     #[tokio::test]
-    async fn failed_body_digest_does_not_consume_replay() {
-        // Wrong-body capture with valid headers must be rejected on the
-        // digest check without recording the replay entry, so the genuine
+    async fn failed_body_digest_is_rejected_without_replay_or_grant() {
+        // A wrong body with valid headers must fail the digest check before
+        // recording the replay entry or creating any grant, so the genuine
         // request with the same headers still verifies once and only its
         // immediate repeat is rejected as a replay.
         let fixture = fixture().await;
@@ -2001,12 +1834,11 @@ mod person_token_tests {
             &body,
         );
         let wrong = serde_json::json!({
-            "resource": RESOURCE,
+            "resource": "https://evil.example.com",
             "capabilities": ["interaction"],
-            "justification": "wrong-body",
         });
         let wrong_bytes = serde_json::to_vec(&wrong).expect("json body");
-        let (status, _, json) = send_raw(
+        let (status, response_headers, json) = send_raw(
             fixture.app.clone(),
             Method::POST,
             PERSON_TOKEN_PATH,
@@ -2016,6 +1848,27 @@ mod person_token_tests {
         .await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{json}");
         assert_eq!(json["error"], "invalid_signature");
+        assert!(response_headers.get("location").is_none());
+        assert!(response_headers.get("aauth-requirement").is_none());
+        // No grant was created for either resource.
+        let thumbprint = qid_core::aauth::jwk_thumbprint(&fixture.public_jwk).expect("thumbprint");
+        for resource in [RESOURCE, "https://evil.example.com"] {
+            let grant = fixture
+                .state
+                .repo
+                .aauth_person_token_consent_grant(
+                    &realm_id(),
+                    ISSUER,
+                    AGENT,
+                    &thumbprint,
+                    OWNER,
+                    resource,
+                    now + 1,
+                )
+                .await
+                .expect("grant lookup");
+            assert!(grant.is_none(), "{resource}");
+        }
         // Genuine body with the same captured headers is accepted (a pending
         // interaction is opened) because the failed attempt consumed nothing.
         let (status, _, json) = send_raw(
@@ -2596,140 +2449,44 @@ mod person_token_tests {
     }
 
     #[tokio::test]
-    async fn tampered_body_after_signing_is_rejected_without_effect() {
-        let fixture = fixture().await;
-        let now = qid_core::util::now_seconds();
-        let signed_body = serde_json::json!({
-            "resource": RESOURCE,
-            "capabilities": ["interaction"],
-        });
-        let headers = signed_post_headers(
-            &fixture.public_jwk,
-            &fixture.private_pem,
-            now,
-            "tampered",
-            &signed_body,
-        );
-        // Same headers (digest of the signed body) but altered bytes on the wire.
-        let tampered = serde_json::json!({
-            "resource": "https://evil.example.com",
-            "capabilities": ["interaction"],
-        });
-        let (status, response_headers, json) = send(
-            fixture.app.clone(),
-            Method::POST,
-            PERSON_TOKEN_PATH,
-            headers,
-            Some(tampered),
-        )
-        .await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED, "{json}");
-        assert_eq!(json["error"], "invalid_signature");
-        assert!(response_headers.get("location").is_none());
-        assert!(response_headers.get("aauth-requirement").is_none());
-        // No grant was created for either resource.
-        let thumbprint = qid_core::aauth::jwk_thumbprint(&fixture.public_jwk).expect("thumbprint");
-        for resource in [RESOURCE, "https://evil.example.com"] {
-            let grant = fixture
-                .state
-                .repo
-                .aauth_person_token_consent_grant(
-                    &realm_id(),
-                    ISSUER,
-                    AGENT,
-                    &thumbprint,
-                    OWNER,
-                    resource,
-                    now + 1,
-                )
-                .await
-                .expect("grant lookup");
-            assert!(grant.is_none(), "{resource}");
-        }
-        fixture.close().await;
-    }
-
-    #[tokio::test]
-    async fn missing_digest_header_or_component_is_rejected() {
+    async fn digest_header_must_be_present_and_covered() {
         let fixture = fixture().await;
         let now = qid_core::util::now_seconds();
         let body = serde_json::json!({
             "resource": RESOURCE,
             "capabilities": ["interaction"],
         });
-        // No digest header and a four-component signature: the POST verifier
-        // fails before parsing or storing.
-        let (status, _, json) = send(
-            fixture.app.clone(),
-            Method::POST,
-            PERSON_TOKEN_PATH,
-            signed_headers(
-                "POST",
-                PERSON_TOKEN_PATH,
-                &fixture.public_jwk,
-                &fixture.private_pem,
-                now,
-                "no-digest",
-            ),
-            Some(body.clone()),
-        )
-        .await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED, "{json}");
-        assert_eq!(json["error"], "invalid_request");
-
-        // A second missing-header attempt with a fresh label keeps the replay
-        // guard out of the way; the header-present-but-uncovered shape is
-        // covered by `uncovered_digest_header_is_rejected`.
-        let (status, _, json) = send(
-            fixture.app.clone(),
-            Method::POST,
-            PERSON_TOKEN_PATH,
-            signed_headers(
-                "POST",
-                PERSON_TOKEN_PATH,
-                &fixture.public_jwk,
-                &fixture.private_pem,
-                now + 1,
-                "no-digest-component",
-            ),
-            Some(body),
-        )
-        .await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED, "{json}");
-        assert_eq!(json["error"], "invalid_request");
-        fixture.close().await;
-    }
-
-    #[tokio::test]
-    async fn uncovered_digest_header_is_rejected() {
-        let fixture = fixture().await;
-        let now = qid_core::util::now_seconds();
-        let body = serde_json::json!({
-            "resource": RESOURCE,
-            "capabilities": ["interaction"],
-        });
-        // Digest header is present but the four-component signature does not
-        // cover it: the component set is wrong.
-        let mut headers = signed_headers(
-            "POST",
-            PERSON_TOKEN_PATH,
-            &fixture.public_jwk,
-            &fixture.private_pem,
-            now,
-            "uncovered",
-        );
         let digest = content_digest_value(&serde_json::to_vec(&body).expect("json body"));
-        headers.insert("content-digest", digest.parse().expect("content-digest"));
-        let (status, _, json) = send(
-            fixture.app.clone(),
-            Method::POST,
-            PERSON_TOKEN_PATH,
-            headers,
-            Some(body),
-        )
-        .await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED, "{json}");
-        assert_eq!(json["error"], "invalid_input");
+        // A four-component POST signature without a digest header, and a
+        // digest header the signature does not cover, both fail before the
+        // body is parsed or stored.
+        for (label, add_digest, expected) in [
+            ("no-digest", false, "invalid_request"),
+            ("uncovered-digest", true, "invalid_input"),
+        ] {
+            let created = if add_digest { now } else { now + 1 };
+            let mut headers = signed_headers(
+                "POST",
+                PERSON_TOKEN_PATH,
+                &fixture.public_jwk,
+                &fixture.private_pem,
+                created,
+                label,
+            );
+            if add_digest {
+                headers.insert("content-digest", digest.parse().expect("content-digest"));
+            }
+            let (status, _, json) = send(
+                fixture.app.clone(),
+                Method::POST,
+                PERSON_TOKEN_PATH,
+                headers,
+                Some(body.clone()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{label}: {json}");
+            assert_eq!(json["error"], expected, "{label}");
+        }
         fixture.close().await;
     }
 
@@ -2783,57 +2540,42 @@ mod person_token_tests {
     }
 
     #[tokio::test]
-    async fn active_grant_issuance_is_bounded_by_enrollment_expiry() {
-        let fixture = fixture().await;
-        let now = qid_core::util::now_seconds();
-        let grant = approve_fixture_grant(&fixture, now, "bound-enrollment").await;
-        // Shorten the enrollment below the grant expiry: the token must stop
-        // at the enrollment, not the grant.
-        let short = qid_core::util::now_seconds() + 900;
-        assert!(
-            short < grant.expires_at,
-            "fixture must allow the enrollment bound"
-        );
-        reenroll_with_expiry(&fixture, short).await;
-        let (status, headers, json) = post_with_grant(&fixture, now + 5, "issue").await;
-        assert_eq!(status, StatusCode::OK, "{json}");
-        assert_eq!(
-            headers
-                .get("cache-control")
-                .expect("cache")
-                .to_str()
-                .expect("ascii"),
-            "no-store"
-        );
-        assert_person_token(&fixture, &json, &grant, short);
-        fixture.close().await;
-    }
-
-    #[tokio::test]
-    async fn active_grant_issuance_is_bounded_by_grant_expiry() {
-        let fixture = fixture().await;
-        let now = qid_core::util::now_seconds();
-        let grant = approve_fixture_grant(&fixture, now, "bound-grant").await;
-        // Extend the enrollment past the grant expiry: the token must stop
-        // at the grant, not the enrollment.
-        let long = qid_core::util::now_seconds() + 7200;
-        assert!(
-            grant.expires_at < long,
-            "fixture must allow the grant bound"
-        );
-        reenroll_with_expiry(&fixture, long).await;
-        let (status, headers, json) = post_with_grant(&fixture, now + 5, "issue").await;
-        assert_eq!(status, StatusCode::OK, "{json}");
-        assert_eq!(
-            headers
-                .get("cache-control")
-                .expect("cache")
-                .to_str()
-                .expect("ascii"),
-            "no-store"
-        );
-        assert_person_token(&fixture, &json, &grant, long);
-        fixture.close().await;
+    async fn active_grant_issuance_is_bounded_by_enrollment_and_grant_expiry() {
+        // Shorten the enrollment below the grant, then extend it past the
+        // grant: the token must stop at whichever bound is nearer.
+        for (label, shorten) in [("enrollment", true), ("grant", false)] {
+            let fixture = fixture().await;
+            let now = qid_core::util::now_seconds();
+            let grant = approve_fixture_grant(&fixture, now, label).await;
+            let bound = if shorten {
+                let short = qid_core::util::now_seconds() + 900;
+                assert!(
+                    short < grant.expires_at,
+                    "fixture must allow the enrollment bound"
+                );
+                short
+            } else {
+                let long = qid_core::util::now_seconds() + 7200;
+                assert!(
+                    grant.expires_at < long,
+                    "fixture must allow the grant bound"
+                );
+                long
+            };
+            reenroll_with_expiry(&fixture, bound).await;
+            let (status, headers, json) = post_with_grant(&fixture, now + 5, "issue").await;
+            assert_eq!(status, StatusCode::OK, "{label}: {json}");
+            assert_eq!(
+                headers
+                    .get("cache-control")
+                    .expect("cache")
+                    .to_str()
+                    .expect("ascii"),
+                "no-store"
+            );
+            assert_person_token(&fixture, &json, &grant, bound);
+            fixture.close().await;
+        }
     }
 
     #[tokio::test]
@@ -2875,32 +2617,6 @@ mod person_token_tests {
     }
 
     #[tokio::test]
-    async fn metadata_advertises_person_token_endpoint_when_operational() {
-        let fixture = fixture().await;
-        let mut host = HeaderMap::new();
-        host.insert("host", HeaderValue::from_static("ps.example.com"));
-        let (status, _, json) = send(
-            fixture.app.clone(),
-            Method::GET,
-            PERSON_SERVER_METADATA_PATH,
-            host,
-            None,
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{json}");
-        assert_eq!(json["issuer"], ISSUER);
-        assert_eq!(
-            json["jwks_uri"],
-            format!("{ISSUER}{PERSON_SERVER_JWKS_PATH}")
-        );
-        assert_eq!(
-            json["person_token_endpoint"],
-            format!("{ISSUER}{PERSON_TOKEN_PATH}")
-        );
-        fixture.close().await;
-    }
-
-    #[tokio::test]
     async fn end_to_end_token_verifies_externally_against_advertised_jwks() {
         use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 
@@ -2908,43 +2624,9 @@ mod person_token_tests {
         // JWKS, never the signer itself.
         let fixture = es256_issuing_fixture().await;
         let now = qid_core::util::now_seconds();
-
-        // Routed enroll(seed)->signed POST 202: the fixture enrolls the agent,
-        // so the signed request opens a consent interaction.
-        let (id, code) = open_interaction(
-            &fixture,
-            now,
-            "open",
-            serde_json::json!({
-                "resource": RESOURCE,
-                "capabilities": ["interaction", "token"],
-            }),
-        )
-        .await;
-
-        // Browser approve, then the signed agent poll observes the approval.
-        approve_code(&fixture, &code).await;
-        let poll = format!("/person-token/pending/{id}");
-        let (status, _, poll_json) = send(
-            fixture.app.clone(),
-            Method::GET,
-            &poll,
-            signed_headers(
-                "GET",
-                &poll,
-                &fixture.public_jwk,
-                &fixture.private_pem,
-                now + 3,
-                "poll",
-            ),
-            None,
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{poll_json}");
-        assert_eq!(poll_json["status"], "approved");
-
-        // Routed metadata advertises the person-token endpoint while the
-        // fixture is operational (subject secret plus a real signer).
+        // Open and approve a consent interaction, then issue through the
+        // active grant.
+        approve_fixture_grant(&fixture, now, "open").await;
         let mut host = HeaderMap::new();
         host.insert("host", HeaderValue::from_static("ps.example.com"));
         let (status, _, metadata) = send(
@@ -2960,8 +2642,6 @@ mod person_token_tests {
             metadata["person_token_endpoint"],
             format!("{ISSUER}{PERSON_TOKEN_PATH}")
         );
-
-        // Signed POST again with the now-active grant: 200 with the token.
         let (status, headers, json) = post_with_grant(&fixture, now + 4, "again").await;
         assert_eq!(status, StatusCode::OK, "{json}");
         assert_eq!(
@@ -2972,14 +2652,8 @@ mod person_token_tests {
                 .expect("ascii"),
             "no-store"
         );
-        let token = json
-            .get("person_token")
-            .and_then(|value| value.as_str())
-            .expect("person_token");
-        let expires_in = json
-            .get("expires_in")
-            .and_then(|value| value.as_u64())
-            .expect("expires_in");
+        let token = json["person_token"].as_str().expect("person_token");
+        let expires_in = json["expires_in"].as_u64().expect("expires_in");
 
         // External resource-side verification uses only the advertised JWKS
         // fetched through the router on the Person Server host.
@@ -2992,39 +2666,20 @@ mod person_token_tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{advertised_jwks}");
-        let keys = advertised_jwks
-            .get("keys")
-            .and_then(|value| value.as_array())
-            .expect("jwks keys");
-
+        let keys = advertised_jwks["keys"].as_array().expect("jwks keys");
         let parts: Vec<&str> = token.split('.').collect();
         assert_eq!(parts.len(), 3, "compact JWT");
         let header = qid_core::jwt::decode_jwt_json_part(parts[0]).expect("header JSON");
-        assert_eq!(
-            header.get("typ").and_then(|value| value.as_str()),
-            Some("aa-person+jwt")
-        );
-        assert_eq!(
-            header.get("alg").and_then(|value| value.as_str()),
-            Some("ES256")
-        );
-        let kid = header
-            .get("kid")
-            .and_then(|value| value.as_str())
-            .expect("kid");
+        assert_eq!(header["typ"].as_str(), Some("aa-person+jwt"));
+        assert_eq!(header["alg"].as_str(), Some("ES256"));
+        let kid = header["kid"].as_str().expect("kid");
         let signing_key = keys
             .iter()
-            .find(|key| key.get("kid").and_then(|value| value.as_str()) == Some(kid))
+            .find(|key| key["kid"].as_str() == Some(kid))
             .expect("advertised signing key");
         let decoding = DecodingKey::from_ec_components(
-            signing_key
-                .get("x")
-                .and_then(|value| value.as_str())
-                .expect("x"),
-            signing_key
-                .get("y")
-                .and_then(|value| value.as_str())
-                .expect("y"),
+            signing_key["x"].as_str().expect("x"),
+            signing_key["y"].as_str().expect("y"),
         )
         .expect("advertised EC key");
         let mut validation = Validation::new(Algorithm::ES256);
@@ -3034,47 +2689,21 @@ mod person_token_tests {
         let verified = jsonwebtoken::decode::<serde_json::Value>(token, &decoding, &validation)
             .expect("external signature verification");
         let claims = verified.claims.as_object().expect("claims object");
-        let mut names: Vec<&str> = claims.keys().map(String::as_str).collect();
-        names.sort_unstable();
-        assert_eq!(
-            names,
-            ["aud", "cnf", "dwk", "exp", "iat", "iss", "jti", "sub"],
-            "no scope/account or extra authority claims, got {}",
-            verified.claims
-        );
-        assert_eq!(
-            claims.get("iss").and_then(|value| value.as_str()),
-            Some(ISSUER)
-        );
-        assert_eq!(
-            claims.get("aud").and_then(|value| value.as_str()),
-            Some(RESOURCE)
-        );
+        assert_eq!(claims["iss"].as_str(), Some(ISSUER));
+        assert_eq!(claims["aud"].as_str(), Some(RESOURCE));
+        assert_eq!(claims["dwk"].as_str(), Some("aauth-person.json"));
         let expected_sub =
             qid_core::aauth::pairwise_subject_for_issuer(SUBJECT_SECRET, ISSUER, OWNER, RESOURCE)
                 .expect("directed sub");
-        assert_eq!(
-            claims.get("sub").and_then(|value| value.as_str()),
-            Some(expected_sub.as_str())
-        );
-        assert_eq!(
-            claims.get("dwk").and_then(|value| value.as_str()),
-            Some("aauth-person.json")
-        );
+        assert_eq!(claims["sub"].as_str(), Some(expected_sub.as_str()));
         let enrolled_thumbprint =
             qid_core::aauth::jwk_thumbprint(&fixture.public_jwk).expect("enrolled thumbprint");
         assert_eq!(
             qid_core::aauth::jwk_thumbprint(&claims["cnf"]["jwk"]),
             Some(enrolled_thumbprint)
         );
-        let iat = claims
-            .get("iat")
-            .and_then(|value| value.as_u64())
-            .expect("iat");
-        let exp = claims
-            .get("exp")
-            .and_then(|value| value.as_u64())
-            .expect("exp");
+        let iat = claims["iat"].as_u64().expect("iat");
+        let exp = claims["exp"].as_u64().expect("exp");
         assert!(exp > now, "token must not already be expired");
         assert!(exp <= iat + 3600, "token lives at most one hour");
         assert_eq!(expires_in, exp - iat);

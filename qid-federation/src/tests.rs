@@ -765,35 +765,28 @@ fn metadata_policy_validates_redirect_uris_and_allowed_hosts() {
 }
 
 #[test]
-fn signed_trust_chain_verifies_each_statement_with_bound_superior_jwks() {
+fn signed_trust_chain_validation_cases() {
     let (leaf_signer, leaf_jwks) = es256_issuer("leaf-key");
     let (intermediate_signer, intermediate_jwks) = es256_issuer("intermediate-key");
     let (anchor_signer, anchor_jwks) = es256_issuer("anchor-key");
     let (attacker_signer, attacker_jwks) = es256_issuer("attacker-key");
     let now = util::now_seconds();
-    // Standard full chain: the self-signed leaf EC, the intermediate's
-    // subordinate statement about the leaf, the anchor's subordinate
-    // statement about the intermediate, and the self-signed anchor EC.
-    // Each statement carries its SUBJECT's keys: the leaf EC and the
-    // intermediate's statement about the leaf both embed the leaf keys, the
-    // anchor's statement about the intermediate embeds the intermediate
-    // keys, and the anchor EC embeds the anchor keys.
+
+    // Full chain: the self-signed leaf EC, the intermediate's subordinate
+    // statement about the leaf, the anchor's subordinate statement about the
+    // intermediate, and the self-signed anchor EC. Each statement carries its
+    // SUBJECT's keys: the leaf EC and the intermediate's statement about the
+    // leaf embed the leaf keys, the anchor's statement about the intermediate
+    // embeds the intermediate keys, and the anchor EC embeds the anchor keys.
     let mut leaf = leaf_ec();
     let mut about_leaf = intermediate_statement_about_leaf();
-    let mut about_intermediate = anchor_statement_about_intermediate();
     let mut anchor = anchor_ec();
-    for statement in [
-        &mut leaf,
-        &mut about_leaf,
-        &mut about_intermediate,
-        &mut anchor,
-    ] {
+    for statement in [&mut leaf, &mut about_leaf, &mut anchor] {
         statement.iat = now;
         statement.exp = now + 3600;
     }
     leaf.jwks = Some(leaf_jwks.clone());
-    about_leaf.jwks = Some(leaf_jwks);
-    about_intermediate.jwks = Some(intermediate_jwks.clone());
+    about_leaf.jwks = Some(leaf_jwks.clone());
     anchor.jwks = Some(anchor_jwks.clone());
     // The leaf mark is issued by the anchor; mint its JWT with the anchor key
     // so it verifies against the anchor issuer statement's bound JWKS.
@@ -805,143 +798,66 @@ fn signed_trust_chain_verifies_each_statement_with_bound_superior_jwks() {
         now,
         Some(now + 3600),
     );
-    // The leaf EC is self-signed; each subordinate statement is signed by
-    // its issuer (the superior about which the next statement speaks).
-    let signed_chain = vec![
-        sign_entity_statement(&leaf_signer, &leaf).unwrap(),
-        sign_entity_statement(&intermediate_signer, &about_leaf).unwrap(),
-        sign_entity_statement(&anchor_signer, &about_intermediate).unwrap(),
-        sign_entity_statement(&anchor_signer, &anchor).unwrap(),
-    ];
-    let anchors = vec![TrustAnchor {
-        jwks: Some(anchor_jwks.clone()),
-        required_trust_marks: vec!["https://trust.example/marks/verified".to_string()],
-        allowed_redirect_hosts: vec!["rp.example".to_string()],
-        ..trust_anchor()
-    }];
-
-    let validation =
-        validate_signed_trust_chain("https://rp.example", &signed_chain, &anchors, now, 5).unwrap();
-    assert_eq!(validation.trust_anchor, "https://anchor.example");
-    assert!(validation.automatic_client_trust);
-
-    // A statement without a `jwks` binding leaves the statement below it
-    // unverifiable: the anchor's statement about the intermediate carries
-    // the intermediate keys that verify the intermediate's statement about
-    // the leaf, and no caller-supplied keys can fill the gap.
-    let mut unbound = about_intermediate.clone();
-    unbound.jwks = None;
-    let unbound_chain = vec![
-        sign_entity_statement(&leaf_signer, &leaf).unwrap(),
-        sign_entity_statement(&intermediate_signer, &about_leaf).unwrap(),
-        sign_entity_statement(&anchor_signer, &unbound).unwrap(),
-        sign_entity_statement(&anchor_signer, &anchor).unwrap(),
-    ];
-    let err = validate_signed_trust_chain("https://rp.example", &unbound_chain, &anchors, now, 5)
-        .unwrap_err();
-    assert_eq!(federation_error_code(&err), "entity_statement_missing_jwks");
-
-    // An attacker re-signs the intermediate's statement about the leaf with
-    // their own key while keeping `iss` as the intermediate. The attacker
-    // key is bound nowhere — there is no caller key input anymore — so
-    // verification fails closed even though the attacker key itself is
-    // well-formed.
-    let attacker_chain = vec![
-        sign_entity_statement(&leaf_signer, &leaf).unwrap(),
-        sign_entity_statement(&attacker_signer, &about_leaf).unwrap(),
-        sign_entity_statement(&anchor_signer, &about_intermediate).unwrap(),
-        sign_entity_statement(&anchor_signer, &anchor).unwrap(),
-    ];
-    let err = validate_signed_trust_chain("https://rp.example", &attacker_chain, &anchors, now, 5)
-        .unwrap_err();
-    assert_eq!(
-        federation_error_code(&err),
-        "signed_entity_statement_invalid"
-    );
-
-    // A leaf EC signed by a foreign key fails the same way: the leaf is
-    // verified with the superior-bound subject keys, so a signature from
-    // any other key is rejected.
-    let foreign_leaf_chain = vec![
-        sign_entity_statement(&attacker_signer, &leaf).unwrap(),
-        sign_entity_statement(&intermediate_signer, &about_leaf).unwrap(),
-        sign_entity_statement(&anchor_signer, &about_intermediate).unwrap(),
-        sign_entity_statement(&anchor_signer, &anchor).unwrap(),
-    ];
-    let err =
-        validate_signed_trust_chain("https://rp.example", &foreign_leaf_chain, &anchors, now, 5)
-            .unwrap_err();
-    assert_eq!(
-        federation_error_code(&err),
-        "signed_entity_statement_invalid"
-    );
-
-    // A superior binding the WRONG keys for its subordinate fails the same way.
-    let mut wrong_binding = about_intermediate.clone();
-    wrong_binding.jwks = Some(attacker_jwks);
-    let wrong_chain = vec![
-        sign_entity_statement(&leaf_signer, &leaf).unwrap(),
-        sign_entity_statement(&intermediate_signer, &about_leaf).unwrap(),
-        sign_entity_statement(&anchor_signer, &wrong_binding).unwrap(),
-        sign_entity_statement(&anchor_signer, &anchor).unwrap(),
-    ];
-    let err = validate_signed_trust_chain("https://rp.example", &wrong_chain, &anchors, now, 5)
-        .unwrap_err();
-    assert_eq!(
-        federation_error_code(&err),
-        "signed_entity_statement_invalid"
-    );
-}
-
-#[test]
-fn signed_trust_chain_rejects_forged_leaf_ec_with_self_claimed_jwks() {
-    let (leaf_signer, leaf_jwks) = es256_issuer("direct-leaf-key");
-    let (anchor_signer, anchor_jwks) = es256_issuer("direct-anchor-key");
-    let (attacker_signer, attacker_jwks) = es256_issuer("direct-attacker-key");
-    let now = util::now_seconds();
-    let sign = |signer: &LocalSigner, statement: &EntityStatement| -> String {
-        match sign_entity_statement(signer, statement) {
-            Ok(token) => token,
-            Err(err) => panic!("test statement must sign: {err:?}"),
-        }
+    let policy_anchors = || {
+        vec![TrustAnchor {
+            jwks: Some(anchor_jwks.clone()),
+            required_trust_marks: vec!["https://trust.example/marks/verified".to_string()],
+            allowed_redirect_hosts: vec!["rp.example".to_string()],
+            ..trust_anchor()
+        }]
     };
-    // Legitimate direct chain: leaf EC under the anchor. Each statement
-    // carries its subject's keys, so the leaf EC `jwks` equals the
-    // superior-bound keys in the anchor's statement about the leaf.
-    let mut leaf = leaf_ec_under_anchor();
-    let mut about_leaf = anchor_statement_about_leaf();
-    let mut anchor = anchor_ec();
-    for statement in [&mut leaf, &mut about_leaf, &mut anchor] {
+    let full_chain = |leaf_signer: &LocalSigner,
+                      about_leaf_signer: &LocalSigner,
+                      intermediate_jwks: Option<&serde_json::Value>| {
+        let mut about_intermediate = anchor_statement_about_intermediate();
+        about_intermediate.iat = now;
+        about_intermediate.exp = now + 3600;
+        about_intermediate.jwks = intermediate_jwks.cloned();
+        vec![
+            sign_entity_statement(leaf_signer, &leaf).unwrap(),
+            sign_entity_statement(about_leaf_signer, &about_leaf).unwrap(),
+            sign_entity_statement(&anchor_signer, &about_intermediate).unwrap(),
+            sign_entity_statement(&anchor_signer, &anchor).unwrap(),
+        ]
+    };
+
+    // Direct chain: the leaf EC directly under the anchor, each statement
+    // again carrying its subject's keys.
+    let mut legitimate_leaf = leaf_ec_under_anchor();
+    let mut about_leaf_direct = anchor_statement_about_leaf();
+    let mut direct_anchor = anchor_ec();
+    for statement in [
+        &mut legitimate_leaf,
+        &mut about_leaf_direct,
+        &mut direct_anchor,
+    ] {
         statement.iat = now;
         statement.exp = now + 3600;
         statement.trust_marks.clear();
     }
-    leaf.jwks = Some(leaf_jwks.clone());
-    about_leaf.jwks = Some(leaf_jwks.clone());
-    anchor.jwks = Some(anchor_jwks.clone());
-    let legitimate_chain = vec![
-        sign(&leaf_signer, &leaf),
-        sign(&anchor_signer, &about_leaf),
-        sign(&anchor_signer, &anchor),
-    ];
-    let anchors = vec![TrustAnchor {
-        jwks: Some(anchor_jwks.clone()),
-        allowed_redirect_hosts: vec!["rp.example".to_string()],
-        ..trust_anchor()
-    }];
-    match validate_signed_trust_chain("https://rp.example", &legitimate_chain, &anchors, now, 5) {
-        Ok(_) => {}
-        Err(err) => panic!("legitimate direct chain must validate: {err:?}"),
-    }
+    legitimate_leaf.jwks = Some(leaf_jwks.clone());
+    about_leaf_direct.jwks = Some(leaf_jwks.clone());
+    direct_anchor.jwks = Some(anchor_jwks.clone());
+    let direct_anchors = || {
+        vec![TrustAnchor {
+            jwks: Some(anchor_jwks.clone()),
+            allowed_redirect_hosts: vec!["rp.example".to_string()],
+            ..trust_anchor()
+        }]
+    };
+    let direct_chain = |leaf_signer: &LocalSigner, leaf: &EntityStatement| {
+        vec![
+            sign_entity_statement(leaf_signer, leaf).unwrap(),
+            sign_entity_statement(&anchor_signer, &about_leaf_direct).unwrap(),
+            sign_entity_statement(&anchor_signer, &direct_anchor).unwrap(),
+        ]
+    };
     // Forged leaf EC: self-issued (`iss == sub` == leaf) but signed by the
-    // attacker with attacker `jwks` and different metadata. The authentic
-    // superior statement about the leaf still binds the legitimate leaf
-    // keys, so verification with those superior-bound keys must fail.
-    let mut forged_leaf = leaf_ec_under_anchor();
-    forged_leaf.iat = now;
-    forged_leaf.exp = now + 3600;
-    forged_leaf.trust_marks.clear();
-    forged_leaf.jwks = Some(attacker_jwks);
+    // attacker with self-claimed attacker `jwks` and different metadata. The
+    // authentic superior statement about the leaf still binds the legitimate
+    // leaf keys, so verification with those superior-bound keys must fail.
+    let mut forged_leaf = legitimate_leaf.clone();
+    forged_leaf.jwks = Some(attacker_jwks.clone());
     forged_leaf.metadata = Some(FederationMetadata {
         openid_provider: None,
         openid_relying_party: Some(OpenIdRelyingPartyMetadata {
@@ -950,60 +866,66 @@ fn signed_trust_chain_rejects_forged_leaf_ec_with_self_claimed_jwks() {
             grant_types: Some(vec!["authorization_code".to_string()]),
         }),
     });
-    let forged_chain = vec![
-        sign(&attacker_signer, &forged_leaf),
-        sign(&anchor_signer, &about_leaf),
-        sign(&anchor_signer, &anchor),
+
+    // Single anchor EC for the anchor-key and algorithm policy cases.
+    let hs256_signer = LocalSigner::from_secret("hs-key", b"federation-hs256-secret");
+    let anchor_ec_token = |signer: &LocalSigner, jwks: Option<serde_json::Value>| {
+        let mut anchor = anchor_ec();
+        anchor.iat = now;
+        anchor.exp = now + 3600;
+        anchor.jwks = jwks;
+        sign_entity_statement(signer, &anchor).unwrap()
+    };
+
+    // Every case validates one chain and asserts the same outcome shape: a
+    // successful validation reports the anchor and automatic client trust,
+    // a rejection reports its federation error code (and, where meaningful,
+    // a detail in the description).
+    #[rustfmt::skip]
+    let cases = [
+        ("valid full chain", "https://rp.example", full_chain(&leaf_signer, &intermediate_signer, Some(&intermediate_jwks)), policy_anchors(), None, None),
+        // A statement without a `jwks` binding leaves the statement below it unverifiable.
+        ("superior statement without jwks", "https://rp.example", full_chain(&leaf_signer, &intermediate_signer, None), policy_anchors(), Some("entity_statement_missing_jwks"), None),
+        // A re-signed subordinate statement fails against the keys its superior binds.
+        ("subordinate statement re-signed by attacker", "https://rp.example", full_chain(&leaf_signer, &attacker_signer, Some(&intermediate_jwks)), policy_anchors(), Some("signed_entity_statement_invalid"), None),
+        // A leaf EC signed by a foreign key fails against the superior-bound subject keys.
+        ("leaf EC signed by foreign key", "https://rp.example", full_chain(&attacker_signer, &intermediate_signer, Some(&intermediate_jwks)), policy_anchors(), Some("signed_entity_statement_invalid"), None),
+        // A superior binding the WRONG keys for its subordinate fails the same way.
+        ("superior statement binds wrong keys", "https://rp.example", full_chain(&leaf_signer, &intermediate_signer, Some(&attacker_jwks)), policy_anchors(), Some("signed_entity_statement_invalid"), None),
+        ("legitimate direct chain", "https://rp.example", direct_chain(&leaf_signer, &legitimate_leaf), direct_anchors(), None, None),
+        // Self-claimed leaf `jwks` never substitutes for the superior's binding.
+        ("forged leaf EC with self-claimed jwks", "https://rp.example", direct_chain(&attacker_signer, &forged_leaf), direct_anchors(), Some("signed_entity_statement_invalid"), None),
+        ("anchor without configured jwks", "https://anchor.example", vec![anchor_ec_token(&leaf_signer, Some(leaf_jwks.clone()))], vec![trust_anchor()], Some("trust_anchor_missing_jwks"), None),
+        ("hs256 entity statement", "https://anchor.example", vec![anchor_ec_token(&hs256_signer, None)], vec![TrustAnchor { jwks: Some(serde_json::json!({ "keys": [] })), ..trust_anchor() }], Some("signed_entity_statement_invalid"), Some("HMAC algs are rejected")),
     ];
-    let err =
-        match validate_signed_trust_chain("https://rp.example", &forged_chain, &anchors, now, 5) {
-            Ok(_) => panic!("forged leaf EC with self-claimed jwks must be rejected"),
-            Err(err) => err,
-        };
-    assert_eq!(
-        federation_error_code(&err),
-        "signed_entity_statement_invalid"
-    );
-}
-
-#[test]
-fn signed_trust_chain_rejects_anchor_without_configured_jwks() {
-    let (signer, jwks) = es256_issuer("fed-no-anchor-jwks");
-    let now = util::now_seconds();
-    let mut anchor = anchor_ec();
-    anchor.iat = now;
-    anchor.exp = now + 3600;
-    anchor.jwks = Some(jwks);
-    let token = sign_entity_statement(&signer, &anchor).unwrap();
-    let anchors = vec![trust_anchor()];
-    let err = validate_signed_trust_chain("https://anchor.example", &[token], &anchors, now, 5)
-        .unwrap_err();
-    assert_eq!(federation_error_code(&err), "trust_anchor_missing_jwks");
-}
-
-#[test]
-fn signed_trust_chain_rejects_hs256_entity_statements() {
-    let signer = LocalSigner::from_secret("hs-key", b"federation-hs256-secret");
-    let now = util::now_seconds();
-    let mut anchor = anchor_ec();
-    anchor.iat = now;
-    anchor.exp = now + 3600;
-    let token = sign_entity_statement(&signer, &anchor).unwrap();
-    let anchors = vec![TrustAnchor {
-        jwks: Some(serde_json::json!({ "keys": [] })),
-        ..trust_anchor()
-    }];
-    let err = validate_signed_trust_chain("https://anchor.example", &[token], &anchors, now, 5)
-        .unwrap_err();
-    assert_eq!(
-        federation_error_code(&err),
-        "signed_entity_statement_invalid"
-    );
-    assert!(
-        federation_error_description(&err).contains("HMAC algs are rejected"),
-        "HMAC rejection must name the inner policy: {}",
-        federation_error_description(&err)
-    );
+    for (name, subject, chain, anchors, expected, description) in cases {
+        match (
+            validate_signed_trust_chain(subject, &chain, &anchors, now, 5),
+            expected,
+        ) {
+            (Ok(validation), None) => {
+                assert_eq!(validation.trust_anchor, "https://anchor.example", "{name}");
+                assert!(validation.automatic_client_trust, "{name}");
+            }
+            (Err(err), Some(expected)) => {
+                assert_eq!(federation_error_code(&err), expected, "{name}");
+                if let Some(description) = description {
+                    assert!(
+                        federation_error_description(&err).contains(description),
+                        "{name}: expected description containing {description}: {}",
+                        federation_error_description(&err)
+                    );
+                }
+            }
+            (Ok(_), Some(expected)) => {
+                panic!("{name}: expected {expected}, validation succeeded")
+            }
+            (Err(err), None) => panic!(
+                "{name}: expected success, got {}",
+                federation_error_code(&err)
+            ),
+        }
+    }
 }
 
 #[test]

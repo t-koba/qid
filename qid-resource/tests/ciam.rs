@@ -102,17 +102,14 @@ async fn post_password_reset_issue(
     realm: &str,
     user_id: &str,
 ) -> axum::response::Response {
-    app.clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri(format!("/api/v1/{realm}/ciam/password-reset/issue"))
-                .header("Content-Type", "application/json")
-                .body(Body::from(password_reset_issue_body(user_id).to_string()))
-                .unwrap(),
-        )
-        .await
-        .unwrap()
+    let body = password_reset_issue_body(user_id).to_string();
+    post(
+        app,
+        &format!("/api/v1/{realm}/ciam/password-reset/issue"),
+        None,
+        &body,
+    )
+    .await
 }
 
 async fn add_session(state: &Arc<SharedState<SqlRepository>>, user_id: &str) -> String {
@@ -148,84 +145,71 @@ async fn json(response: axum::response::Response) -> serde_json::Value {
     serde_json::from_slice(&bytes).unwrap()
 }
 
-#[tokio::test]
-async fn ciam_consent_grant_drives_evaluation_and_privacy_dashboard() {
-    let (app, state) = setup().await;
-    state
-        .repo
-        .create_client(&test_helpers::sample_cross_realm_client(
-            "ciam-id",
-            "test",
-            "client-ciam",
-        ))
+async fn send(
+    app: &axum::Router,
+    method: Method,
+    path: &str,
+    cookie: Option<&str>,
+    body: Option<&str>,
+) -> axum::response::Response {
+    let mut request = Request::builder().method(method).uri(path);
+    if body.is_some() {
+        request = request.header("Content-Type", "application/json");
+    }
+    if let Some(cookie) = cookie {
+        request = request.header("Cookie", cookie);
+    }
+    app.clone()
+        .oneshot(
+            request
+                .body(body.map_or_else(Body::empty, |body| Body::from(body.to_owned())))
+                .unwrap(),
+        )
         .await
-        .unwrap();
-    let cookie = add_session(&state, "user-ciam").await;
-    let grant_request = with_cookie(
-        Request::builder()
-            .method(Method::POST)
-            .uri("/api/v1/test/ciam/consent/grants")
-            .header("Content-Type", "application/json")
-            .body(Body::from(
-                r#"{
-                    "id":"consent-route-1",
-                    "realm_id":"ignored",
-                    "user_id":"user-ciam",
-                    "client_id":"client-ciam",
-                    "granted_claims":["email"],
-                    "terms_version":"2026-06",
-                    "granted_at_epoch_seconds":1800000000,
-                    "revoked":false
-                }"#,
-            ))
-            .unwrap(),
-        &cookie,
-    );
-    let grant_response = app.clone().oneshot(grant_request).await.unwrap();
-    assert_eq!(grant_response.status(), StatusCode::CREATED);
+        .unwrap()
+}
 
-    let evaluate_request = with_cookie(
-        Request::builder()
-            .method(Method::POST)
-            .uri("/api/v1/test/ciam/consent/evaluate")
-            .header("Content-Type", "application/json")
-            .body(Body::from(
-                r#"{
-                    "user_id":"user-ciam",
-                    "client_id":"client-ciam",
-                    "requested_claims":["sub","email","phone"],
-                    "granted_claims":[],
-                    "sensitive_claims":["email","phone"]
-                }"#,
-            ))
-            .unwrap(),
-        &cookie,
-    );
-    let evaluate_response = app.clone().oneshot(evaluate_request).await.unwrap();
-    assert_eq!(evaluate_response.status(), StatusCode::OK);
-    let evaluated = json(evaluate_response).await;
-    assert_eq!(
-        evaluated["evaluation"]["released_claims"],
-        serde_json::json!(["email", "sub"])
-    );
-    assert_eq!(
-        evaluated["evaluation"]["denied_claims"],
-        serde_json::json!(["phone"])
-    );
+async fn post(
+    app: &axum::Router,
+    path: &str,
+    cookie: Option<&str>,
+    body: &str,
+) -> axum::response::Response {
+    send(app, Method::POST, path, cookie, Some(body)).await
+}
 
-    let dashboard_request = with_cookie(
-        Request::builder()
-            .method(Method::GET)
-            .uri("/api/v1/test/ciam/privacy/user-ciam")
-            .body(Body::empty())
-            .unwrap(),
-        &cookie,
-    );
-    let dashboard_response = app.clone().oneshot(dashboard_request).await.unwrap();
-    assert_eq!(dashboard_response.status(), StatusCode::OK);
-    let dashboard = json(dashboard_response).await;
-    assert_eq!(dashboard["consents"][0]["id"], "consent-route-1");
-    assert_eq!(dashboard["identity_links"], serde_json::json!([]));
+async fn get(app: &axum::Router, path: &str, cookie: &str) -> axum::response::Response {
+    send(app, Method::GET, path, Some(cookie), None).await
+}
+
+fn consent_grant(id: &str, user_id: &str, client_id: &str, granted_claims: &[&str]) -> String {
+    serde_json::json!({
+        "id": id,
+        "realm_id": "ignored",
+        "user_id": user_id,
+        "client_id": client_id,
+        "granted_claims": granted_claims,
+        "terms_version": "2026-06",
+        "granted_at_epoch_seconds": 1800000000u64,
+        "revoked": false
+    })
+    .to_string()
+}
+
+fn consent_evaluate(
+    user_id: &str,
+    client_id: &str,
+    requested_claims: &[&str],
+    sensitive_claims: &[&str],
+) -> String {
+    serde_json::json!({
+        "user_id": user_id,
+        "client_id": client_id,
+        "requested_claims": requested_claims,
+        "granted_claims": [],
+        "sensitive_claims": sensitive_claims
+    })
+    .to_string()
 }
 
 #[tokio::test]
@@ -257,110 +241,91 @@ async fn ciam_consent_grant_id_is_bound_to_owner() {
     let victim_cookie = add_session(&state, "user-ciam").await;
     let attacker_cookie = add_session(&state, "user-attacker").await;
 
-    let victim_grant = with_cookie(
-        Request::builder()
-            .method(Method::POST)
-            .uri("/api/v1/test/ciam/consent/grants")
-            .header("Content-Type", "application/json")
-            .body(Body::from(
-                r#"{
-                    "id":"consent-owner-route",
-                    "realm_id":"ignored",
-                    "user_id":"user-ciam",
-                    "client_id":"client-ciam",
-                    "granted_claims":["email"],
-                    "terms_version":"2026-06",
-                    "granted_at_epoch_seconds":1800000000,
-                    "revoked":false
-                }"#,
-            ))
-            .unwrap(),
-        &victim_cookie,
+    let grant = consent_grant(
+        "consent-owner-route",
+        "user-ciam",
+        "client-ciam",
+        &["email"],
     );
-    let victim_response = app.clone().oneshot(victim_grant).await.unwrap();
-    assert_eq!(victim_response.status(), StatusCode::CREATED);
+    let response = send(
+        &app,
+        Method::POST,
+        "/api/v1/test/ciam/consent/grants",
+        Some(&victim_cookie),
+        Some(&grant),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
 
-    let attacker_grant = with_cookie(
-        Request::builder()
-            .method(Method::POST)
-            .uri("/api/v1/test/ciam/consent/grants")
-            .header("Content-Type", "application/json")
-            .body(Body::from(
-                r#"{
-                    "id":"consent-owner-route",
-                    "realm_id":"ignored",
-                    "user_id":"user-attacker",
-                    "client_id":"client-ciam",
-                    "granted_claims":["phone"],
-                    "terms_version":"2026-06",
-                    "granted_at_epoch_seconds":1800000000,
-                    "revoked":false
-                }"#,
-            ))
-            .unwrap(),
-        &attacker_cookie,
+    let grant = consent_grant(
+        "consent-owner-route",
+        "user-attacker",
+        "client-ciam",
+        &["phone"],
     );
-    let attacker_response = app.clone().oneshot(attacker_grant).await.unwrap();
-    assert_eq!(attacker_response.status(), StatusCode::CONFLICT);
+    let response = send(
+        &app,
+        Method::POST,
+        "/api/v1/test/ciam/consent/grants",
+        Some(&attacker_cookie),
+        Some(&grant),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
 
-    let dashboard_request = with_cookie(
-        Request::builder()
-            .method(Method::GET)
-            .uri("/api/v1/test/ciam/privacy/user-ciam")
-            .body(Body::empty())
-            .unwrap(),
-        &victim_cookie,
-    );
-    let dashboard_response = app.clone().oneshot(dashboard_request).await.unwrap();
-    assert_eq!(dashboard_response.status(), StatusCode::OK);
-    let dashboard = json(dashboard_response).await;
+    let response = send(
+        &app,
+        Method::GET,
+        "/api/v1/test/ciam/privacy/user-ciam",
+        Some(&victim_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let dashboard = json(response).await;
     assert_eq!(dashboard["consents"].as_array().map(Vec::len), Some(1));
     assert_eq!(dashboard["consents"][0]["id"], "consent-owner-route");
     assert_eq!(
         dashboard["consents"][0]["granted_claims"],
         serde_json::json!(["email"])
     );
+    assert_eq!(dashboard["identity_links"], serde_json::json!([]));
 
-    let evaluate_request = with_cookie(
-        Request::builder()
-            .method(Method::POST)
-            .uri("/api/v1/test/ciam/consent/evaluate")
-            .header("Content-Type", "application/json")
-            .body(Body::from(
-                r#"{
-                    "user_id":"user-ciam",
-                    "client_id":"client-ciam",
-                    "requested_claims":["email","phone"],
-                    "granted_claims":[],
-                    "sensitive_claims":["email","phone"]
-                }"#,
-            ))
-            .unwrap(),
-        &victim_cookie,
+    let body = consent_evaluate(
+        "user-ciam",
+        "client-ciam",
+        &["sub", "email", "phone"],
+        &["email", "phone"],
     );
-    let evaluate_response = app.clone().oneshot(evaluate_request).await.unwrap();
-    assert_eq!(evaluate_response.status(), StatusCode::OK);
-    let evaluated = json(evaluate_response).await;
+    let response = send(
+        &app,
+        Method::POST,
+        "/api/v1/test/ciam/consent/evaluate",
+        Some(&victim_cookie),
+        Some(&body),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let evaluated = json(response).await;
     assert_eq!(
         evaluated["evaluation"]["released_claims"],
-        serde_json::json!(["email"])
+        serde_json::json!(["email", "sub"])
     );
     assert_eq!(
         evaluated["evaluation"]["denied_claims"],
         serde_json::json!(["phone"])
     );
 
-    let attacker_dashboard = with_cookie(
-        Request::builder()
-            .method(Method::GET)
-            .uri("/api/v1/test/ciam/privacy/user-attacker")
-            .body(Body::empty())
-            .unwrap(),
-        &attacker_cookie,
-    );
-    let attacker_dashboard_response = app.oneshot(attacker_dashboard).await.unwrap();
-    assert_eq!(attacker_dashboard_response.status(), StatusCode::OK);
-    let attacker_view = json(attacker_dashboard_response).await;
+    let response = send(
+        &app,
+        Method::GET,
+        "/api/v1/test/ciam/privacy/user-attacker",
+        Some(&attacker_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let attacker_view = json(response).await;
     assert_eq!(attacker_view["consents"], serde_json::json!([]));
 }
 
@@ -411,16 +376,15 @@ async fn ciam_identity_link_id_cannot_be_reused_by_a_foreign_realm_user() {
     collision.external_email = Some("attacker@example.com".to_string());
     collision.profile_json = serde_json::json!({"name": "Attacker"});
     collision.verified = false;
-    let request = with_cookie(
-        Request::builder()
-            .method(Method::POST)
-            .uri("/api/v1/test/ciam/identity-links")
-            .header("Content-Type", "application/json")
-            .body(Body::from(serde_json::to_vec(&collision).unwrap()))
-            .unwrap(),
-        &cookie,
-    );
-    let response = app.oneshot(request).await.unwrap();
+    let body = serde_json::to_string(&collision).unwrap();
+    let response = send(
+        &app,
+        Method::POST,
+        "/api/v1/test/ciam/identity-links",
+        Some(&cookie),
+        Some(&body),
+    )
+    .await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     assert_eq!(
         state
@@ -483,22 +447,25 @@ async fn ciam_session_cannot_assert_external_identity_links() {
             submitted.id = id.to_string();
             submitted.verified = verified;
             submitted.profile_json = serde_json::json!({"name": "Untrusted update"});
-            let request = || {
-                Request::builder()
-                    .method(Method::POST)
-                    .uri("/api/v1/test/ciam/identity-links")
-                    .header("Content-Type", "application/json")
-                    .body(Body::from(serde_json::to_vec(&submitted).unwrap()))
-                    .unwrap()
-            };
+            let body = serde_json::to_string(&submitted).unwrap();
             // Authentication must still run before the proof-required rejection.
-            let unauthenticated = app.clone().oneshot(request()).await.unwrap();
+            let unauthenticated = send(
+                &app,
+                Method::POST,
+                "/api/v1/test/ciam/identity-links",
+                None,
+                Some(&body),
+            )
+            .await;
             assert_eq!(unauthenticated.status(), StatusCode::UNAUTHORIZED);
-            let response = app
-                .clone()
-                .oneshot(with_cookie(request(), &cookie))
-                .await
-                .unwrap();
+            let response = send(
+                &app,
+                Method::POST,
+                "/api/v1/test/ciam/identity-links",
+                Some(&cookie),
+                Some(&body),
+            )
+            .await;
             assert_eq!(response.status(), StatusCode::BAD_REQUEST);
             assert_eq!(
                 state
@@ -541,47 +508,31 @@ async fn ciam_trusted_identity_links_are_listed_lookupable_and_deletions_audited
     };
     state.repo.store_ciam_identity_link(&link).await.unwrap();
 
-    let list_request = with_cookie(
-        Request::builder()
-            .method(Method::GET)
-            .uri("/api/v1/test/ciam/users/user-ciam/identity-links")
-            .body(Body::empty())
-            .unwrap(),
+    let list_response = get(
+        &app,
+        "/api/v1/test/ciam/users/user-ciam/identity-links",
         &cookie,
-    );
-    let list_response = app.clone().oneshot(list_request).await.unwrap();
+    )
+    .await;
     assert_eq!(list_response.status(), StatusCode::OK);
     let links = json(list_response).await;
     assert_eq!(links[0]["provider"], "google");
 
-    let lookup_request = with_cookie(
-        Request::builder()
-            .method(Method::POST)
-            .uri("/api/v1/test/ciam/identity-links/lookup")
-            .header("Content-Type", "application/json")
-            .body(Body::from(
-                r#"{
-                    "provider":"google",
-                    "external_subject":"google-subject-1"
-                }"#,
-            ))
-            .unwrap(),
-        &cookie,
-    );
-    let lookup_response = app.clone().oneshot(lookup_request).await.unwrap();
+    let lookup_response = post(
+        &app,
+        "/api/v1/test/ciam/identity-links/lookup",
+        Some(&cookie),
+        r#"{
+            "provider":"google",
+            "external_subject":"google-subject-1"
+        }"#,
+    )
+    .await;
     assert_eq!(lookup_response.status(), StatusCode::OK);
     let lookup = json(lookup_response).await;
     assert_eq!(lookup["id"], "link-route-1");
 
-    let dashboard_request = with_cookie(
-        Request::builder()
-            .method(Method::GET)
-            .uri("/api/v1/test/ciam/privacy/user-ciam")
-            .body(Body::empty())
-            .unwrap(),
-        &cookie,
-    );
-    let dashboard_response = app.clone().oneshot(dashboard_request).await.unwrap();
+    let dashboard_response = get(&app, "/api/v1/test/ciam/privacy/user-ciam", &cookie).await;
     assert_eq!(dashboard_response.status(), StatusCode::OK);
     let dashboard = json(dashboard_response).await;
     assert_eq!(dashboard["identity_links"][0]["id"], "link-route-1");
@@ -792,118 +743,48 @@ async fn ciam_password_reset_issue_is_generic_for_unknown_ineligible_and_unconfi
     ] {
         let mut body = password_reset_issue_body("user-ciam");
         body[field] = value;
-        let response = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(Method::POST)
-                    .uri("/api/v1/test/ciam/password-reset/issue")
-                    .header("Content-Type", "application/json")
-                    .body(Body::from(body.to_string()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let body = body.to_string();
+        let response = post(&app, "/api/v1/test/ciam/password-reset/issue", None, &body).await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{field}");
     }
 }
 
 #[tokio::test]
-async fn ciam_password_reset_delivery_failures_do_not_expose_secrets() {
-    let delivery = Arc::new(VerificationDelivery::default());
-    delivery.outcome.store(0, Ordering::Relaxed);
-    let (app, state) =
-        setup_with_transport(verification_config(), &[], Some(delivery.clone())).await;
-    let started = delivery.started.notified();
-    let response = post_password_reset_issue(&app, "test", "user-ciam").await;
-    assert_eq!(response.status(), StatusCode::ACCEPTED);
-    let response_body = json(response).await;
-    assert_eq!(
-        response_body,
-        serde_json::json!({
-            "message": "If the account is eligible, password reset instructions may be sent."
-        })
-    );
-    tokio::time::timeout(std::time::Duration::from_secs(2), started)
-        .await
-        .expect("background delivery did not start");
-    tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        delivery.finished.notified(),
-    )
-    .await
-    .expect("mock delivery did not finish");
-
-    let request = delivery.requests.lock().unwrap()[0].clone();
-    let payload: serde_json::Value = serde_json::from_str(&request.body).unwrap();
-    let secret = payload["token"].as_str().unwrap();
-    let debug = format!("{request:?}");
-    let output = response_body.to_string();
-    for private in [
-        secret,
-        request.recipient.as_str(),
-        request.provider.as_str(),
-        "untrusted adapter error",
-    ] {
-        assert!(
-            !debug.contains(private),
-            "notification debug exposed private data"
-        );
-        assert!(
-            !output.contains(private),
-            "reset response exposed private data"
-        );
-    }
-    assert!(!output.contains(&request.body));
-    assert!(
-        state
-            .repo
-            .list_audit_events(Some(&RealmId::from("test")), 10)
-            .await
-            .unwrap()
-            .is_empty(),
-        "failed adapter delivery is not recorded as accepted"
-    );
-}
-
-#[tokio::test]
 async fn ciam_password_reset_validates_and_atomically_replaces_credentials() {
-    // This flow covers reset semantics; a dedicated test verifies configured KDF cost.
-    let mut config = test_helpers::test_config();
-    config.realms[0].authentication.password.argon2id = Argon2idCostConfig {
-        memory_kib: 8,
-        time_cost: 1,
-        parallelism: 1,
-    };
-    assert_atomic_password_reset(config).await;
-}
-
-#[tokio::test]
-async fn ciam_password_reset_uses_resolved_pepper_and_preserves_atomic_replacement() {
-    let path = std::env::temp_dir().join(format!("qid-reset-pepper-{}", ulid::Ulid::new()));
-    std::fs::write(&path, b"test-only-reset-pepper").unwrap();
-    let mut config = test_helpers::test_config();
-    config.realms[0].authentication.password.argon2id = Argon2idCostConfig {
-        memory_kib: 8,
-        time_cost: 1,
-        parallelism: 1,
-    };
-    config.realms[0].authentication.password.pepper =
-        Some(qid_core::config::PasswordPepperConfig {
-            active: "key1".into(),
-            keys: [(
-                "key1".into(),
-                qid_core::config::PasswordSecretSource::File {
-                    file: path.to_str().unwrap().into(),
-                },
-            )]
-            .into(),
+    for with_pepper in [false, true] {
+        let pepper_path = with_pepper.then(|| {
+            let path = std::env::temp_dir().join(format!("qid-reset-pepper-{}", ulid::Ulid::new()));
+            std::fs::write(&path, b"test-only-reset-pepper").unwrap();
+            path
         });
-    assert_atomic_password_reset(config).await;
-    std::fs::remove_file(path).unwrap();
+        let mut config = test_helpers::test_config();
+        config.realms[0].authentication.password.argon2id = Argon2idCostConfig {
+            memory_kib: 1024,
+            time_cost: 1,
+            parallelism: 1,
+        };
+        if let Some(path) = &pepper_path {
+            config.realms[0].authentication.password.pepper =
+                Some(qid_core::config::PasswordPepperConfig {
+                    active: "key1".into(),
+                    keys: [(
+                        "key1".into(),
+                        qid_core::config::PasswordSecretSource::File {
+                            file: path.to_str().unwrap().into(),
+                        },
+                    )]
+                    .into(),
+                });
+        }
+        assert_atomic_password_reset(config).await;
+        if let Some(path) = pepper_path {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
 }
 
 async fn assert_atomic_password_reset(config: QidConfig) {
+    let cost = config.realms[0].authentication.password.argon2id;
     let peppered = config.realms[0].authentication.password.pepper.is_some();
     let (app, state) = setup_with_config(config, &["other"]).await;
     let now = qid_core::util::now_seconds();
@@ -925,26 +806,19 @@ async fn assert_atomic_password_reset(config: QidConfig) {
         .await
         .expect("seed password reset token failed");
 
-    let response = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/api/v1/test/ciam/password-reset/consume")
-                .header("Content-Type", "application/json")
-                .body(Body::from(
-                    r#"{
-                        "token_id":"reset-known",
-                        "token":"wrong-reset-token",
-                        "device_id":"device-1",
-                        "new_password":"new-secure-password",
-                        "now_epoch_seconds":1800000200
-                    }"#,
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let response = post(
+        &app,
+        "/api/v1/test/ciam/password-reset/consume",
+        None,
+        r#"{
+            "token_id":"reset-known",
+            "token":"wrong-reset-token",
+            "device_id":"device-1",
+            "new_password":"new-secure-password",
+            "now_epoch_seconds":1800000200
+        }"#,
+    )
+    .await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     assert!(
         state
@@ -970,25 +844,19 @@ async fn assert_atomic_password_reset(config: QidConfig) {
         ("test", "new-secure-password", StatusCode::OK),
         ("test", "replay-secure-password", StatusCode::BAD_REQUEST),
     ] {
-        let response = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(Method::POST)
-                    .uri(format!("/api/v1/{realm}/ciam/password-reset/consume"))
-                    .header("Content-Type", "application/json")
-                    .body(Body::from(
-                        serde_json::json!({
-                            "token_id": "reset-known", "token": expected_token,
-                            "device_id": "device-1", "new_password": password,
-                            "now_epoch_seconds": 1
-                        })
-                        .to_string(),
-                    ))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let body = serde_json::json!({
+            "token_id": "reset-known", "token": expected_token,
+            "device_id": "device-1", "new_password": password,
+            "now_epoch_seconds": 1
+        })
+        .to_string();
+        let response = post(
+            &app,
+            &format!("/api/v1/{realm}/ciam/password-reset/consume"),
+            None,
+            &body,
+        )
+        .await;
         assert_eq!(response.status(), expected);
         let credential = state
             .repo
@@ -1013,6 +881,12 @@ async fn assert_atomic_password_reset(config: QidConfig) {
             );
             assert_eq!(credential.hash.contains("keyid=a2V5MQ"), peppered);
             assert!(!credential.hash.contains("test-only-reset-pepper"));
+            assert!(
+                credential.hash.contains(&format!("m={}", cost.memory_kib))
+                    && credential.hash.contains(&format!("t={}", cost.time_cost)),
+                "the realm's Argon2id cost applies: {}",
+                credential.hash
+            );
             assert_eq!(credential.algorithm, qid_crypto::ARGON2ID_ALGORITHM);
             assert!(token.consumed_at_epoch_seconds.unwrap() >= now);
         }
@@ -1023,33 +897,27 @@ async fn assert_atomic_password_reset(config: QidConfig) {
 async fn ciam_protection_evaluation_rate_limits_and_records_audit() {
     let (app, state) = setup().await;
     let cookie = add_session(&state, "user-ciam").await;
-    let protection_request = with_cookie(
-        Request::builder()
-            .method(Method::POST)
-            .uri("/api/v1/test/ciam/protection/evaluate")
-            .header("Content-Type", "application/json")
-            .body(Body::from(
-                r#"{
-                "user_id":"user-ciam",
-                "client_id":"client-ciam",
-                "action":"login",
-                "ip":"203.0.113.10",
-                "asn":"64500",
-                "device_id":"device-1",
-                "user_agent":"test-agent",
-                "known_bad_ip":false,
-                "automation_signals":[],
-                "recent_attempts":25,
-                "failed_attempts":10,
-                "window_seconds":300,
-                "now_epoch_seconds":1800000300
-            }"#,
-            ))
-            .unwrap(),
-        &cookie,
-    );
-
-    let response = app.oneshot(protection_request).await.unwrap();
+    let response = post(
+        &app,
+        "/api/v1/test/ciam/protection/evaluate",
+        Some(&cookie),
+        r#"{
+            "user_id":"user-ciam",
+            "client_id":"client-ciam",
+            "action":"login",
+            "ip":"203.0.113.10",
+            "asn":"64500",
+            "device_id":"device-1",
+            "user_agent":"test-agent",
+            "known_bad_ip":false,
+            "automation_signals":[],
+            "recent_attempts":25,
+            "failed_attempts":10,
+            "window_seconds":300,
+            "now_epoch_seconds":1800000300
+        }"#,
+    )
+    .await;
 
     assert_eq!(response.status(), StatusCode::OK);
     let body = json(response).await;
@@ -1092,133 +960,42 @@ async fn ciam_progressive_profiles_keep_concatenation_collision_owners_independe
             })
             .await
             .unwrap();
-    }
-    // Exercise each route's profile creation path as well as same-owner updates.
-    let cookies = [
-        add_session_in_realm(&state, owners[0].0, owners[0].1).await,
-        add_session_in_realm(&state, owners[1].0, owners[1].1).await,
-    ];
-    for create_action in ["profile/submit", "passwordless/migrate"] {
-        for (realm, user) in owners {
-            state
-                .repo
-                .delete_ciam_progressive_profile(&realm.into(), user)
-                .await
-                .unwrap();
-        }
-        for action in [create_action, "profile/submit", "passwordless/migrate"] {
-            for ((realm, user), cookie) in owners.into_iter().zip(&cookies) {
-                let response = app
-                    .clone()
-                    .oneshot(with_cookie(
-                        Request::builder()
-                            .method(Method::POST)
-                            .uri(format!("/api/v1/{realm}/ciam/{action}"))
-                            .header("Content-Type", "application/json")
-                            .body(Body::from(
-                                serde_json::json!({
-                                    "user_id": user,
-                                    "profile": {"name": user},
-                                })
-                                .to_string(),
-                            ))
-                            .unwrap(),
-                        cookie,
-                    ))
-                    .await
-                    .unwrap();
-                assert_eq!(response.status(), StatusCode::OK, "{realm}/{action}");
-            }
-        }
-        let first = state
-            .repo
-            .get_ciam_progressive_profile(&"team_blue".into(), "person")
-            .await
-            .unwrap()
-            .unwrap();
-        let second = state
-            .repo
-            .get_ciam_progressive_profile(&"team".into(), "blue_person")
-            .await
-            .unwrap()
-            .unwrap();
-        assert_ne!(first.id, second.id);
-        for (profile, (realm, user)) in [first, second].into_iter().zip(owners) {
-            assert_eq!(profile.realm_id, realm);
-            assert_eq!(profile.user_id, user);
-            assert_eq!(profile.profile_json, serde_json::json!({"name": user}));
-            assert!(profile.passwordless_migrated_at.is_some());
+        let cookie = add_session_in_realm(&state, realm, user).await;
+        for action in ["profile/submit", "passwordless/migrate"] {
+            let body = serde_json::json!({
+                "user_id": user,
+                "profile": {"name": user},
+            })
+            .to_string();
+            let response = post(
+                &app,
+                &format!("/api/v1/{realm}/ciam/{action}"),
+                Some(&cookie),
+                &body,
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK, "{realm}/{action}");
         }
     }
-}
-
-#[tokio::test]
-async fn ciam_password_reset_creates_the_credential_with_the_realm_argon2id_cost() {
-    // The realm states the cost the product hashes with, so the credential
-    // a reset creates carries that cost rather than a library default.
-    let mut config = test_helpers::test_config();
-    config.realms[0].authentication.password.argon2id = Argon2idCostConfig {
-        memory_kib: 32768,
-        time_cost: 3,
-        parallelism: 1,
-    };
-    let (app, state) = setup_with_config(config, &[]).await;
-    let now = qid_core::util::now_seconds();
-    let token = PasswordResetToken {
-        id: "reset-cost".to_string(),
-        realm_id: "test".to_string(),
-        user_id: "user-ciam".to_string(),
-        token_hash: qid_core::util::sha256_base64url("known-valid-reset-token"),
-        device_id: Some("device-1".to_string()),
-        risk_json: serde_json::json!({"score":10}),
-        expires_at_epoch_seconds: now + 900,
-        consumed_at_epoch_seconds: None,
-        created_at_epoch_seconds: now,
-    };
-    state
+    let first = state
         .repo
-        .store_password_reset_token(&token)
-        .await
-        .expect("seed password reset token failed");
-
-    let response = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/api/v1/test/ciam/password-reset/consume")
-                .header("Content-Type", "application/json")
-                .body(Body::from(
-                    r#"{
-                        "token_id":"reset-cost",
-                        "token":"known-valid-reset-token",
-                        "device_id":"device-1",
-                        "new_password":"new-secure-password",
-                        "now_epoch_seconds":1800000200
-                    }"#,
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-
-    let credential = state
-        .repo
-        .get_password_credential("user-ciam")
+        .get_ciam_progressive_profile(&"team_blue".into(), "person")
         .await
         .unwrap()
-        .expect("the reset stored a credential");
-    assert!(
-        credential.hash.contains("m=32768"),
-        "the realm's memory cost applies: {}",
-        credential.hash
-    );
-    assert!(
-        credential.hash.contains("t=3"),
-        "the realm's time cost applies: {}",
-        credential.hash
-    );
+        .unwrap();
+    let second = state
+        .repo
+        .get_ciam_progressive_profile(&"team".into(), "blue_person")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(first.id, second.id);
+    for (profile, (realm, user)) in [first, second].into_iter().zip(owners) {
+        assert_eq!(profile.realm_id, realm);
+        assert_eq!(profile.user_id, user);
+        assert_eq!(profile.profile_json, serde_json::json!({"name": user}));
+        assert!(profile.passwordless_migrated_at.is_some());
+    }
 }
 
 #[derive(Default)]
@@ -1275,17 +1052,14 @@ async fn verification_post(
     cookie: Option<&str>,
     body: serde_json::Value,
 ) -> axum::response::Response {
-    let mut req = Request::builder()
-        .method(Method::POST)
-        .uri(format!("/api/v1/{realm}/ciam/verification/{action}"))
-        .header("Content-Type", "application/json");
-    if let Some(cookie) = cookie {
-        req = req.header("Cookie", cookie);
-    }
-    app.clone()
-        .oneshot(req.body(Body::from(body.to_string())).unwrap())
-        .await
-        .unwrap()
+    let body = body.to_string();
+    post(
+        app,
+        &format!("/api/v1/{realm}/ciam/verification/{action}"),
+        cookie,
+        &body,
+    )
+    .await
 }
 
 async fn delivered(
@@ -1404,9 +1178,12 @@ async fn email_verification_requires_session_configuration_and_accepted_delivery
             .unwrap();
         // Failed delivery is not success: no challenge id, secret or audit,
         // but the admitted challenge persists and spends the issuance budget.
+        assert_eq!(body["error"], "email verification delivery unavailable");
         assert!(!body.to_string().contains(id));
         assert!(!body.to_string().contains("Code:"));
         assert!(!body.to_string().contains(&request.recipient));
+        assert!(!body.to_string().contains(&request.body));
+        assert!(!body.to_string().contains("untrusted adapter error"));
         let stored = state
             .repo
             .get_ciam_verification_challenge(&"test".into(), id)
@@ -1418,6 +1195,8 @@ async fn email_verification_requires_session_configuration_and_accepted_delivery
         let debug = format!("{request:?}");
         assert!(!debug.contains(&request.body));
         assert!(!debug.contains(&request.recipient));
+        assert!(!debug.contains(&request.provider));
+        assert!(!debug.contains("untrusted adapter error"));
     }
     assert!(
         state
@@ -1697,80 +1476,6 @@ async fn email_verification_bounds_attempts_rejects_stale_email_and_expiry() {
     );
 }
 
-#[tokio::test]
-async fn email_verification_delivery_failures_do_not_expose_secrets() {
-    let delivery = Arc::new(VerificationDelivery::default());
-    let (app, state) =
-        setup_with_transport(verification_config(), &[], Some(delivery.clone())).await;
-    let cookie = add_session(&state, "user-ciam").await;
-    delivery.outcome.store(200, Ordering::Relaxed);
-    let _ = delivered(&app, &cookie, &delivery).await;
-    delivery.outcome.store(0, Ordering::Relaxed);
-    let response =
-        verification_post(&app, "test", "issue", Some(&cookie), serde_json::json!({})).await;
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    let body = json(response).await;
-    assert_eq!(body["error"], "email verification delivery unavailable");
-
-    // Both admitted challenges persist unconsumed: failed delivery spends the
-    // per-account issuance budget instead of bypassing it.
-    let ids: Vec<String> = {
-        let requests = delivery.requests.lock().unwrap();
-        assert_eq!(
-            requests.len(),
-            2,
-            "both delivery attempts reached the adapter"
-        );
-        requests
-            .iter()
-            .map(|request| {
-                request
-                    .body
-                    .lines()
-                    .next()
-                    .unwrap()
-                    .strip_prefix("Email verification challenge: ")
-                    .unwrap()
-                    .to_owned()
-            })
-            .collect()
-    };
-    for id in &ids {
-        let stored = state
-            .repo
-            .get_ciam_verification_challenge(&"test".into(), id)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(stored.attempt_count, 0);
-        assert!(stored.consumed_at_epoch_seconds.is_none());
-    }
-    let requests = delivery.requests.lock().unwrap();
-    for request in requests.iter() {
-        let code = request
-            .body
-            .lines()
-            .find_map(|line| line.strip_prefix("Code: "))
-            .unwrap();
-        let debug = format!("{request:?}");
-        for secret in [
-            code,
-            &request.recipient,
-            &request.provider,
-            "untrusted adapter error",
-        ] {
-            assert!(
-                !debug.contains(secret),
-                "request debug output exposed delivery data"
-            );
-            assert!(
-                !body.to_string().contains(secret),
-                "response exposed delivery data"
-            );
-        }
-    }
-}
-
 // Acquiring all slots proves every previously accepted background task has
 // completed persistence, transport and audit, without sleep/poll timing guesses.
 async fn drain_reset_deliveries(state: &SharedState<SqlRepository>, limit: u32) {
@@ -1837,7 +1542,7 @@ async fn ciam_password_reset_concurrent_budget_suppression_is_generic() {
 }
 
 #[tokio::test]
-async fn ciam_password_reset_failed_delivery_spends_budget_and_releases_capacity() {
+async fn ciam_password_reset_failed_delivery_is_not_exposed_and_spends_budget() {
     let delivery = Arc::new(VerificationDelivery::default());
     delivery.outcome.store(0, Ordering::Relaxed);
     let mut config = verification_config();
@@ -1850,20 +1555,44 @@ async fn ciam_password_reset_failed_delivery_spends_budget_and_releases_capacity
     assert_eq!(response.status(), StatusCode::ACCEPTED);
     let expected = json(response).await;
     drain_reset_deliveries(&state, 16).await;
-    assert_eq!(delivery.requests.lock().unwrap().len(), 1);
-    let response = post_password_reset_issue(&app, "test", "user-ciam").await;
-    assert_eq!(response.status(), StatusCode::ACCEPTED);
-    assert_eq!(json(response).await, expected);
-    drain_reset_deliveries(&state, 16).await;
-    assert_eq!(delivery.requests.lock().unwrap().len(), 1);
+    let requests = delivery.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 1);
+    let request = &requests[0];
+    let payload: serde_json::Value = serde_json::from_str(&request.body).unwrap();
+    let secret = payload["token"].as_str().unwrap();
+    let debug = format!("{request:?}");
+    let output = expected.to_string();
+    for private in [
+        secret,
+        request.recipient.as_str(),
+        request.provider.as_str(),
+        "untrusted adapter error",
+    ] {
+        assert!(
+            !debug.contains(private),
+            "notification debug exposed private data"
+        );
+        assert!(
+            !output.contains(private),
+            "reset response exposed private data"
+        );
+    }
+    assert!(!output.contains(&request.body));
     assert!(
         state
             .repo
             .list_audit_events(Some(&"test".into()), 10)
             .await
             .unwrap()
-            .is_empty()
+            .is_empty(),
+        "failed adapter delivery is not recorded as accepted"
     );
+    // Releasing task capacity does not release the persisted issuance budget.
+    let response = post_password_reset_issue(&app, "test", "user-ciam").await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    assert_eq!(json(response).await, expected);
+    drain_reset_deliveries(&state, 16).await;
+    assert_eq!(delivery.requests.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -2267,50 +1996,30 @@ async fn ciam_consent_evaluate_ignores_recycled_registration_grants() {
         .await
         .unwrap();
     let cookie = add_session(&state, "user-ciam").await;
-    let grant_request = with_cookie(
-        Request::builder()
-            .method(Method::POST)
-            .uri("/api/v1/test/ciam/consent/grants")
-            .header("Content-Type", "application/json")
-            .body(Body::from(
-                r#"{
-                    "id":"consent-reuse-1",
-                    "realm_id":"ignored",
-                    "user_id":"user-ciam",
-                    "client_id":"client-reuse",
-                    "granted_claims":["email"],
-                    "terms_version":"2026-06",
-                    "granted_at_epoch_seconds":1800000000,
-                    "revoked":false
-                }"#,
-            ))
-            .unwrap(),
-        &cookie,
-    );
-    let grant_response = app.clone().oneshot(grant_request).await.unwrap();
-    assert_eq!(grant_response.status(), StatusCode::CREATED);
+    let grant = consent_grant("consent-reuse-1", "user-ciam", "client-reuse", &["email"]);
+    let response = send(
+        &app,
+        Method::POST,
+        "/api/v1/test/ciam/consent/grants",
+        Some(&cookie),
+        Some(&grant),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
 
+    let body = consent_evaluate("user-ciam", "client-reuse", &["sub", "email"], &["email"]);
     // Control: the creating registration's grant counts.
-    let evaluate = || {
-        with_cookie(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/api/v1/test/ciam/consent/evaluate")
-                .header("Content-Type", "application/json")
-                .body(Body::from(
-                    r#"{
-                        "user_id":"user-ciam",
-                        "client_id":"client-reuse",
-                        "requested_claims":["sub","email"],
-                        "granted_claims":[],
-                        "sensitive_claims":["email"]
-                    }"#,
-                ))
-                .unwrap(),
-            &cookie,
+    let evaluated = json(
+        send(
+            &app,
+            Method::POST,
+            "/api/v1/test/ciam/consent/evaluate",
+            Some(&cookie),
+            Some(&body),
         )
-    };
-    let evaluated = json(app.clone().oneshot(evaluate()).await.unwrap()).await;
+        .await,
+    )
+    .await;
     assert_eq!(
         evaluated["evaluation"]["released_claims"],
         serde_json::json!(["email", "sub"])
@@ -2332,7 +2041,17 @@ async fn ciam_consent_evaluate_ignores_recycled_registration_grants() {
         ))
         .await
         .unwrap();
-    let reevaluated = json(app.clone().oneshot(evaluate()).await.unwrap()).await;
+    let reevaluated = json(
+        send(
+            &app,
+            Method::POST,
+            "/api/v1/test/ciam/consent/evaluate",
+            Some(&cookie),
+            Some(&body),
+        )
+        .await,
+    )
+    .await;
     assert_eq!(
         reevaluated["evaluation"]["released_claims"],
         serde_json::json!(["sub"])

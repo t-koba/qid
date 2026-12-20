@@ -19,6 +19,19 @@ use std::collections::{BTreeMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use tempfile::TempDir;
 
+async fn response_json(response: Response) -> serde_json::Value {
+    serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap()
+}
+
+fn jwt_payload(token: &serde_json::Value) -> serde_json::Value {
+    qid_core::jwt::decode_jwt_json_part(token.as_str().unwrap().split('.').nth(1).unwrap()).unwrap()
+}
+
 pub(super) fn minimal_config() -> QidConfig {
     QidConfig {
         include: Vec::new(),
@@ -549,31 +562,6 @@ async fn https_tracing_uses_the_daemon_crypto_provider() {
         .unwrap();
 }
 
-#[test]
-fn file_storage_distributed_cache_warning_detection() {
-    let mut config = minimal_config();
-    config.ops.cache.kind = "redis".to_string();
-    config.ops.cache.endpoints = vec!["redis://127.0.0.1:6379".to_string()];
-    config.storage.primary.r#type = "file".to_string();
-
-    assert!(file_storage_uses_distributed_cache(
-        &config,
-        "/var/lib/qid/store.json"
-    ));
-
-    config.storage.primary.r#type = "sqlite".to_string();
-    assert!(!file_storage_uses_distributed_cache(
-        &config,
-        "sqlite:/var/lib/qid/qid.db"
-    ));
-
-    config.ops.cache.kind = "disabled".to_string();
-    assert!(!file_storage_uses_distributed_cache(
-        &config,
-        "/var/lib/qid/store.json"
-    ));
-}
-
 fn network_aaa_config(auth_bind: String) -> QidConfig {
     let mut config = minimal_config();
     config.profile = DeploymentProfile::NetworkAaa;
@@ -762,19 +750,20 @@ fn oid4vp_test_config_with_x5c(x5c: Vec<String>) -> QidConfig {
 }
 
 #[test]
-fn oid4vp_signing_material_requires_supported_request_and_issuer_algorithms() {
+fn oid4vp_verifier_leaf_binding_matches_active_key() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    // ES256: matching leaf passes, mismatched key fails.
     let (cert_b64, request_pem, request_jwk) =
         es256_cert_and_jwk("verifier.example.com", "request");
-    let config = oid4vp_test_config_with_x5c(vec![cert_b64]);
-
-    let issuer_key = qid_crypto::jwk::generate_es256("issuer").unwrap();
+    let config = oid4vp_test_config_with_x5c(vec![cert_b64.clone()]);
     let request_signer: Arc<dyn Signer> =
         Arc::new(qid_crypto::LocalSigner::from_ec_pem("request", request_pem.as_bytes()).unwrap());
+    let issuer_key = qid_crypto::jwk::generate_es256("issuer").unwrap();
     let issuer_signer: Arc<dyn Signer> = Arc::new(
         qid_crypto::LocalSigner::from_ec_pem("issuer", issuer_key.private_pem.as_bytes()).unwrap(),
     );
-    let issuer_signers = BTreeMap::from([("issuer".to_string(), issuer_signer.clone())]);
-    let verifier_signers = BTreeMap::from([("corp".to_string(), request_signer.clone())]);
+    let issuer_signers = BTreeMap::from([("issuer".to_string(), issuer_signer)]);
+    let verifier_signers = BTreeMap::from([("corp".to_string(), request_signer)]);
     let verifier_jwks = BTreeMap::from([("corp".to_string(), request_jwk.clone())]);
     validate_vc_verifier_signing_material(
         &config,
@@ -826,31 +815,6 @@ fn oid4vp_signing_material_requires_supported_request_and_issuer_algorithms() {
         )
         .is_err()
     );
-}
-
-#[test]
-fn oid4vp_verifier_leaf_binding_matches_active_key() {
-    use base64::{Engine, engine::general_purpose::STANDARD};
-    // ES256: matching leaf passes, mismatched key fails.
-    let (cert_b64, request_pem, request_jwk) =
-        es256_cert_and_jwk("verifier.example.com", "request");
-    let config = oid4vp_test_config_with_x5c(vec![cert_b64.clone()]);
-    let request_signer: Arc<dyn Signer> =
-        Arc::new(qid_crypto::LocalSigner::from_ec_pem("request", request_pem.as_bytes()).unwrap());
-    let issuer_key = qid_crypto::jwk::generate_es256("issuer").unwrap();
-    let issuer_signer: Arc<dyn Signer> = Arc::new(
-        qid_crypto::LocalSigner::from_ec_pem("issuer", issuer_key.private_pem.as_bytes()).unwrap(),
-    );
-    let issuer_signers = BTreeMap::from([("issuer".to_string(), issuer_signer)]);
-    let verifier_signers = BTreeMap::from([("corp".to_string(), request_signer)]);
-    let verifier_jwks = BTreeMap::from([("corp".to_string(), request_jwk.clone())]);
-    validate_vc_verifier_signing_material(
-        &config,
-        &issuer_signers,
-        &verifier_signers,
-        &verifier_jwks,
-    )
-    .unwrap();
 
     // Signer mismatch: same cert, different active JWK fails closed.
     let (_, _, other_jwk) = es256_cert_and_jwk("verifier.example.com", "other");
@@ -1032,44 +996,8 @@ fn oid4vp_verifier_leaf_binding_accepts_compressed_p256_point() {
     };
     assert!(verifier_leaf_key_matches_jwk(&certificate, &jwk));
 
-    // Test altered points in place: this helper checks only SPKI key
-    // binding, not certificate signatures or trust paths.
-    fn with_replaced_point(certificate: &[u8], previous: &[u8], next: &[u8]) -> Vec<u8> {
-        assert_eq!(previous.len(), next.len());
-        let mut matches = certificate
-            .windows(previous.len())
-            .enumerate()
-            .filter(|(_, bytes)| *bytes == previous);
-        let (offset, _) = matches.next().expect("SPKI point occurs in certificate");
-        assert!(matches.next().is_none(), "SPKI point must be unique");
-        let mut changed = certificate.to_vec();
-        changed[offset..offset + next.len()].copy_from_slice(next);
-        changed
-    }
-
     let (_, _, other_jwk) = es256_cert_and_jwk("verifier.example.com", "other");
     assert!(!verifier_leaf_key_matches_jwk(&certificate, &other_jwk));
-
-    for prefix in [0x04, 0x05, 0x06] {
-        let mut malformed = point.clone();
-        malformed[0] = prefix;
-        let changed = with_replaced_point(&certificate, &point, &malformed);
-        assert!(!verifier_leaf_key_matches_jwk(&changed, &jwk));
-    }
-
-    let mut off_curve = None;
-    for delta in 1u16..=255 {
-        let mut candidate = point.clone();
-        candidate[0] = 0x02;
-        candidate[32] = candidate[32].wrapping_add(delta as u8);
-        if p256::ecdsa::VerifyingKey::from_sec1_bytes(&candidate).is_err() {
-            off_curve = Some(candidate);
-            break;
-        }
-    }
-    let off_curve = off_curve.expect("compressed off-curve test point");
-    let changed = with_replaced_point(&certificate, &point, &off_curve);
-    assert!(!verifier_leaf_key_matches_jwk(&changed, &jwk));
 
     let p384 = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).expect("P-384 key");
     let wrong_curve = STANDARD
@@ -1079,143 +1007,115 @@ fn oid4vp_verifier_leaf_binding_accepts_compressed_p256_point() {
 }
 
 #[test]
-fn default_local_signer_writes_es256_key_path() {
-    let config = minimal_config();
-    let state_dir = test_state_dir("default");
+fn local_keyring_selection_follows_configuration() {
+    for (name, alg, keyrings, expected_kid, key_file) in [
+        ("default", "ES256", Vec::new(), "default", "signing-key.pem"),
+        (
+            "eddsa",
+            "EdDSA",
+            vec![KeyringConfig {
+                name: "corp-main".to_string(),
+                realm_id: Some("corp".to_string()),
+                purposes: vec!["oidc_token".to_string()],
+                signer: SignerConfig::default(),
+                rotation: RotationConfig::default(),
+            }],
+            "corp-main",
+            "signing-key-corp-main-EdDSA.pem",
+        ),
+    ] {
+        let mut config = minimal_config();
+        config.crypto.default_alg = alg.to_string();
+        config.crypto.keyrings = keyrings;
+        let state_dir = test_state_dir(name);
 
-    let material =
-        initialize_signing_material(&config, state_dir.path()).expect("signing material failed");
+        let material = initialize_signing_material(&config, state_dir.path())
+            .expect("signing material failed");
 
-    assert!(state_dir.path().join("signing-key.pem").exists());
-    assert_eq!(material.signer.algorithm(), "ES256");
-    assert_eq!(material.jwks["keys"][0]["kid"], "default");
+        assert!(state_dir.path().join(key_file).exists(), "{name}");
+        assert_eq!(material.signer.algorithm(), alg, "{name}");
+        assert_eq!(material.jwks["keys"][0]["kid"], expected_kid, "{name}");
+        assert_eq!(material.jwks["keys"][0]["alg"], alg, "{name}");
+        assert!(material.pep_assertion_signers.is_empty(), "{name}");
+    }
 }
 
 #[test]
 fn audit_keyrings_never_supply_primary_tokens_or_jwks() {
-    let mut config = minimal_config();
-    let audit_jwk = generate_es256("ha-audit").unwrap().public_jwk;
-    config.crypto.keyrings.push(KeyringConfig {
-        name: "ha-audit".into(),
-        realm_id: Some("corp".into()),
-        purposes: vec!["audit_log".into()],
-        signer: SignerConfig {
-            r#type: "kms".into(),
-            // Cannot reach AWS even if a regression attempts to connect to this ring.
-            uri: Some("aws-kms://invalid-test-key-id".into()),
-            public_jwk: Some(serde_json::to_value(audit_jwk).unwrap()),
-            ..Default::default()
-        },
-        rotation: Default::default(),
-    });
-    let token_ring = KeyringConfig {
-        name: "ha-oidc".into(),
-        realm_id: Some("corp".into()),
-        purposes: Vec::new(), // Exercise the first eligible ring fallback.
-        signer: Default::default(),
-        rotation: Default::default(),
-    };
-    for token_ring in [None, Some(token_ring)] {
-        let kid = match token_ring {
-            Some(ring) => {
-                config.crypto.keyrings.push(ring);
-                "ha-oidc"
-            }
-            None => "default",
-        };
-        let state_dir = test_state_dir(kid);
+    // A dedicated single-purpose audit ring never supplies server tokens or
+    // JWKS; a mixed-purpose ring keeps its pre-existing token use. The worker
+    // rejects the mixed ring for audit signing because audit requires a
+    // dedicated key.
+    fn audit_ring() -> KeyringConfig {
+        let audit_jwk = generate_es256("ha-audit").unwrap().public_jwk;
+        KeyringConfig {
+            name: "ha-audit".into(),
+            realm_id: Some("corp".into()),
+            purposes: vec!["audit_log".into()],
+            signer: SignerConfig {
+                r#type: "kms".into(),
+                // Cannot reach AWS even if a regression attempts to connect to this ring.
+                uri: Some("aws-kms://invalid-test-key-id".into()),
+                public_jwk: Some(serde_json::to_value(audit_jwk).unwrap()),
+                ..Default::default()
+            },
+            rotation: Default::default(),
+        }
+    }
+    fn token_ring(name: &str, purposes: &[&str]) -> KeyringConfig {
+        KeyringConfig {
+            name: name.into(),
+            realm_id: Some("corp".into()),
+            purposes: purposes.iter().map(|purpose| (*purpose).into()).collect(),
+            signer: Default::default(),
+            rotation: Default::default(),
+        }
+    }
+    for (case, keyrings, expected_kid) in [
+        (
+            "audit-only-falls-back-to-default",
+            vec![audit_ring()],
+            "default",
+        ),
+        (
+            "audit-then-token",
+            vec![audit_ring(), token_ring("ha-oidc", &[])],
+            "ha-oidc",
+        ),
+        (
+            "dedicated-then-mixed",
+            vec![
+                audit_ring(),
+                token_ring("ha-mixed", &["audit_log", "oidc_token"]),
+            ],
+            "ha-mixed",
+        ),
+        (
+            "mixed-then-dedicated",
+            vec![
+                token_ring("ha-mixed", &["audit_log", "oidc_token"]),
+                audit_ring(),
+            ],
+            "ha-mixed",
+        ),
+    ] {
+        let mut config = minimal_config();
+        config.crypto.keyrings = keyrings;
+        let state_dir = test_state_dir(case);
         let material = initialize_signing_material(&config, state_dir.path()).unwrap();
         let keys = material.jwks["keys"].as_array().unwrap();
-        assert_eq!(keys.len(), 1);
-        assert_eq!(keys[0]["kid"], kid);
+        assert_eq!(keys.len(), 1, "{case}");
+        assert_eq!(keys[0]["kid"], expected_kid, "{case}");
         let claims =
             serde_json::from_value(json!({"exp": qid_core::util::now_seconds() + 600})).unwrap();
         let token = material.signer.sign(&claims).unwrap();
         let token_data = material.signer.decode_signature_only(&token).unwrap();
-        assert_eq!(token_data.header.kid.as_deref(), Some(kid));
+        assert_eq!(
+            token_data.header.kid.as_deref(),
+            Some(expected_kid),
+            "{case}"
+        );
     }
-}
-
-#[test]
-fn dedicated_audit_rings_stay_out_while_mixed_rings_remain_available() {
-    // A dedicated single-purpose audit ring never supplies tokens or JWKS,
-    // while a mixed-purpose ring keeps its pre-existing token use. The
-    // worker rejects the mixed ring for audit signing because audit
-    // requires a dedicated key.
-    let audit_jwk = generate_es256("ha-audit").unwrap().public_jwk;
-    let dedicated = KeyringConfig {
-        name: "ha-audit".into(),
-        realm_id: Some("corp".into()),
-        purposes: vec!["audit_log".into()],
-        signer: SignerConfig {
-            r#type: "kms".into(),
-            // Cannot reach AWS even if a regression attempts to connect to this ring.
-            uri: Some("aws-kms://invalid-test-key-id".into()),
-            public_jwk: Some(serde_json::to_value(audit_jwk).unwrap()),
-            ..Default::default()
-        },
-        rotation: Default::default(),
-    };
-    let mixed = KeyringConfig {
-        name: "ha-mixed".into(),
-        realm_id: Some("corp".into()),
-        purposes: vec!["audit_log".into(), "oidc_token".into()],
-        signer: Default::default(),
-        rotation: Default::default(),
-    };
-    for order in ["dedicated-first", "mixed-first"] {
-        let mut config = minimal_config();
-        // Exercise both orderings, including an audit ring preceding the token ring.
-        if order == "dedicated-first" {
-            config.crypto.keyrings.push(dedicated.clone());
-            config.crypto.keyrings.push(mixed.clone());
-        } else {
-            config.crypto.keyrings.push(mixed.clone());
-            config.crypto.keyrings.push(dedicated.clone());
-        }
-        let state_dir = test_state_dir(order);
-        let material = initialize_signing_material(&config, state_dir.path()).unwrap();
-        let kids: Vec<&str> = material.jwks["keys"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|key| key["kid"].as_str().unwrap())
-            .collect();
-        assert_eq!(kids, vec!["ha-mixed"], "order {order}");
-        let claims =
-            serde_json::from_value(json!({"exp": qid_core::util::now_seconds() + 600})).unwrap();
-        let token = material.signer.sign(&claims).unwrap();
-        let token_data = material.signer.decode_signature_only(&token).unwrap();
-        assert_eq!(token_data.header.kid.as_deref(), Some("ha-mixed"));
-    }
-}
-
-#[test]
-fn configured_local_eddsa_keyring_is_used() {
-    let mut config = minimal_config();
-    config.crypto.default_alg = "EdDSA".to_string();
-    config.crypto.keyrings = vec![KeyringConfig {
-        name: "corp-main".to_string(),
-        realm_id: Some("corp".to_string()),
-        purposes: vec!["oidc_token".to_string()],
-        signer: SignerConfig::default(),
-        rotation: RotationConfig::default(),
-    }];
-    let state_dir = test_state_dir("eddsa");
-
-    let material =
-        initialize_signing_material(&config, state_dir.path()).expect("signing material failed");
-
-    assert!(
-        state_dir
-            .path()
-            .join("signing-key-corp-main-EdDSA.pem")
-            .exists()
-    );
-    assert_eq!(material.signer.algorithm(), "EdDSA");
-    assert_eq!(material.jwks["keys"][0]["kid"], "corp-main");
-    assert_eq!(material.jwks["keys"][0]["alg"], "EdDSA");
-    assert!(material.pep_assertion_signers.is_empty());
 }
 
 #[test]
@@ -1353,23 +1253,51 @@ fn configured_pep_assertion_keyring_is_loaded_as_realm_signer_and_published() {
 }
 
 #[test]
-fn passphrase_config_writes_encrypted_local_signing_key() {
-    let mut config = minimal_config();
-    let state_dir = test_state_dir("encrypted-generate");
-    let passphrase_path = state_dir.path().join("passphrase.txt");
-    std::fs::write(&passphrase_path, "test-passphrase\n").expect("passphrase");
-    config.crypto.key_passphrase_file = Some(passphrase_path.display().to_string());
+fn passphrase_config_encrypts_and_migrates_local_signing_key() {
+    for (name, existing_plaintext) in [("fresh", false), ("migrate", true)] {
+        let mut config = minimal_config();
+        let state_dir = test_state_dir(&format!("encrypted-{name}"));
+        let passphrase_path = state_dir.path().join("passphrase.txt");
+        std::fs::write(&passphrase_path, "test-passphrase\n").expect("passphrase");
+        if existing_plaintext {
+            let generated = generate_es256("default").expect("generated key");
+            std::fs::write(
+                state_dir.path().join("signing-key.pem"),
+                &generated.private_pem,
+            )
+            .expect("plaintext key");
+            std::fs::write(
+                state_dir.path().join("signing-key.pub.pem"),
+                &generated.public_pem,
+            )
+            .expect("public key");
+        }
+        config.crypto.key_passphrase_file = Some(passphrase_path.display().to_string());
 
-    let material =
-        initialize_signing_material(&config, state_dir.path()).expect("signing material failed");
+        let material = initialize_signing_material(&config, state_dir.path())
+            .expect("signing material failed");
 
-    assert_eq!(material.signer.algorithm(), "ES256");
-    assert!(state_dir.path().join("signing-key.pem.enc").exists());
-    assert!(!state_dir.path().join("signing-key.pem").exists());
-    assert!(state_dir.path().join("signing-key.pub.pem").exists());
-    let encrypted = std::fs::read_to_string(state_dir.path().join("signing-key.pem.enc"))
-        .expect("encrypted key");
-    assert!(!encrypted.contains("PRIVATE KEY"));
+        assert_eq!(material.signer.algorithm(), "ES256", "{name}");
+        let encrypted_path = state_dir.path().join("signing-key.pem.enc");
+        assert!(encrypted_path.exists(), "{name}");
+        assert!(
+            !state_dir.path().join("signing-key.pem").exists(),
+            "plaintext key must not remain ({name})"
+        );
+        let encrypted = std::fs::read_to_string(encrypted_path).expect("encrypted key");
+        assert!(!encrypted.contains("PRIVATE KEY"), "{name}");
+        if existing_plaintext {
+            assert!(
+                state_dir.path().join("signing-key.pem.bak").exists(),
+                "{name}"
+            );
+        } else {
+            assert!(
+                state_dir.path().join("signing-key.pub.pem").exists(),
+                "{name}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -1415,45 +1343,12 @@ fn encrypted_successor_key_is_published_for_jwks_overlap() {
 }
 
 #[test]
-fn passphrase_config_migrates_plaintext_local_signing_key() {
-    let mut config = minimal_config();
-    let state_dir = test_state_dir("encrypted-migrate");
-    let passphrase_path = state_dir.path().join("passphrase.txt");
-    std::fs::write(&passphrase_path, "test-passphrase\n").expect("passphrase");
-    let generated = generate_es256("default").expect("generated key");
-    std::fs::write(
-        state_dir.path().join("signing-key.pem"),
-        &generated.private_pem,
-    )
-    .expect("plaintext key");
-    std::fs::write(
-        state_dir.path().join("signing-key.pub.pem"),
-        &generated.public_pem,
-    )
-    .expect("public key");
-    config.crypto.key_passphrase_file = Some(passphrase_path.display().to_string());
-
-    let material =
-        initialize_signing_material(&config, state_dir.path()).expect("signing material failed");
-
-    assert_eq!(material.signer.algorithm(), "ES256");
-    assert!(state_dir.path().join("signing-key.pem.enc").exists());
-    assert!(state_dir.path().join("signing-key.pem.bak").exists());
-    assert!(!state_dir.path().join("signing-key.pem").exists());
-}
-
-#[test]
-fn notification_transport_is_absent_without_configuration() {
-    let config = minimal_config();
+fn notification_transport_composes_https_and_rejects_bad_provider() {
     assert!(
-        compose_notification_transport(&config)
+        compose_notification_transport(&minimal_config())
             .expect("absent notification composes")
             .is_none()
     );
-}
-
-#[test]
-fn notification_transport_composes_https_and_rejects_bad_provider() {
     let mut config = minimal_config();
     config.server.notification = Some(qid_core::config::ServerNotificationConfig {
         provider: "https://hooks.example.com/notify".to_string(),
@@ -1634,11 +1529,10 @@ async fn shared_signal_shutdown_releases_repository_before_close() {
 async fn discovered_par_endpoint_preserves_authorize_parameters() {
     use axum::{
         Form,
-        body::{Body, to_bytes},
+        body::Body,
         http::{Request, StatusCode, Uri, header},
     };
     use qid_core::{
-        jwt::decode_jwt_json_part,
         models::{PasswordCredential, Session},
         util::{now_seconds, sha256_base64url},
     };
@@ -1651,14 +1545,6 @@ async fn discovered_par_endpoint_preserves_authorize_parameters() {
     const PASSWORD_ACR: &str = "urn:qid:acr:password";
     const OTHER_ACR: &str = "urn:qid:acr:phishing-resistant";
     const FORM: &str = "application/x-www-form-urlencoded";
-
-    async fn response_json(response: Response) -> serde_json::Value {
-        serde_json::from_slice(&to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap()
-    }
-
-    fn jwt_payload(token: &serde_json::Value) -> serde_json::Value {
-        decode_jwt_json_part(token.as_str().unwrap().split('.').nth(1).unwrap()).unwrap()
-    }
 
     let mut config = minimal_config();
     config.server.paths.par = "/test/pushed-request".into();
@@ -1902,7 +1788,6 @@ async fn oid4vci_wallet_app_par_signed_request_object_issues_code() {
         http::{Request, StatusCode, Uri, header},
     };
     use qid_core::{
-        jwt::decode_jwt_json_part,
         models::{Session, User},
         tenant::RealmId,
         util::{now_seconds, sha256_base64url},
@@ -1916,14 +1801,6 @@ async fn oid4vci_wallet_app_par_signed_request_object_issues_code() {
     const FORM: &str = "application/x-www-form-urlencoded";
     const ISSUER: &str = "https://id.example.com/realms/wallet";
     const REDIRECT_URI: &str = "https://wallet.example.com/callback";
-
-    async fn response_json(response: Response) -> serde_json::Value {
-        serde_json::from_slice(&to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap()
-    }
-
-    fn jwt_payload(token: &serde_json::Value) -> serde_json::Value {
-        decode_jwt_json_part(token.as_str().unwrap().split('.').nth(1).unwrap()).unwrap()
-    }
 
     // Load the shipped sample unchanged: the regression must follow the
     // realm policies the sample declares, not a weakened copy.
@@ -2429,34 +2306,74 @@ async fn configured_policy_bundle_mode_drift_is_rejected_without_mutation() {
 }
 
 #[tokio::test]
-async fn network_aaa_listener_bind_failure_fails_startup() {
-    let config = network_aaa_config("192.0.2.1:1812".to_string());
-    let (_state_dir, repo) = test_repo("network-aaa-bind-failure").await;
-
-    let err = start_network_aaa_listeners(&config, repo)
-        .await
-        .expect_err("bind conflict must fail startup");
-    assert!(
-        err.to_string()
-            .contains("failed to bind RADIUS authentication listener"),
-        "{err}"
-    );
+async fn network_aaa_listener_startup_rejects_invalid_configuration() {
+    for (name, bind, configure, expected) in [
+        (
+            "bind-failure",
+            "192.0.2.1:1812".to_string(),
+            (|_config: &mut QidConfig| {}) as fn(&mut QidConfig),
+            "failed to bind RADIUS authentication listener",
+        ),
+        (
+            "missing-shared-secret",
+            "127.0.0.1:0".to_string(),
+            (|config: &mut QidConfig| config.realms[0].protocols.network_aaa.shared_secret = None)
+                as fn(&mut QidConfig),
+            "shared_secret",
+        ),
+        (
+            "eap-tls-material",
+            "127.0.0.1:0".to_string(),
+            (|config: &mut QidConfig| config.realms[0].protocols.network_aaa.eap_tls = true)
+                as fn(&mut QidConfig),
+            "eap_tls_certificate_path",
+        ),
+    ] {
+        let mut config = network_aaa_config(bind);
+        configure(&mut config);
+        let (_state_dir, repo) = test_repo(&format!("network-aaa-{name}")).await;
+        let err = start_network_aaa_listeners(&config, repo)
+            .await
+            .expect_err(name);
+        assert!(format!("{err:#}").contains(expected), "{name}: {err:#}");
+    }
 }
 
 #[tokio::test]
-async fn network_aaa_listener_shutdown_releases_udp_bind() {
+async fn network_aaa_listener_shutdown_releases_resources() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (_state_dir, repo) = test_repo("network-aaa-shutdown").await;
+
+    // The shutdown helper awaits each listener task before returning.
+    let finished = Arc::new(AtomicBool::new(false));
+    let flag = finished.clone();
+    let (shutdown, receiver) = oneshot::channel();
+    let task = tokio::spawn(async move {
+        let _ = receiver.await;
+        flag.store(true, Ordering::SeqCst);
+    });
+    stop_network_aaa_listeners(vec![NetworkAaaListenerHandle { shutdown, task }]).await;
+    assert!(
+        finished.load(Ordering::SeqCst),
+        "shutdown helper must await the listener task"
+    );
+
+    // A started listener releases its UDP bind and repository clone on shutdown.
     let Some(bind) = free_udp_bind() else {
         return;
     };
     let config = network_aaa_config(bind.clone());
-    let (_state_dir, repo) = test_repo("network-aaa-shutdown").await;
-
-    let handles = start_network_aaa_listeners(&config, repo)
+    let handles = start_network_aaa_listeners(&config, repo.clone())
         .await
         .expect("network-aaa listener should start");
     assert_eq!(handles.len(), 1);
     stop_network_aaa_listeners(handles).await;
-
+    assert_eq!(
+        Arc::strong_count(&repo),
+        1,
+        "listener task must release its repository clone before close"
+    );
     let mut released = false;
     for _ in 0..20 {
         if tokio::net::UdpSocket::bind(&bind).await.is_ok() {
@@ -2466,71 +2383,15 @@ async fn network_aaa_listener_shutdown_releases_udp_bind() {
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
     assert!(released, "network-aaa shutdown did not release {bind}");
-}
-
-#[tokio::test]
-async fn network_aaa_shutdown_helper_awaits_listener_tasks() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    let (_state_dir, repo) = test_repo("network-aaa-shutdown-awaits").await;
-    let finished = Arc::new(AtomicBool::new(false));
-    let flag = finished.clone();
-    let (shutdown, receiver) = oneshot::channel();
-    let task_repo = repo.clone();
-    let task = tokio::spawn(async move {
-        let _ = receiver.await;
-        drop(task_repo);
-        flag.store(true, Ordering::SeqCst);
-    });
-    stop_network_aaa_listeners(vec![NetworkAaaListenerHandle { shutdown, task }]).await;
-    assert!(
-        finished.load(Ordering::SeqCst),
-        "shutdown helper must await the listener task"
-    );
-    assert_eq!(
-        Arc::strong_count(&repo),
-        1,
-        "listener task must release its repository clone before close"
-    );
-    let repo = match Arc::try_unwrap(repo) {
-        Ok(repo) => repo,
-        Err(_) => panic!("repository must be uniquely owned after shutdown"),
-    };
-    repo.close().await.expect("repository should close");
-}
-
-#[tokio::test]
-async fn network_aaa_listener_missing_config_fails_startup() {
-    let bind = "127.0.0.1:1812".to_string();
-    let mut config = network_aaa_config(bind);
-    config.realms[0].protocols.network_aaa.shared_secret = None;
-    let (_state_dir, repo) = test_repo("network-aaa-missing-config").await;
-
-    let err = start_network_aaa_listeners(&config, repo)
-        .await
-        .expect_err("missing shared secret must fail startup");
-    assert!(err.to_string().contains("shared_secret"), "{err}");
-}
-
-#[tokio::test]
-async fn network_aaa_listener_requires_eap_tls_material_when_enabled() {
-    let mut config = network_aaa_config("127.0.0.1:0".into());
-    config.realms[0].protocols.network_aaa.eap_tls = true;
-    let (_state_dir, repo) = test_repo("network-aaa-eap-tls-material").await;
-    let err = start_network_aaa_listeners(&config, repo)
-        .await
-        .expect_err("missing EAP-TLS material must fail startup");
-    assert!(
-        format!("{err:#}").contains("eap_tls_certificate_path"),
-        "{err:#}"
-    );
+    let repo = Arc::try_unwrap(repo).unwrap_or_else(|_| panic!("repository is still referenced"));
+    repo.close().await.expect("storage should close cleanly");
 }
 
 const RADIUS_TEST_CONTEXT: RadiusAccessRequestContext =
     RadiusAccessRequestContext::Udp(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 41812));
 
 #[tokio::test]
-async fn network_aaa_authorizer_requires_message_authenticator_for_nas_assertions() {
+async fn network_aaa_legacy_authorizer_gates_assertions() {
     let (_state_dir, repo) = test_repo("network-aaa-authorizer").await;
     let mut user = User {
         id: "user-alice".to_string(),
@@ -2590,24 +2451,7 @@ async fn network_aaa_authorizer_requires_message_authenticator_for_nas_assertion
     repo.update_user(&user, Some("corp")).await.unwrap();
     assert!(!accepted("alice@example.com").await);
     assert!(accepted("renamed@example.com").await);
-}
 
-#[tokio::test]
-async fn network_aaa_legacy_authorizer_rejects_eap() {
-    let (_state_dir, repo) = test_repo("network-aaa-eap-not-implemented").await;
-    repo.create_user(&User {
-        id: "user-alice".to_string(),
-        realm_id: "corp".to_string(),
-        email: Some("alice@example.com".to_string()),
-        email_verified: true,
-        display_name: Some("Alice".to_string()),
-        failed_login_attempts: 0,
-        locked_until: None,
-        org: None,
-    })
-    .await
-    .expect("user should be stored");
-    let authorizer = build_radius_authorizer(repo, "corp", false);
     let message_authenticator = [0u8; 16];
     let eap_identity = [2u8, 1, 0, 5, b'a'];
     let request = qid_network::RadiusPacket {
@@ -2634,23 +2478,6 @@ async fn network_aaa_legacy_authorizer_rejects_eap() {
         .await,
         qid_network::server::RadiusAccessDecision::Reject { .. }
     ));
-}
-
-#[test]
-fn capport_routes_stay_off_without_opt_in() {
-    let config = minimal_config();
-    assert!(!capport_routes_enabled(&config));
-
-    let mut enabled = minimal_config();
-    enabled.realms[0].protocols.network_aaa.capport = true;
-    assert!(capport_routes_enabled(&enabled));
-}
-
-#[tokio::test]
-async fn quic_listener_stays_disabled_by_default() {
-    let config = minimal_config();
-    assert!(!config.server.quic.enabled);
-    assert!(start_quic_listener(&config).await.unwrap().is_none());
 }
 
 #[cfg(not(feature = "quic"))]

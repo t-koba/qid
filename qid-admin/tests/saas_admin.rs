@@ -1831,7 +1831,7 @@ async fn a_json_array_body_is_rejected_without_side_effects() {
 }
 
 #[tokio::test]
-async fn directory_delete_is_bound_to_the_path_realm() {
+async fn directory_mutations_are_bound_to_the_path_realm() {
     let (app, state, db) = setup().await;
     seed_saas_realm_client(&state).await;
     state
@@ -1868,41 +1868,116 @@ async fn directory_delete_is_bound_to_the_path_realm() {
         })
         .await
         .unwrap();
-    let request = |realm: &str, id: &str| {
-        Request::builder()
-            .method(Method::DELETE)
+    let request = |method: Method, realm: &str, id: &str| {
+        let is_update = method == Method::PUT;
+        let builder = Request::builder()
+            .method(method)
             .uri(format!("/admin/api/v1/{realm}/users/{id}"))
             .header("x-qid-admin-reason", "test")
             .header("x-qid-admin-actor", "directory@example.com")
-            .header("x-qid-admin-session-id", "directory-session")
-            .body(Body::empty())
-            .unwrap()
+            .header("x-qid-admin-session-id", "directory-session");
+        if is_update {
+            builder
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"email":"updated@example.com","display_name":"Updated","email_verified":true}"#,
+                ))
+                .unwrap()
+        } else {
+            builder.body(Body::empty()).unwrap()
+        }
     };
-    let response = app
+
+    for (case, method, id, expected_error) in [
+        (
+            "delete in a foreign realm",
+            Method::DELETE,
+            "directory-user",
+            None,
+        ),
+        ("delete a missing user", Method::DELETE, "missing", None),
+        (
+            "update in a foreign realm",
+            Method::PUT,
+            "directory-user",
+            Some(serde_json::json!({"error":"user directory-user not found"})),
+        ),
+        (
+            "update a missing user",
+            Method::PUT,
+            "missing",
+            Some(serde_json::json!({"error":"user not found"})),
+        ),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(request(method, "realm-saas", id))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{case}");
+        if let Some(expected) = expected_error {
+            assert_eq!(response_json(response).await, expected, "{case}");
+        }
+    }
+    let unchanged = state
+        .repo
+        .get_user_by_id("directory-user")
+        .await
+        .unwrap()
+        .expect("a rejected mutation must not delete the user");
+    assert_eq!(unchanged.email, None);
+    assert_eq!(unchanged.display_name, None);
+    assert!(!unchanged.email_verified);
+    assert!(
+        !state
+            .repo
+            .list_audit_events(None, 100)
+            .await
+            .unwrap()
+            .iter()
+            .any(|event| event.action == "user.update"),
+        "a rejected update must not be audited"
+    );
+
+    let updated = app
         .clone()
-        .oneshot(request("realm-saas", "directory-user"))
+        .oneshot(request(Method::PUT, "realm-other", "directory-user"))
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    assert!(
-        state
-            .repo
-            .get_user_by_id("directory-user")
-            .await
-            .unwrap()
-            .is_some()
+    assert_eq!(updated.status(), StatusCode::OK);
+    assert_eq!(
+        response_json(updated).await,
+        serde_json::json!({"id":"directory-user", "realm_id":"realm-other", "email":"updated@example.com", "display_name":"Updated", "email_verified":true})
     );
+    let stored = state
+        .repo
+        .get_user_by_id("directory-user")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.email.as_deref(), Some("updated@example.com"));
+    assert_eq!(stored.display_name.as_deref(), Some("Updated"));
+    assert!(stored.email_verified);
+    let audit = state.repo.list_audit_events(None, 100).await.unwrap();
+    let event = audit
+        .iter()
+        .find(|event| event.action == "user.update")
+        .expect("a successful update must be audited");
+    assert_eq!(event.realm_id.as_deref(), Some("realm-other"));
+    assert_eq!(event.target_type, "user");
+    assert_eq!(event.target_id, "directory-user");
+    assert_eq!(event.actor, "directory@example.com");
+    for changed in [
+        "email_changed",
+        "display_name_changed",
+        "email_verified_changed",
+    ] {
+        assert_eq!(event.metadata_json["operation"][changed], true, "{changed}");
+    }
+
     assert_eq!(
         app.clone()
-            .oneshot(request("realm-saas", "missing"))
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::NOT_FOUND
-    );
-    assert_eq!(
-        app.clone()
-            .oneshot(request("realm-other", "directory-user"))
+            .oneshot(request(Method::DELETE, "realm-other", "directory-user"))
             .await
             .unwrap()
             .status(),
@@ -1917,7 +1992,7 @@ async fn directory_delete_is_bound_to_the_path_realm() {
             .is_none()
     );
     assert_eq!(
-        app.oneshot(request("realm-other", "directory-user"))
+        app.oneshot(request(Method::DELETE, "realm-other", "directory-user"))
             .await
             .unwrap()
             .status(),
@@ -2038,135 +2113,6 @@ async fn service_account_delete_is_bound_to_the_path_realm_and_audits_success() 
     assert_eq!(event.realm_id.as_deref(), Some("realm-saas"));
     assert_eq!(event.target_type, "service_account");
     assert_eq!(event.target_id, local.id);
-    db.close().await;
-}
-
-#[tokio::test]
-async fn directory_update_is_bound_to_the_path_realm() {
-    let (app, state, db) = setup().await;
-    seed_saas_realm_client(&state).await;
-    state
-        .repo
-        .create_realm(
-            &"tenant-saas".into(),
-            &"realm-other".into(),
-            "https://other.example.com",
-            None,
-        )
-        .await
-        .unwrap();
-    seed_elevated_admin(
-        &state,
-        "admin-directory",
-        "tenant-saas",
-        "directory@example.com",
-        "directory.admin",
-        "directory-session",
-        "realm-saas",
-    )
-    .await;
-    state
-        .repo
-        .create_user(&User {
-            id: "directory-user".into(),
-            realm_id: "realm-other".into(),
-            email: None,
-            email_verified: false,
-            display_name: None,
-            failed_login_attempts: 0,
-            locked_until: None,
-            org: None,
-        })
-        .await
-        .unwrap();
-    let request = |realm: &str, id: &str| {
-        Request::builder()
-            .method(Method::PUT)
-            .uri(format!("/admin/api/v1/{realm}/users/{id}"))
-            .header("content-type", "application/json")
-            .header("x-qid-admin-reason", "test")
-            .header("x-qid-admin-actor", "directory@example.com")
-            .header("x-qid-admin-session-id", "directory-session")
-            .body(Body::from(
-                r#"{"email":"updated@example.com","display_name":"Updated","email_verified":true}"#,
-            ))
-            .unwrap()
-    };
-    let foreign = app
-        .clone()
-        .oneshot(request("realm-saas", "directory-user"))
-        .await
-        .unwrap();
-    assert_eq!(foreign.status(), StatusCode::NOT_FOUND);
-    let foreign_body = response_json(foreign).await;
-    let missing = app
-        .clone()
-        .oneshot(request("realm-saas", "missing"))
-        .await
-        .unwrap();
-    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
-    assert_eq!(
-        response_json(missing).await,
-        serde_json::json!({"error":"user not found"})
-    );
-    assert_eq!(
-        foreign_body,
-        serde_json::json!({"error":"user directory-user not found"})
-    );
-    let unchanged = state
-        .repo
-        .get_user_by_id("directory-user")
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(unchanged.email, None);
-    assert_eq!(unchanged.display_name, None);
-    assert!(!unchanged.email_verified);
-    assert!(
-        !state
-            .repo
-            .list_audit_events(None, 100)
-            .await
-            .unwrap()
-            .iter()
-            .any(|e| e.action == "user.update")
-    );
-    let success = app
-        .oneshot(request("realm-other", "directory-user"))
-        .await
-        .unwrap();
-    assert_eq!(success.status(), StatusCode::OK);
-    assert_eq!(
-        response_json(success).await,
-        serde_json::json!({"id":"directory-user", "realm_id":"realm-other", "email":"updated@example.com", "display_name":"Updated", "email_verified":true})
-    );
-    let stored = state
-        .repo
-        .get_user_by_id("directory-user")
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(stored.email.as_deref(), Some("updated@example.com"));
-    assert_eq!(stored.display_name.as_deref(), Some("Updated"));
-    assert!(stored.email_verified);
-    let audit = state.repo.list_audit_events(None, 100).await.unwrap();
-    let event = audit
-        .iter()
-        .find(|event| event.action == "user.update")
-        .unwrap();
-    assert_eq!(event.realm_id.as_deref(), Some("realm-other"));
-    assert_eq!(event.target_type, "user");
-    assert_eq!(event.target_id, "directory-user");
-    assert_eq!(event.actor, "directory@example.com");
-    assert_eq!(event.metadata_json["operation"]["email_changed"], true);
-    assert_eq!(
-        event.metadata_json["operation"]["display_name_changed"],
-        true
-    );
-    assert_eq!(
-        event.metadata_json["operation"]["email_verified_changed"],
-        true
-    );
     db.close().await;
 }
 

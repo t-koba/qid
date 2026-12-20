@@ -315,89 +315,15 @@ fn main() -> anyhow::Result<()> {
 }
 
 async fn run(args: &Args, config: QidConfig) -> anyhow::Result<()> {
-    let primary_config_path = args
-        .config
-        .last()
-        .context("at least one config path is required")?;
-    let plan = qid_core::plan::RuntimePlan::from_config(&config)
-        .context("runtime plan validation failed")?;
-    let diagnostics = build_check_report(&config, &plan, primary_config_path);
-    log_and_reject_diagnostic_checks(&diagnostics.checks, "preflight")?;
-
-    // Verifier-grade ingress-key preflight before any metrics, storage,
-    // signing or listener side effects; parsed once and reused below.
-    let http_signature_config = if config.server.http_message_signatures.enabled {
-        Some(qid_http::middleware::HttpMessageSignatureConfig::for_server_config(&config.server)?)
-    } else {
-        None
-    };
-
+    let primary_config_path = preflight_config(args, &config)?;
+    let http_signature_config = ingress_signature_config(&config)?;
     let password_contexts = qid_crypto::resolve_password_contexts(&config)?;
+    start_metrics_exporter(&config);
 
-    // Start Prometheus metrics exporter if configured.
-    if let Err(e) = qid_observability::metrics::init_metrics(&config.observability.metrics.listen) {
-        tracing::warn!(error = %e, "failed to start metrics exporter");
-    }
-
-    // Initialize storage.
-    let storage_url = config
-        .storage
-        .primary
-        .resolve_url_or("sqlite:qid.db")
-        .context("failed to resolve storage URL")?;
-    warn_when_file_storage_uses_distributed_cache(&config, &storage_url);
-    let repo = Arc::new(
-        AnyRepository::connect_with_file_flush_mode(&storage_url, file_flush_mode(&config)?)
-            .await
-            .context("failed to connect to storage")?,
-    );
-    seed_configured_realms_and_clients(&repo, &config, primary_config_path)
-        .await
-        .context("failed to seed configured realms and clients")?;
-    let storage_diagnostics = match check_storage_saas_with_repo(&config, repo.as_ref()).await {
-        Ok(checks) => checks,
-        Err(message) => vec![CheckItem {
-            name: "storage.saas".to_string(),
-            status: CheckStatus::Error,
-            message,
-        }],
-    };
-    log_and_reject_diagnostic_checks(&storage_diagnostics, "storage")?;
-
-    // Initialize signing key.
-    let state_dir = state_dir(primary_config_path);
-    let signing_material = initialize_signing_material(&config, &state_dir)
-        .context("failed to initialize signing key")?;
-
-    // Build shared state.
-    let mut shared_state = SharedState::new_with_pep_assertion_signers(
-        config.clone(),
-        repo.clone(),
-        signing_material.signer.clone(),
-        signing_material.pep_assertion_signers,
-        signing_material.jwks,
-    )?;
-    shared_state.vc_issuer_signers = signing_material.vc_issuer_signers;
-    shared_state.vc_verifier_signers = signing_material.vc_verifier_signers;
-    shared_state.password_credentials = password_contexts;
-    shared_state = shared_state.with_shared_cache(
-        build_shared_cache(&config).context("failed to initialize shared cache")?,
-    );
-    shared_state.workload_cas = signing_material.workload_cas;
-    if let Some(transport) =
-        compose_notification_transport(&config).context("invalid server.notification")?
-    {
-        shared_state = shared_state.with_notification_transport(transport);
-    }
-    let state: AppState = Arc::new(shared_state);
-    let addr: std::net::SocketAddr =
-        state
-            .plan
-            .listen
-            .parse()
-            .map_err(|e| qid_core::error::QidError::Config {
-                message: format!("invalid listen address {}: {e}", state.plan.listen),
-            })?;
+    let repo = initialize_storage(&config, primary_config_path).await?;
+    let signing_material = initialize_signing_keys(&config, primary_config_path)?;
+    let state = build_shared_state(&config, repo.clone(), signing_material, password_contexts)?;
+    let addr = listen_address(&state)?;
 
     let signal = shutdown_signal().context("failed to install shutdown signal handler")?;
     let network_aaa_listeners = start_network_aaa_listeners(&config, repo.clone())
@@ -409,6 +335,151 @@ async fn run(args: &Args, config: QidConfig) -> anyhow::Result<()> {
     // Load a default policy engine if none is configured.
     let _policy_engine = NativePolicyEngine::new();
 
+    let app = build_http_app(&config, &state, http_signature_config);
+    let (listener, quic_listener, network_aaa_listeners) =
+        bind_http_listeners(&config, &addr, network_aaa_listeners).await?;
+
+    let (network_aaa_shutdown_senders, network_aaa_listener_tasks) =
+        split_network_aaa_handles(network_aaa_listeners);
+    // Route construction must be side-effect free: retain publisher owners
+    // only after every listener started successfully.
+    let shared_signal_publishers = install_shared_signal_publishers(&config, &state);
+    let logout_delivery_worker = qid_oidc::start_logout_delivery_worker(state.clone())
+        .context("failed to initialize OIDC logout delivery worker")?;
+    let shutdown = shutdown_future(signal, network_aaa_shutdown_senders, quic_listener);
+
+    let serve_result = serve_http(&config, listener, app, shutdown).await;
+
+    // Stop network listeners and publishers even if serving returned with an
+    // error. Their tasks can retain repository state, so join them before
+    // dropping AppState and closing storage.
+    shutdown_background_services(
+        logout_delivery_worker,
+        shared_signal_publishers,
+        network_aaa_listener_tasks,
+        state,
+        repo,
+    )
+    .await?;
+    serve_result
+}
+
+/// Validate the runtime configuration and return the primary config path.
+fn preflight_config<'a>(args: &'a Args, config: &QidConfig) -> anyhow::Result<&'a Path> {
+    let primary_config_path = args
+        .config
+        .last()
+        .context("at least one config path is required")?;
+    let plan = qid_core::plan::RuntimePlan::from_config(config)
+        .context("runtime plan validation failed")?;
+    let diagnostics = build_check_report(config, &plan, primary_config_path);
+    log_and_reject_diagnostic_checks(&diagnostics.checks, "preflight")?;
+    Ok(primary_config_path)
+}
+
+/// Verifier-grade ingress-key preflight before any metrics, storage, signing or
+/// listener side effects; parsed once and reused when building routes.
+fn ingress_signature_config(
+    config: &QidConfig,
+) -> anyhow::Result<Option<qid_http::middleware::HttpMessageSignatureConfig>> {
+    if config.server.http_message_signatures.enabled {
+        Ok(Some(
+            qid_http::middleware::HttpMessageSignatureConfig::for_server_config(&config.server)?,
+        ))
+    } else {
+        Ok(None)
+    }
+}
+
+fn start_metrics_exporter(config: &QidConfig) {
+    if let Err(e) = qid_observability::metrics::init_metrics(&config.observability.metrics.listen) {
+        tracing::warn!(error = %e, "failed to start metrics exporter");
+    }
+}
+
+async fn initialize_storage(
+    config: &QidConfig,
+    primary_config_path: &Path,
+) -> anyhow::Result<Arc<AnyRepository>> {
+    let storage_url = config
+        .storage
+        .primary
+        .resolve_url_or("sqlite:qid.db")
+        .context("failed to resolve storage URL")?;
+    warn_when_file_storage_uses_distributed_cache(config, &storage_url);
+    let repo = Arc::new(
+        AnyRepository::connect_with_file_flush_mode(&storage_url, file_flush_mode(config)?)
+            .await
+            .context("failed to connect to storage")?,
+    );
+    seed_configured_realms_and_clients(&repo, config, primary_config_path)
+        .await
+        .context("failed to seed configured realms and clients")?;
+    let storage_diagnostics = match check_storage_saas_with_repo(config, repo.as_ref()).await {
+        Ok(checks) => checks,
+        Err(message) => vec![CheckItem {
+            name: "storage.saas".to_string(),
+            status: CheckStatus::Error,
+            message,
+        }],
+    };
+    log_and_reject_diagnostic_checks(&storage_diagnostics, "storage")?;
+    Ok(repo)
+}
+
+fn initialize_signing_keys(
+    config: &QidConfig,
+    primary_config_path: &Path,
+) -> anyhow::Result<signing_material::SigningMaterial> {
+    let state_dir = state_dir(primary_config_path);
+    initialize_signing_material(config, &state_dir).context("failed to initialize signing key")
+}
+
+fn build_shared_state(
+    config: &QidConfig,
+    repo: Arc<AnyRepository>,
+    signing_material: signing_material::SigningMaterial,
+    password_contexts: BTreeMap<String, Arc<dyn qid_core::state::PasswordCredentials>>,
+) -> anyhow::Result<AppState> {
+    let mut shared_state = SharedState::new_with_pep_assertion_signers(
+        config.clone(),
+        repo,
+        signing_material.signer.clone(),
+        signing_material.pep_assertion_signers,
+        signing_material.jwks,
+    )?;
+    shared_state.vc_issuer_signers = signing_material.vc_issuer_signers;
+    shared_state.vc_verifier_signers = signing_material.vc_verifier_signers;
+    shared_state.password_credentials = password_contexts;
+    shared_state = shared_state.with_shared_cache(
+        build_shared_cache(config).context("failed to initialize shared cache")?,
+    );
+    shared_state.workload_cas = signing_material.workload_cas;
+    if let Some(transport) =
+        compose_notification_transport(config).context("invalid server.notification")?
+    {
+        shared_state = shared_state.with_notification_transport(transport);
+    }
+    Ok(Arc::new(shared_state))
+}
+
+fn listen_address(state: &AppState) -> anyhow::Result<std::net::SocketAddr> {
+    let addr = state
+        .plan
+        .listen
+        .parse()
+        .map_err(|e| qid_core::error::QidError::Config {
+            message: format!("invalid listen address {}: {e}", state.plan.listen),
+        })?;
+    Ok(addr)
+}
+
+/// Assemble the complete HTTP router, including protocol surfaces and middleware.
+fn build_http_app(
+    config: &QidConfig,
+    state: &AppState,
+    http_signature_config: Option<qid_http::middleware::HttpMessageSignatureConfig>,
+) -> Router<()> {
     let paths = &config.server.paths;
     let oauth_router = if let Some(sig_config) = http_signature_config {
         signed_oauth_routes::<AnyRepository>(paths, config.server.max_dcr_request_bytes)
@@ -455,19 +526,31 @@ async fn run(args: &Args, config: QidConfig) -> anyhow::Result<()> {
         .merge(qid_iga::iga_routes::<AnyRepository>());
 
     // CAPPORT stays off unless at least one realm enables network_aaa.capport.
-    if capport_routes_enabled(&config) {
+    if capport_routes_enabled(config) {
         app = app.merge(captive_portal_routes::<AnyRepository>(paths));
     }
 
-    app = merge_optional_protocol_routes(app, &config, &state);
+    app = merge_optional_protocol_routes(app, config, state);
 
     if matches!(config.profile, DeploymentProfile::Vc) {
         app = app.merge(qid_vc::vc_routes::<AnyRepository>());
     }
 
-    let app = with_http_middleware(app, &config, state.clone());
+    with_http_middleware(app, config, state.clone())
+}
 
-    let listener = match tokio::net::TcpListener::bind(&addr).await {
+/// Bind the TCP and optional QUIC listeners. On failure, stop the already
+/// started network-AAA listeners before returning the startup error.
+async fn bind_http_listeners(
+    config: &QidConfig,
+    addr: &std::net::SocketAddr,
+    network_aaa_listeners: Vec<network_aaa::NetworkAaaListenerHandle>,
+) -> anyhow::Result<(
+    tokio::net::TcpListener,
+    Option<QuicListenerShutdown>,
+    Vec<network_aaa::NetworkAaaListenerHandle>,
+)> {
+    let listener = match tokio::net::TcpListener::bind(addr).await {
         Ok(listener) => listener,
         Err(e) => {
             stop_network_aaa_listeners(network_aaa_listeners).await;
@@ -478,7 +561,7 @@ async fn run(args: &Args, config: QidConfig) -> anyhow::Result<()> {
         }
     };
 
-    let quic_listener = match start_quic_listener(&config).await {
+    let quic_listener = match start_quic_listener(config).await {
         Ok(quic_listener) => quic_listener,
         Err(error) => {
             stop_network_aaa_listeners(network_aaa_listeners).await;
@@ -486,26 +569,42 @@ async fn run(args: &Args, config: QidConfig) -> anyhow::Result<()> {
         }
     };
 
-    let mut network_aaa_shutdown_senders = Vec::with_capacity(network_aaa_listeners.len());
-    let mut network_aaa_listener_tasks = Vec::with_capacity(network_aaa_listeners.len());
-    for handle in network_aaa_listeners {
-        network_aaa_shutdown_senders.push(handle.shutdown);
-        network_aaa_listener_tasks.push(handle.task);
-    }
-    // Route construction must be side-effect free: retain publisher owners
-    // only after every listener started successfully.
-    let shared_signal_publishers = install_shared_signal_publishers(&config, &state);
-    let logout_delivery_worker = qid_oidc::start_logout_delivery_worker(state.clone())
-        .context("failed to initialize OIDC logout delivery worker")?;
-    let shutdown = async move {
-        signal.await;
-        for sender in network_aaa_shutdown_senders {
-            let _ = sender.send(());
-        }
-        stop_quic_listener(quic_listener).await;
-    };
+    Ok((listener, quic_listener, network_aaa_listeners))
+}
 
-    let serve_result: anyhow::Result<()> = if let Some(tls) = &config.server.tls {
+fn split_network_aaa_handles(
+    handles: Vec<network_aaa::NetworkAaaListenerHandle>,
+) -> (Vec<oneshot::Sender<()>>, Vec<tokio::task::JoinHandle<()>>) {
+    let mut shutdown_senders = Vec::with_capacity(handles.len());
+    let mut listener_tasks = Vec::with_capacity(handles.len());
+    for handle in handles {
+        shutdown_senders.push(handle.shutdown);
+        listener_tasks.push(handle.task);
+    }
+    (shutdown_senders, listener_tasks)
+}
+
+/// Signal network-AAA listeners and stop the QUIC listener once the process
+/// receives a shutdown signal.
+async fn shutdown_future(
+    signal: impl std::future::Future<Output = ()> + Send + 'static,
+    network_aaa_shutdown_senders: Vec<oneshot::Sender<()>>,
+    quic_listener: Option<QuicListenerShutdown>,
+) {
+    signal.await;
+    for sender in network_aaa_shutdown_senders {
+        let _ = sender.send(());
+    }
+    stop_quic_listener(quic_listener).await;
+}
+
+async fn serve_http(
+    config: &QidConfig,
+    listener: tokio::net::TcpListener,
+    app: Router<()>,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+) -> anyhow::Result<()> {
+    if let Some(tls) = &config.server.tls {
         tls::serve_https(tls, listener, app, shutdown).await
     } else {
         info!(tls = false, "listening without TLS");
@@ -519,11 +618,18 @@ async fn run(args: &Args, config: QidConfig) -> anyhow::Result<()> {
                 message: format!("server error: {e}"),
             })
             .map_err(anyhow::Error::from)
-    };
+    }
+}
 
-    // Stop network listeners and publishers even if serving returned with an
-    // error. Their tasks can retain repository state, so join them before
-    // dropping AppState and closing storage.
+/// Stop background workers, join network-AAA tasks, then drop the application
+/// state and close storage. Runs even when serving returned an error.
+async fn shutdown_background_services(
+    logout_delivery_worker: qid_oidc::LogoutDeliveryWorker,
+    shared_signal_publishers: Vec<qid_oidc::shared_signals::PublisherRegistration>,
+    network_aaa_listener_tasks: Vec<tokio::task::JoinHandle<()>>,
+    state: AppState,
+    repo: Arc<AnyRepository>,
+) -> anyhow::Result<()> {
     let publisher_deadline =
         TokioInstant::now() + Duration::from_secs(RUNTIME_SHUTDOWN_TIMEOUT_SECS);
     logout_delivery_worker
@@ -539,8 +645,6 @@ async fn run(args: &Args, config: QidConfig) -> anyhow::Result<()> {
     repo.close()
         .await
         .context("failed to close storage during shutdown")?;
-    serve_result?;
-
     Ok(())
 }
 

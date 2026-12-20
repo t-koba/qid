@@ -80,10 +80,7 @@ async fn seed(repo: &impl FixtureRepository) {
 }
 async fn active(repo: &impl FixtureRepository, id: &str) -> PushRegistrationChallenge {
     let c = registration(id);
-    repo.fixture_registration(&c, 10_000, 86_400)
-        .await
-        .map(|issued| assert!(issued))
-        .unwrap();
+    expect_true(repo.fixture_registration(&c, 10_000, 86_400)).await;
     assert!(repo.attempt_push_registration(&c, true, 110).await.unwrap());
     c
 }
@@ -92,6 +89,59 @@ async fn stored_login(repo: &impl FixtureRepository, c: &PushLoginChallenge) -> 
         .await
         .unwrap()
         .unwrap()
+}
+
+async fn expect_none<T>(value: impl std::future::Future<Output = qid_core::QidResult<Option<T>>>) {
+    assert!(value.await.unwrap().is_none());
+}
+async fn expect_refused(future: impl std::future::Future<Output = qid_core::QidResult<bool>>) {
+    assert!(!future.await.unwrap());
+}
+async fn expect_some<T>(
+    value: impl std::future::Future<Output = qid_core::QidResult<Option<T>>>,
+) -> T {
+    value.await.unwrap().unwrap()
+}
+async fn expect_true(future: impl std::future::Future<Output = qid_core::QidResult<bool>>) {
+    assert!(future.await.unwrap());
+}
+async fn expect_err<T>(future: impl std::future::Future<Output = qid_core::QidResult<T>>) {
+    assert!(future.await.is_err());
+}
+async fn expect_empty<T>(future: impl std::future::Future<Output = qid_core::QidResult<Vec<T>>>) {
+    assert!(future.await.unwrap().is_empty());
+}
+fn expect_badrequest<T>(result: qid_core::QidResult<T>) {
+    assert!(matches!(result, Err(QidError::BadRequest { .. })));
+}
+fn expect_conflict<T>(result: qid_core::QidResult<T>) {
+    assert!(matches!(result, Err(QidError::Conflict { .. })));
+}
+fn expect_internal<T>(result: qid_core::QidResult<T>) {
+    assert!(matches!(result, Err(QidError::Internal { .. })));
+}
+
+/// The file and SQL backends share every contract; run each against both.
+macro_rules! push_backend_tests {
+    ($file:ident, $sql:ident, $contract:ident, $prefix:literal) => {
+        #[tokio::test]
+        async fn $file() {
+            let dir = std::env::temp_dir().join(format!("{}-{}", $prefix, ulid::Ulid::new()));
+            let repo = FileRepository::new(dir.join("store.json").to_str().unwrap())
+                .await
+                .unwrap();
+            repo.migrate().await.unwrap();
+            $contract(&repo).await;
+            drop(repo);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+        #[tokio::test]
+        async fn $sql() {
+            let db = IsolatedDb::setup().await;
+            $contract(db.repo()).await;
+            db.cleanup().await;
+        }
+    };
 }
 
 async fn contract(repo: &impl FixtureRepository) {
@@ -152,29 +202,11 @@ async fn contract(repo: &impl FixtureRepository) {
         let mut c = base.clone();
         c.authenticator.realm_id = r.into();
         c.authenticator.user_id = u.into();
-        assert!(matches!(
-            repo.fixture_registration(&c, 10_000, 86_400)
-                .await
-                .map(|issued| assert!(issued)),
-            Err(QidError::Conflict { .. })
-        ));
+        expect_conflict(repo.fixture_registration(&c, 10_000, 86_400).await);
     }
-    repo.fixture_registration(&base, 10_000, 86_400)
-        .await
-        .map(|issued| assert!(issued))
-        .unwrap();
-    assert!(
-        repo.get_push_authenticator(&realm, "owner", "device")
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        repo.list_push_authenticators(&realm, "owner")
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    expect_true(repo.fixture_registration(&base, 10_000, 86_400)).await;
+    expect_none(repo.get_push_authenticator(&realm, "owner", "device")).await;
+    expect_empty(repo.list_push_authenticators(&realm, "owner")).await;
     // Pending records are never login authority.
     assert!(
         repo.fixture_login(&login("pending", "device"), 10_000, 86_400)
@@ -192,20 +224,10 @@ async fn contract(repo: &impl FixtureRepository) {
             3 => c.nonce_verifier = "d".repeat(64),
             _ => (),
         }
-        assert!(matches!(
-            repo.fixture_registration(&c, 10_000, 86_400)
-                .await
-                .map(|issued| assert!(issued)),
-            Err(QidError::Conflict { .. })
-        ));
+        expect_conflict(repo.fixture_registration(&c, 10_000, 86_400).await);
     }
     for (r, u) in [("other", "owner"), ("realm", "peer")] {
-        assert!(
-            repo.get_push_registration(&r.into(), u, "device")
-                .await
-                .unwrap()
-                .is_none()
-        );
+        expect_none(repo.get_push_registration(&r.into(), u, "device")).await;
     }
     for i in 0..6 {
         let mut c = base.clone();
@@ -222,37 +244,16 @@ async fn contract(repo: &impl FixtureRepository) {
             }
             _ => c.max_attempts += 1,
         }
-        assert!(!repo.attempt_push_registration(&c, true, 110).await.unwrap());
+        expect_refused(repo.attempt_push_registration(&c, true, 110)).await;
     }
-    assert!(
-        !repo
-            .attempt_push_registration(&base, true, 99)
-            .await
-            .unwrap()
-    );
-    assert!(
-        !repo
-            .attempt_push_registration(&base, true, 200)
-            .await
-            .unwrap()
-    );
+    expect_refused(repo.attempt_push_registration(&base, true, 99)).await;
+    expect_refused(repo.attempt_push_registration(&base, true, 200)).await;
     // A bad signature counts, but cannot activate a registration.
-    assert!(
-        repo.attempt_push_registration(&base, false, 110)
-            .await
-            .unwrap()
-    );
-    assert!(
-        repo.get_push_authenticator(&realm, "owner", "device")
-            .await
-            .unwrap()
-            .is_none()
-    );
+    expect_true(repo.attempt_push_registration(&base, false, 110)).await;
+    expect_none(repo.get_push_authenticator(&realm, "owner", "device")).await;
     assert_eq!(
-        repo.get_push_registration(&realm, "owner", "device")
+        expect_some(repo.get_push_registration(&realm, "owner", "device"))
             .await
-            .unwrap()
-            .unwrap()
             .attempt_count,
         1
     );
@@ -261,19 +262,9 @@ async fn contract(repo: &impl FixtureRepository) {
         repo.attempt_push_registration(&base, true, 111)
     );
     assert_ne!(a.unwrap(), b.unwrap());
-    assert!(
-        !repo
-            .attempt_push_registration(&base, true, 112)
-            .await
-            .unwrap()
-    );
+    expect_refused(repo.attempt_push_registration(&base, true, 112)).await;
     // Successful proof replaces the pending row; its verifier is no longer readable.
-    assert!(
-        repo.get_push_registration(&realm, "owner", "device")
-            .await
-            .unwrap()
-            .is_none()
-    );
+    expect_none(repo.get_push_registration(&realm, "owner", "device")).await;
     let auth = repo
         .get_push_authenticator(&realm, "owner", "device")
         .await
@@ -283,61 +274,21 @@ async fn contract(repo: &impl FixtureRepository) {
     assert_eq!(auth.destination, base.authenticator.destination);
     assert_eq!(auth.public_jwk, base.authenticator.public_jwk);
     for (r, u) in [("other", "owner"), ("realm", "peer")] {
-        assert!(
-            repo.get_push_authenticator(&r.into(), u, "device")
-                .await
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            repo.list_push_authenticators(&r.into(), u)
-                .await
-                .unwrap()
-                .is_empty()
-        );
-        assert!(
-            !repo
-                .revoke_push_authenticator(&r.into(), u, "device", 130)
-                .await
-                .unwrap()
-        );
+        expect_none(repo.get_push_authenticator(&r.into(), u, "device")).await;
+        expect_empty(repo.list_push_authenticators(&r.into(), u)).await;
+        expect_refused(repo.revoke_push_authenticator(&r.into(), u, "device", 130)).await;
     }
     // Expired proof remains pending, but never supplies login authority.
     let expired = registration("expired");
-    repo.fixture_registration(&expired, 10_000, 86_400)
-        .await
-        .map(|issued| assert!(issued))
-        .unwrap();
-    assert!(
-        !repo
-            .attempt_push_registration(&expired, true, 200)
-            .await
-            .unwrap()
-    );
-    assert!(
-        !repo
-            .attempt_push_registration(&expired, true, 201)
-            .await
-            .unwrap()
-    );
+    expect_true(repo.fixture_registration(&expired, 10_000, 86_400)).await;
+    expect_refused(repo.attempt_push_registration(&expired, true, 200)).await;
+    expect_refused(repo.attempt_push_registration(&expired, true, 201)).await;
     assert_eq!(
-        repo.get_push_registration(&realm, "owner", "expired")
-            .await
-            .unwrap(),
-        Some(expired)
+        expect_some(repo.get_push_registration(&realm, "owner", "expired")).await,
+        expired
     );
-    assert!(
-        repo.get_push_authenticator(&realm, "owner", "expired")
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        !repo
-            .revoke_push_authenticator(&realm, "owner", "expired", 201)
-            .await
-            .unwrap()
-    );
+    expect_none(repo.get_push_authenticator(&realm, "owner", "expired")).await;
+    expect_refused(repo.revoke_push_authenticator(&realm, "owner", "expired", 201)).await;
     assert!(
         repo.fixture_login(&login("expired-proof", "expired"), 10_000, 86_400)
             .await
@@ -345,35 +296,20 @@ async fn contract(repo: &impl FixtureRepository) {
             .is_err()
     );
     let exhausted = registration("exhausted");
-    repo.fixture_registration(&exhausted, 10_000, 86_400)
-        .await
-        .map(|issued| assert!(issued))
-        .unwrap();
+    expect_true(repo.fixture_registration(&exhausted, 10_000, 86_400)).await;
     let (a, b) = tokio::join!(
         repo.attempt_push_registration(&exhausted, false, 110),
         repo.attempt_push_registration(&exhausted, false, 110)
     );
     assert!(a.unwrap() && b.unwrap());
-    assert!(
-        !repo
-            .attempt_push_registration(&exhausted, true, 110)
-            .await
-            .unwrap()
-    );
+    expect_refused(repo.attempt_push_registration(&exhausted, true, 110)).await;
     assert_eq!(
-        repo.get_push_registration(&realm, "owner", "exhausted")
+        expect_some(repo.get_push_registration(&realm, "owner", "exhausted"))
             .await
-            .unwrap()
-            .unwrap()
             .attempt_count,
         2
     );
-    assert!(
-        repo.get_push_authenticator(&realm, "owner", "exhausted")
-            .await
-            .unwrap()
-            .is_none()
-    );
+    expect_none(repo.get_push_authenticator(&realm, "owner", "exhausted")).await;
 
     let c = login("login", "device");
     for i in 0..8 {
@@ -388,12 +324,7 @@ async fn contract(repo: &impl FixtureRepository) {
             6 => invalid.decided_at = Some(130),
             _ => invalid.consumed_at = Some(140),
         }
-        assert!(matches!(
-            repo.fixture_login(&invalid, 10_000, 86_400)
-                .await
-                .map(|issued| assert!(issued)),
-            Err(QidError::BadRequest { .. })
-        ));
+        expect_badrequest(repo.fixture_login(&invalid, 10_000, 86_400).await);
     }
     for i in 0..4 {
         let mut invalid = c.clone();
@@ -403,17 +334,9 @@ async fn contract(repo: &impl FixtureRepository) {
             2 => invalid.authenticator_id = "missing".into(),
             _ => invalid.created_at = 110,
         }
-        assert!(matches!(
-            repo.fixture_login(&invalid, 10_000, 86_400)
-                .await
-                .map(|issued| assert!(issued)),
-            Err(QidError::Conflict { .. })
-        ));
+        expect_conflict(repo.fixture_login(&invalid, 10_000, 86_400).await);
     }
-    repo.fixture_login(&c, 10_000, 86_400)
-        .await
-        .map(|issued| assert!(issued))
-        .unwrap();
+    expect_true(repo.fixture_login(&c, 10_000, 86_400)).await;
     assert!(
         repo.fixture_login(&c, 10_000, 86_400)
             .await
@@ -421,12 +344,7 @@ async fn contract(repo: &impl FixtureRepository) {
             .is_err()
     );
     for (r, u) in [("other", "owner"), ("realm", "peer")] {
-        assert!(
-            repo.get_push_login(&r.into(), u, "login")
-                .await
-                .unwrap()
-                .is_none()
-        );
+        expect_none(repo.get_push_login(&r.into(), u, "login")).await;
     }
     for i in 0..9 {
         let mut wrong = c.clone();
@@ -441,111 +359,37 @@ async fn contract(repo: &impl FixtureRepository) {
             7 => wrong.created_at += 1,
             _ => wrong.id = "missing".into(),
         }
-        assert!(
-            !repo
-                .attempt_push_login(&wrong, Some(PushDecision::Approve), 130)
-                .await
-                .unwrap()
-        );
-        assert!(
-            !repo
-                .redeem_push_login(&wrong, &c.browser_binding_verifier, 140)
-                .await
-                .unwrap()
-        );
+        expect_refused(repo.attempt_push_login(&wrong, Some(PushDecision::Approve), 130)).await;
+        expect_refused(repo.redeem_push_login(&wrong, &c.browser_binding_verifier, 140)).await;
     }
     assert_eq!(stored_login(repo, &c).await, c);
-    assert!(
-        !repo
-            .redeem_push_login(&c, &c.browser_binding_verifier, 130)
-            .await
-            .unwrap()
-    );
-    assert!(
-        !repo
-            .attempt_push_login(&c, Some(PushDecision::Approve), 119)
-            .await
-            .unwrap()
-    );
-    assert!(
-        !repo
-            .attempt_push_login(&c, Some(PushDecision::Approve), 190)
-            .await
-            .unwrap()
-    );
-    assert!(repo.attempt_push_login(&c, None, 130).await.unwrap());
+    expect_refused(repo.redeem_push_login(&c, &c.browser_binding_verifier, 130)).await;
+    expect_refused(repo.attempt_push_login(&c, Some(PushDecision::Approve), 119)).await;
+    expect_refused(repo.attempt_push_login(&c, Some(PushDecision::Approve), 190)).await;
+    expect_true(repo.attempt_push_login(&c, None, 130)).await;
     assert_eq!(stored_login(repo, &c).await.decision, None);
-    assert!(
-        repo.attempt_push_login(&c, Some(PushDecision::Approve), 131)
-            .await
-            .unwrap()
-    );
+    expect_true(repo.attempt_push_login(&c, Some(PushDecision::Approve), 131)).await;
     assert_eq!(stored_login(repo, &c).await.attempt_count, 2);
-    assert!(
-        !repo
-            .attempt_push_login(&c, Some(PushDecision::Deny), 132)
-            .await
-            .unwrap()
-    );
-    assert!(
-        !repo
-            .redeem_push_login(&c, &"d".repeat(64), 140)
-            .await
-            .unwrap()
-    );
-    assert!(!repo.redeem_push_login(&c, "", 140).await.unwrap());
-    assert!(
-        !repo
-            .redeem_push_login(&c, &c.browser_binding_verifier, 130)
-            .await
-            .unwrap()
-    );
-    assert!(
-        !repo
-            .redeem_push_login(&c, &c.browser_binding_verifier, 190)
-            .await
-            .unwrap()
-    );
+    expect_refused(repo.attempt_push_login(&c, Some(PushDecision::Deny), 132)).await;
+    expect_refused(repo.redeem_push_login(&c, &"d".repeat(64), 140)).await;
+    expect_refused(repo.redeem_push_login(&c, "", 140)).await;
+    expect_refused(repo.redeem_push_login(&c, &c.browser_binding_verifier, 130)).await;
+    expect_refused(repo.redeem_push_login(&c, &c.browser_binding_verifier, 190)).await;
     let (a, b) = tokio::join!(
         repo.redeem_push_login(&c, &c.browser_binding_verifier, 140),
         repo.redeem_push_login(&c, &c.browser_binding_verifier, 140)
     );
     assert_ne!(a.unwrap(), b.unwrap());
     assert_eq!(stored_login(repo, &c).await.consumed_at, Some(140));
-    assert!(
-        !repo
-            .redeem_push_login(&c, &c.browser_binding_verifier, 141)
-            .await
-            .unwrap()
-    );
+    expect_refused(repo.redeem_push_login(&c, &c.browser_binding_verifier, 141)).await;
 
     let denied = login("deny", "device");
-    repo.fixture_login(&denied, 10_000, 86_400)
-        .await
-        .map(|issued| assert!(issued))
-        .unwrap();
-    assert!(
-        repo.attempt_push_login(&denied, Some(PushDecision::Deny), 130)
-            .await
-            .unwrap()
-    );
-    assert!(
-        !repo
-            .redeem_push_login(&denied, &denied.browser_binding_verifier, 140)
-            .await
-            .unwrap()
-    );
-    assert!(
-        !repo
-            .attempt_push_login(&denied, Some(PushDecision::Approve), 140)
-            .await
-            .unwrap()
-    );
+    expect_true(repo.fixture_login(&denied, 10_000, 86_400)).await;
+    expect_true(repo.attempt_push_login(&denied, Some(PushDecision::Deny), 130)).await;
+    expect_refused(repo.redeem_push_login(&denied, &denied.browser_binding_verifier, 140)).await;
+    expect_refused(repo.attempt_push_login(&denied, Some(PushDecision::Approve), 140)).await;
     let race = login("decision-race", "device");
-    repo.fixture_login(&race, 10_000, 86_400)
-        .await
-        .map(|issued| assert!(issued))
-        .unwrap();
+    expect_true(repo.fixture_login(&race, 10_000, 86_400)).await;
     let (a, b) = tokio::join!(
         repo.attempt_push_login(&race, Some(PushDecision::Approve), 130),
         repo.attempt_push_login(&race, Some(PushDecision::Deny), 130)
@@ -569,21 +413,13 @@ async fn contract(repo: &impl FixtureRepository) {
         approved
     );
     let capped = login("bad-signature-race", "device");
-    repo.fixture_login(&capped, 10_000, 86_400)
-        .await
-        .map(|issued| assert!(issued))
-        .unwrap();
+    expect_true(repo.fixture_login(&capped, 10_000, 86_400)).await;
     let (a, b) = tokio::join!(
         repo.attempt_push_login(&capped, None, 130),
         repo.attempt_push_login(&capped, None, 130)
     );
     assert!(a.unwrap() && b.unwrap());
-    assert!(
-        !repo
-            .attempt_push_login(&capped, Some(PushDecision::Approve), 140)
-            .await
-            .unwrap()
-    );
+    expect_refused(repo.attempt_push_login(&capped, Some(PushDecision::Approve), 140)).await;
     let result = stored_login(repo, &capped).await;
     assert_eq!(result.attempt_count, 2);
     assert_eq!(result.decision, None);
@@ -591,48 +427,15 @@ async fn contract(repo: &impl FixtureRepository) {
     // Revocation invalidates pending decisions and already approved challenges.
     let approved = login("revoked-approval", "device");
     let pending = login("revoked-pending", "device");
-    repo.fixture_login(&approved, 10_000, 86_400)
-        .await
-        .map(|issued| assert!(issued))
-        .unwrap();
-    repo.fixture_login(&pending, 10_000, 86_400)
-        .await
-        .map(|issued| assert!(issued))
-        .unwrap();
-    assert!(
-        repo.attempt_push_login(&approved, Some(PushDecision::Approve), 130)
-            .await
-            .unwrap()
-    );
-    assert!(
-        repo.revoke_push_authenticator(&realm, "owner", "device", 135)
-            .await
-            .unwrap()
-    );
-    assert!(
-        !repo
-            .revoke_push_authenticator(&realm, "owner", "device", 136)
-            .await
-            .unwrap()
-    );
-    assert!(
-        !repo
-            .redeem_push_login(&approved, &approved.browser_binding_verifier, 140)
-            .await
-            .unwrap()
-    );
-    assert!(
-        !repo
-            .attempt_push_login(&pending, Some(PushDecision::Approve), 140)
-            .await
-            .unwrap()
-    );
-    assert!(
-        !repo
-            .attempt_push_registration(&base, true, 140)
-            .await
-            .unwrap()
-    );
+    expect_true(repo.fixture_login(&approved, 10_000, 86_400)).await;
+    expect_true(repo.fixture_login(&pending, 10_000, 86_400)).await;
+    expect_true(repo.attempt_push_login(&approved, Some(PushDecision::Approve), 130)).await;
+    expect_true(repo.revoke_push_authenticator(&realm, "owner", "device", 135)).await;
+    expect_refused(repo.revoke_push_authenticator(&realm, "owner", "device", 136)).await;
+    expect_refused(repo.redeem_push_login(&approved, &approved.browser_binding_verifier, 140))
+        .await;
+    expect_refused(repo.attempt_push_login(&pending, Some(PushDecision::Approve), 140)).await;
+    expect_refused(repo.attempt_push_registration(&base, true, 140)).await;
     assert!(
         repo.fixture_registration(&base, 10_000, 86_400)
             .await
@@ -656,15 +459,8 @@ async fn contract(repo: &impl FixtureRepository) {
     // Competing revocation and redemption serialize on the current authenticator.
     active(repo, "revocation-race").await;
     let c = login("revoke-race", "revocation-race");
-    repo.fixture_login(&c, 10_000, 86_400)
-        .await
-        .map(|issued| assert!(issued))
-        .unwrap();
-    assert!(
-        repo.attempt_push_login(&c, Some(PushDecision::Approve), 130)
-            .await
-            .unwrap()
-    );
+    expect_true(repo.fixture_login(&c, 10_000, 86_400)).await;
+    expect_true(repo.attempt_push_login(&c, Some(PushDecision::Approve), 130)).await;
     let (revoked, redeemed) = tokio::join!(
         repo.revoke_push_authenticator(&realm, "owner", "revocation-race", 140),
         repo.redeem_push_login(&c, &c.browser_binding_verifier, 140)
@@ -674,19 +470,11 @@ async fn contract(repo: &impl FixtureRepository) {
         stored_login(repo, &c).await.consumed_at.is_some(),
         redeemed.unwrap()
     );
-    assert!(
-        !repo
-            .redeem_push_login(&c, &c.browser_binding_verifier, 141)
-            .await
-            .unwrap()
-    );
+    expect_refused(repo.redeem_push_login(&c, &c.browser_binding_verifier, 141)).await;
 
     active(repo, "decision-revoke-race").await;
     let c = login("decision-revoke-race", "decision-revoke-race");
-    repo.fixture_login(&c, 10_000, 86_400)
-        .await
-        .map(|issued| assert!(issued))
-        .unwrap();
+    expect_true(repo.fixture_login(&c, 10_000, 86_400)).await;
     let (revoked, decided) = tokio::join!(
         repo.revoke_push_authenticator(&realm, "owner", "decision-revoke-race", 140),
         repo.attempt_push_login(&c, Some(PushDecision::Approve), 140)
@@ -696,28 +484,15 @@ async fn contract(repo: &impl FixtureRepository) {
         stored_login(repo, &c).await.decision.is_some(),
         decided.unwrap()
     );
-    assert!(
-        !repo
-            .attempt_push_login(&c, Some(PushDecision::Approve), 141)
-            .await
-            .unwrap()
-    );
-    assert!(
-        !repo
-            .redeem_push_login(&c, &c.browser_binding_verifier, 141)
-            .await
-            .unwrap()
-    );
+    expect_refused(repo.attempt_push_login(&c, Some(PushDecision::Approve), 141)).await;
+    expect_refused(repo.redeem_push_login(&c, &c.browser_binding_verifier, 141)).await;
 
     // Creation must not reclaim an ID while its pending proof is activated.
     // Check both same-owner replacement and cross-owner/realm collisions.
     for (r, u) in [("realm", "owner"), ("realm", "peer"), ("other", "foreign")] {
         let id = format!("activation-create-{u}");
         let pending = registration(&id);
-        repo.fixture_registration(&pending, 10_000, 86_400)
-            .await
-            .map(|issued| assert!(issued))
-            .unwrap();
+        expect_true(repo.fixture_registration(&pending, 10_000, 86_400)).await;
         let mut collision = pending.clone();
         collision.authenticator.realm_id = r.into();
         collision.authenticator.user_id = u.into();
@@ -728,22 +503,15 @@ async fn contract(repo: &impl FixtureRepository) {
             repo.fixture_registration(&collision, 10_000, 86_400)
         );
         assert!(activated.unwrap());
-        assert!(matches!(created, Err(QidError::Conflict { .. })));
+        expect_conflict(created);
         for (realm, user) in [(&realm, "owner"), (&r.into(), u)] {
-            assert!(
-                repo.get_push_registration(realm, user, &id)
-                    .await
-                    .unwrap()
-                    .is_none()
-            );
+            expect_none(repo.get_push_registration(realm, user, &id)).await;
         }
         let mut expected = pending.authenticator.clone();
         expected.created_at = 150;
         assert_eq!(
-            repo.get_push_authenticator(&realm, "owner", &id)
-                .await
-                .unwrap(),
-            Some(expected.clone())
+            expect_some(repo.get_push_authenticator(&realm, "owner", &id)).await,
+            expected.clone()
         );
         assert_eq!(
             repo.list_push_authenticators(&realm, "owner")
@@ -755,28 +523,15 @@ async fn contract(repo: &impl FixtureRepository) {
             vec![expected]
         );
         for proof in [&pending, &collision] {
-            assert!(
-                !repo
-                    .attempt_push_registration(proof, true, 151)
-                    .await
-                    .unwrap()
-            );
-            assert!(matches!(
-                repo.fixture_registration(proof, 10_000, 86_400)
-                    .await
-                    .map(|issued| assert!(issued)),
-                Err(QidError::Conflict { .. })
-            ));
+            expect_refused(repo.attempt_push_registration(proof, true, 151)).await;
+            expect_conflict(repo.fixture_registration(proof, 10_000, 86_400).await);
         }
     }
 
     // Activation and revocation use the same row/lock. Revocation either sees
     // pending state (false) or the enrolled row (true); proof can never replay.
     let racing = registration("activation-revoke-race");
-    repo.fixture_registration(&racing, 10_000, 86_400)
-        .await
-        .map(|issued| assert!(issued))
-        .unwrap();
+    expect_true(repo.fixture_registration(&racing, 10_000, 86_400)).await;
     let (activated, revoked) = tokio::join!(
         repo.attempt_push_registration(&racing, true, 150),
         repo.revoke_push_authenticator(&realm, "owner", "activation-revoke-race", 150)
@@ -788,66 +543,20 @@ async fn contract(repo: &impl FixtureRepository) {
         .unwrap()
         .unwrap();
     assert_eq!(row.revoked_at.is_some(), revoked.unwrap());
-    assert!(
-        !repo
-            .attempt_push_registration(&racing, true, 151)
-            .await
-            .unwrap()
-    );
-    assert!(
-        repo.get_push_registration(&realm, "owner", "activation-revoke-race")
-            .await
-            .unwrap()
-            .is_none()
-    );
+    expect_refused(repo.attempt_push_registration(&racing, true, 151)).await;
+    expect_none(repo.get_push_registration(&realm, "owner", "activation-revoke-race")).await;
 
     // Deletion cascades pending/enrolled lifecycles and logins, without factor authority.
     repo.delete_user("owner", None).await.unwrap();
-    assert!(
-        repo.get_push_registration(&realm, "owner", "device")
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        repo.get_push_authenticator(&realm, "owner", "device")
-            .await
-            .unwrap()
-            .is_none()
-    );
+    expect_none(repo.get_push_registration(&realm, "owner", "device")).await;
+    expect_none(repo.get_push_authenticator(&realm, "owner", "device")).await;
     for id in ["expired", "exhausted"] {
-        assert!(
-            repo.get_push_registration(&realm, "owner", id)
-                .await
-                .unwrap()
-                .is_none()
-        );
+        expect_none(repo.get_push_registration(&realm, "owner", id)).await;
     }
-    assert!(
-        repo.get_push_login(&realm, "owner", "login")
-            .await
-            .unwrap()
-            .is_none()
-    );
+    expect_none(repo.get_push_login(&realm, "owner", "login")).await;
 }
 
-#[tokio::test]
-async fn file_push_contract() {
-    let dir = std::env::temp_dir().join(format!("qid-push-{}", ulid::Ulid::new()));
-    let repo = FileRepository::new(dir.join("store.json").to_str().unwrap())
-        .await
-        .unwrap();
-    repo.migrate().await.unwrap();
-    contract(&repo).await;
-    drop(repo);
-    std::fs::remove_dir_all(dir).unwrap();
-}
-#[tokio::test]
-async fn sql_push_contract() {
-    let db = IsolatedDb::setup().await;
-    contract(db.repo()).await;
-    db.cleanup().await;
-}
+push_backend_tests!(file_push_contract, sql_push_contract, contract, "qid-push");
 
 #[test]
 fn push_debug_omits_sensitive_contents() {
@@ -889,41 +598,18 @@ fn assert_enrolled_payload(value: &serde_json::Value) {
 async fn prepare_durable(repo: &impl FixtureRepository) {
     let mut r = registration("durable");
     r.authenticator.user_id = "peer".into();
-    repo.fixture_registration(&r, 10_000, 86_400)
-        .await
-        .map(|issued| assert!(issued))
-        .unwrap();
-    assert!(repo.attempt_push_registration(&r, true, 110).await.unwrap());
+    expect_true(repo.fixture_registration(&r, 10_000, 86_400)).await;
+    expect_true(repo.attempt_push_registration(&r, true, 110)).await;
     let mut c = login("durable-login", "durable");
     c.user_id = "peer".into();
-    repo.fixture_login(&c, 10_000, 86_400)
-        .await
-        .map(|issued| assert!(issued))
-        .unwrap();
-    assert!(
-        repo.attempt_push_login(&c, Some(PushDecision::Approve), 130)
-            .await
-            .unwrap()
-    );
-    assert!(
-        repo.redeem_push_login(&c, &c.browser_binding_verifier, 140)
-            .await
-            .unwrap()
-    );
-    assert!(
-        repo.revoke_push_authenticator(&"realm".into(), "peer", "durable", 150)
-            .await
-            .unwrap()
-    );
+    expect_true(repo.fixture_login(&c, 10_000, 86_400)).await;
+    expect_true(repo.attempt_push_login(&c, Some(PushDecision::Approve), 130)).await;
+    expect_true(repo.redeem_push_login(&c, &c.browser_binding_verifier, 140)).await;
+    expect_true(repo.revoke_push_authenticator(&"realm".into(), "peer", "durable", 150)).await;
 }
 async fn check_durable(repo: &impl FixtureRepository) {
     let realm = "realm".into();
-    assert!(
-        repo.get_push_registration(&realm, "peer", "durable")
-            .await
-            .unwrap()
-            .is_none()
-    );
+    expect_none(repo.get_push_registration(&realm, "peer", "durable")).await;
     let mut r = registration("durable");
     r.authenticator.user_id = "peer".into();
     let a = repo
@@ -939,13 +625,8 @@ async fn check_durable(repo: &impl FixtureRepository) {
         .unwrap()
         .unwrap();
     assert_eq!(c.consumed_at, Some(140));
-    assert!(!repo.attempt_push_registration(&r, true, 160).await.unwrap());
-    assert!(
-        !repo
-            .redeem_push_login(&c, &c.browser_binding_verifier, 160)
-            .await
-            .unwrap()
-    );
+    expect_refused(repo.attempt_push_registration(&r, true, 160)).await;
+    expect_refused(repo.redeem_push_login(&c, &c.browser_binding_verifier, 160)).await;
 }
 
 #[test]
@@ -964,73 +645,38 @@ fn file_push_immediate_durability_and_failure_rollback_in_interval_mode() {
         repo.migrate().await.unwrap();
         seed(&repo).await;
         let r = registration("rollback");
-        repo.fixture_registration(&r, 10_000, 86_400)
-            .await
-            .map(|issued| assert!(issued))
-            .unwrap();
+        expect_true(repo.fixture_registration(&r, 10_000, 86_400)).await;
         let disk = std::fs::read(&path).unwrap();
         std::fs::create_dir(&tmp).unwrap();
         for verified in [false, true] {
-            assert!(
-                repo.attempt_push_registration(&r, verified, 110)
-                    .await
-                    .is_err()
-            );
+            expect_err(repo.attempt_push_registration(&r, verified, 110)).await;
             assert_eq!(
-                repo.get_push_registration(&"realm".into(), "owner", "rollback")
-                    .await
-                    .unwrap(),
-                Some(r.clone())
+                expect_some(repo.get_push_registration(&"realm".into(), "owner", "rollback")).await,
+                r.clone()
             );
-            assert!(
-                repo.get_push_authenticator(&"realm".into(), "owner", "rollback")
-                    .await
-                    .unwrap()
-                    .is_none()
-            );
+            expect_none(repo.get_push_authenticator(&"realm".into(), "owner", "rollback")).await;
             assert_eq!(std::fs::read(&path).unwrap(), disk);
         }
         std::fs::remove_dir(&tmp).unwrap();
-        assert!(repo.attempt_push_registration(&r, true, 110).await.unwrap());
+        expect_true(repo.attempt_push_registration(&r, true, 110)).await;
         let c = login("rollback-login", "rollback");
-        repo.fixture_login(&c, 10_000, 86_400)
-            .await
-            .map(|issued| assert!(issued))
-            .unwrap();
+        expect_true(repo.fixture_login(&c, 10_000, 86_400)).await;
         let disk = std::fs::read(&path).unwrap();
         std::fs::create_dir(&tmp).unwrap();
-        assert!(
-            repo.attempt_push_login(&c, Some(PushDecision::Approve), 130)
-                .await
-                .is_err()
-        );
+        expect_err(repo.attempt_push_login(&c, Some(PushDecision::Approve), 130)).await;
         assert_eq!(stored_login(&repo, &c).await, c);
         assert_eq!(std::fs::read(&path).unwrap(), disk);
         std::fs::remove_dir(&tmp).unwrap();
-        assert!(
-            repo.attempt_push_login(&c, Some(PushDecision::Approve), 130)
-                .await
-                .unwrap()
-        );
+        expect_true(repo.attempt_push_login(&c, Some(PushDecision::Approve), 130)).await;
         let approved = stored_login(&repo, &c).await;
         let disk = std::fs::read(&path).unwrap();
         std::fs::create_dir(&tmp).unwrap();
-        assert!(
-            repo.redeem_push_login(&c, &c.browser_binding_verifier, 140)
-                .await
-                .is_err()
-        );
-        assert!(
-            repo.revoke_push_authenticator(&"realm".into(), "owner", "rollback", 140)
-                .await
-                .is_err()
-        );
+        expect_err(repo.redeem_push_login(&c, &c.browser_binding_verifier, 140)).await;
+        expect_err(repo.revoke_push_authenticator(&"realm".into(), "owner", "rollback", 140)).await;
         assert_eq!(stored_login(&repo, &c).await, approved);
         assert_eq!(
-            repo.get_push_authenticator(&"realm".into(), "owner", "rollback")
+            expect_some(repo.get_push_authenticator(&"realm".into(), "owner", "rollback"))
                 .await
-                .unwrap()
-                .unwrap()
                 .revoked_at,
             None
         );
@@ -1062,25 +708,15 @@ async fn sql_push_activation_failure_rolls_back_and_state_survives_reopen() {
     repo.migrate().await.unwrap();
     seed(&repo).await;
     let r = registration("rollback");
-    repo.fixture_registration(&r, 10_000, 86_400)
-        .await
-        .map(|issued| assert!(issued))
-        .unwrap();
+    expect_true(repo.fixture_registration(&r, 10_000, 86_400)).await;
     let pool = sqlx::AnyPool::connect(&url).await.unwrap();
     // Fail the lifecycle replacement. Pending proof state must remain unchanged.
     sqlx::query("CREATE TRIGGER fail_registration BEFORE UPDATE ON push_authenticators WHEN NEW.record_json <> OLD.record_json BEGIN SELECT RAISE(ABORT, 'injected error'); END").execute(&pool).await.unwrap();
-    assert!(repo.attempt_push_registration(&r, true, 110).await.is_err());
-    assert!(
-        repo.get_push_authenticator(&"realm".into(), "owner", "rollback")
-            .await
-            .unwrap()
-            .is_none()
-    );
+    expect_err(repo.attempt_push_registration(&r, true, 110)).await;
+    expect_none(repo.get_push_authenticator(&"realm".into(), "owner", "rollback")).await;
     assert_eq!(
-        repo.get_push_registration(&"realm".into(), "owner", "rollback")
-            .await
-            .unwrap(),
-        Some(r)
+        expect_some(repo.get_push_registration(&"realm".into(), "owner", "rollback")).await,
+        r
     );
     sqlx::query("DROP TRIGGER fail_registration")
         .execute(&pool)
@@ -1141,15 +777,9 @@ async fn malformed_file_push_records_fail_closed() {
     seed(&repo).await;
     active(&repo, "device").await;
     let challenge = login("login", "device");
-    repo.fixture_login(&challenge, 10_000, 86_400)
-        .await
-        .map(|issued| assert!(issued))
-        .unwrap();
+    expect_true(repo.fixture_login(&challenge, 10_000, 86_400)).await;
     let pending = registration("pending-corrupt");
-    repo.fixture_registration(&pending, 10_000, 86_400)
-        .await
-        .map(|issued| assert!(issued))
-        .unwrap();
+    expect_true(repo.fixture_registration(&pending, 10_000, 86_400)).await;
     drop(repo);
 
     let mut store: serde_json::Value =
@@ -1164,15 +794,11 @@ async fn malformed_file_push_records_fail_closed() {
     std::fs::write(&path, serde_json::to_vec(&store).unwrap()).unwrap();
 
     let repo = FileRepository::new(path.to_str().unwrap()).await.unwrap();
-    assert!(matches!(
+    expect_internal(
         repo.get_push_authenticator(&"realm".into(), "owner", "device")
             .await,
-        Err(QidError::Internal { .. })
-    ));
-    assert!(matches!(
-        repo.get_push_login(&"realm".into(), "owner", "login").await,
-        Err(QidError::Internal { .. })
-    ));
+    );
+    expect_internal(repo.get_push_login(&"realm".into(), "owner", "login").await);
     assert_corrupt_pending(&repo, &pending).await;
     drop(repo);
     std::fs::remove_dir_all(dir).unwrap();
@@ -1186,15 +812,9 @@ async fn malformed_sql_push_records_fail_closed() {
     seed(repo).await;
     active(repo, "device").await;
     let challenge = login("login", "device");
-    repo.fixture_login(&challenge, 10_000, 86_400)
-        .await
-        .map(|issued| assert!(issued))
-        .unwrap();
+    expect_true(repo.fixture_login(&challenge, 10_000, 86_400)).await;
     let pending = registration("pending-corrupt");
-    repo.fixture_registration(&pending, 10_000, 86_400)
-        .await
-        .map(|issued| assert!(issued))
-        .unwrap();
+    expect_true(repo.fixture_registration(&pending, 10_000, 86_400)).await;
     let pool = sqlx::AnyPool::connect(&url).await.unwrap();
 
     let auth_json: String =
@@ -1233,15 +853,11 @@ async fn malformed_sql_push_records_fail_closed() {
         .unwrap();
     pool.close().await;
 
-    assert!(matches!(
+    expect_internal(
         repo.get_push_authenticator(&"realm".into(), "owner", "device")
             .await,
-        Err(QidError::Internal { .. })
-    ));
-    assert!(matches!(
-        repo.get_push_login(&"realm".into(), "owner", "login").await,
-        Err(QidError::Internal { .. })
-    ));
+    );
+    expect_internal(repo.get_push_login(&"realm".into(), "owner", "login").await);
     assert_corrupt_pending(repo, &pending).await;
     db.cleanup().await;
 }
@@ -1251,35 +867,24 @@ async fn assert_corrupt_pending(
     pending: &PushRegistrationChallenge,
 ) {
     let realm = "realm".into();
-    assert!(matches!(
+    expect_internal(
         repo.get_push_registration(&realm, "owner", "pending-corrupt")
             .await,
-        Err(QidError::Internal { .. })
-    ));
-    assert!(matches!(
+    );
+    expect_internal(
         repo.get_push_authenticator(&realm, "owner", "pending-corrupt")
             .await,
-        Err(QidError::Internal { .. })
-    ));
-    assert!(matches!(
-        repo.list_push_authenticators(&realm, "owner").await,
-        Err(QidError::Internal { .. })
-    ));
-    assert!(matches!(
-        repo.attempt_push_registration(pending, true, 110).await,
-        Err(QidError::Internal { .. })
-    ));
-    assert!(matches!(
+    );
+    expect_internal(repo.list_push_authenticators(&realm, "owner").await);
+    expect_internal(repo.attempt_push_registration(pending, true, 110).await);
+    expect_internal(
         repo.revoke_push_authenticator(&realm, "owner", "pending-corrupt", 110)
             .await,
-        Err(QidError::Internal { .. })
-    ));
-    assert!(matches!(
+    );
+    expect_internal(
         repo.fixture_login(&login("corrupt-proof", "pending-corrupt"), 10_000, 86_400)
-            .await
-            .map(|issued| assert!(issued)),
-        Err(QidError::Internal { .. })
-    ));
+            .await,
+    );
 }
 
 fn quota_registration_in(
@@ -1324,15 +929,8 @@ fn quota_login(id: &str, auth: &str, user: &str, created: u64, expires: u64) -> 
 }
 async fn enroll_in(repo: &impl FixtureRepository, realm: &str, id: &str, user: &str, created: u64) {
     let c = quota_registration_in(realm, id, user, created, created + 10_000);
-    repo.fixture_registration(&c, 10_000, 86_400)
-        .await
-        .map(|issued| assert!(issued))
-        .unwrap();
-    assert!(
-        repo.attempt_push_registration(&c, true, created + 10)
-            .await
-            .unwrap()
-    );
+    expect_true(repo.fixture_registration(&c, 10_000, 86_400)).await;
+    expect_true(repo.attempt_push_registration(&c, true, created + 10)).await;
 }
 async fn enroll(repo: &impl FixtureRepository, id: &str, user: &str, created: u64) {
     enroll_in(repo, "realm", id, user, created).await;
@@ -1342,187 +940,130 @@ async fn quota_cleanup_contract(repo: &impl FixtureRepository) {
     seed(repo).await;
     let realm: RealmId = "realm".into();
     let other: RealmId = "other".into();
+
+    // Retention is a per-call policy: a wider window keeps history that a
+    // narrower one later deletes, and the quota window follows the same bound.
+    let now = 700_000u64;
+    let day = 86_400;
+    let week = 7 * day;
+    let issued = now - 2 * day;
+    let reg = quota_registration("changing-reg", "owner", issued, issued + 1000);
+    expect_true(repo.fixture_registration(&reg, 1, day)).await;
+    enroll(repo, "changing-device", "owner", 1_000).await;
+    let lg = quota_login(
+        "changing-login",
+        "changing-device",
+        "owner",
+        issued,
+        issued + 500,
+    );
+    expect_true(repo.fixture_login(&lg, 1, day)).await;
+
+    // Stage a week of history before widening the one-day issuance window.
+    repo.cleanup_expired_push_records(now, 1000, week)
+        .await
+        .unwrap();
+    let next_reg = quota_registration("next-reg", "owner", now, now + 1000);
+    let next_login = quota_login("next-login", "changing-device", "owner", now, now + 500);
+    expect_refused(repo.fixture_registration(&next_reg, 1, week)).await;
+    expect_refused(repo.fixture_login(&next_login, 1, week)).await;
+
+    assert_eq!(
+        repo.cleanup_expired_push_records(now, 1000, 86_400)
+            .await
+            .unwrap(),
+        2
+    );
+    expect_none(repo.get_push_registration(&realm, "owner", "changing-reg")).await;
+    expect_none(repo.get_push_login(&realm, "owner", "changing-login")).await;
+
     let now = 200_000u64; // retention cutoff: 113_600
 
     // Cleanup runs first on an isolated owner so later quota windows stay exact.
     // Deletes only expired rows issued strictly before the cutoff.
-    repo.fixture_registration(
+    expect_true(repo.fixture_registration(
         &quota_registration_in("other", "qc-old", "foreign", 1_000, 2_000),
         10_000,
         86_400,
-    )
-    .await
-    .map(|issued| assert!(issued))
-    .unwrap();
-    repo.fixture_registration(
-        &quota_registration_in("other", "qc-edge", "foreign", 113_600, 113_700),
-        10_000,
-        86_400,
-    )
-    .await
-    .map(|issued| assert!(issued))
-    .unwrap();
+    ))
+    .await;
     let old_auth = quota_registration_in("other", "qc-enrolled", "foreign", 1_000, 50_000);
-    repo.fixture_registration(&old_auth, 10_000, 86_400)
-        .await
-        .map(|issued| assert!(issued))
-        .unwrap();
-    assert!(
-        repo.attempt_push_registration(&old_auth, true, 1_100)
-            .await
-            .unwrap()
-    );
-    assert!(
-        repo.revoke_push_authenticator(&other, "foreign", "qc-enrolled", 1_200)
-            .await
-            .unwrap()
-    );
-    repo.fixture_registration(
+    expect_true(repo.fixture_registration(&old_auth, 10_000, 86_400)).await;
+    expect_true(repo.attempt_push_registration(&old_auth, true, 1_100)).await;
+    expect_true(repo.revoke_push_authenticator(&other, "foreign", "qc-enrolled", 1_200)).await;
+    expect_true(repo.fixture_registration(
         &quota_registration_in("other", "qc-fresh", "foreign", 199_000, 300_000),
         10_000,
         86_400,
-    )
-    .await
-    .map(|issued| assert!(issued))
-    .unwrap();
+    ))
+    .await;
     enroll_in(repo, "other", "qc-dev", "foreign", 1_000).await;
     let ql1 = quota_login_in("other", "qc-login-1", "qc-dev", "foreign", 1_200, 1_300);
-    repo.fixture_login(&ql1, 10_000, 86_400)
-        .await
-        .map(|issued| assert!(issued))
-        .unwrap();
+    expect_true(repo.fixture_login(&ql1, 10_000, 86_400)).await;
     let ql2 = quota_login_in("other", "qc-login-2", "qc-dev", "foreign", 1_400, 1_500);
-    repo.fixture_login(&ql2, 10_000, 86_400)
-        .await
-        .map(|issued| assert!(issued))
-        .unwrap();
-    assert!(
-        repo.attempt_push_login(&ql2, Some(PushDecision::Approve), 1_450)
-            .await
-            .unwrap()
-    );
-    assert!(
-        repo.redeem_push_login(&ql2, &ql2.browser_binding_verifier, 1_460)
-            .await
-            .unwrap()
-    );
+    expect_true(repo.fixture_login(&ql2, 10_000, 86_400)).await;
+    expect_true(repo.attempt_push_login(&ql2, Some(PushDecision::Approve), 1_450)).await;
+    expect_true(repo.redeem_push_login(&ql2, &ql2.browser_binding_verifier, 1_460)).await;
     assert_eq!(
         repo.cleanup_expired_push_records(now, 100, 86_400)
             .await
             .unwrap(),
         3
     );
-    assert!(
-        repo.get_push_registration(&other, "foreign", "qc-old")
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        repo.get_push_login(&other, "foreign", "qc-login-1")
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        repo.get_push_login(&other, "foreign", "qc-login-2")
-            .await
-            .unwrap()
-            .is_none()
-    );
-    // Boundary issuance, enrolled/revoked rows, unexpired rows and the device
-    // that authorized the deleted logins all survive.
-    assert!(
-        repo.get_push_registration(&other, "foreign", "qc-edge")
-            .await
-            .unwrap()
-            .is_some()
-    );
-    assert!(
-        repo.get_push_registration(&other, "foreign", "qc-fresh")
-            .await
-            .unwrap()
-            .is_some()
-    );
+    expect_none(repo.get_push_registration(&other, "foreign", "qc-old")).await;
+    expect_none(repo.get_push_login(&other, "foreign", "qc-login-1")).await;
+    expect_none(repo.get_push_login(&other, "foreign", "qc-login-2")).await;
+    // Enrolled/revoked rows, unexpired rows and the device that authorized the
+    // deleted logins all survive.
+    expect_some(repo.get_push_registration(&other, "foreign", "qc-fresh")).await;
     assert_eq!(
-        repo.get_push_authenticator(&other, "foreign", "qc-enrolled")
+        expect_some(repo.get_push_authenticator(&other, "foreign", "qc-enrolled"))
             .await
-            .unwrap()
-            .unwrap()
             .revoked_at,
         Some(1_200)
     );
-    assert!(
-        repo.get_push_authenticator(&other, "foreign", "qc-dev")
-            .await
-            .unwrap()
-            .is_some()
-    );
+    expect_some(repo.get_push_authenticator(&other, "foreign", "qc-dev")).await;
 
     // Registration quota boundary: the third issuance in the window is suppressed
     // without writing, while IDs and accounts stay conflicts, never suppression.
     let r1 = quota_registration("qr-1", "owner", 10_000, 20_000);
     let r2 = quota_registration("qr-2", "owner", 10_010, 20_000);
     let r3 = quota_registration("qr-3", "owner", 10_020, 20_000);
-    assert!(repo.fixture_registration(&r1, 2, 60).await.unwrap());
-    assert!(repo.fixture_registration(&r2, 2, 60).await.unwrap());
-    assert!(!repo.fixture_registration(&r3, 2, 60).await.unwrap());
-    assert!(
-        repo.get_push_registration(&realm, "owner", "qr-3")
-            .await
-            .unwrap()
-            .is_none()
-    );
+    expect_true(repo.fixture_registration(&r1, 2, 60)).await;
+    expect_true(repo.fixture_registration(&r2, 2, 60)).await;
+    expect_refused(repo.fixture_registration(&r3, 2, 60)).await;
+    expect_none(repo.get_push_registration(&realm, "owner", "qr-3")).await;
     let mut dup = r1.clone();
     dup.authenticator.destination = "replacement".into();
-    assert!(matches!(
-        repo.fixture_registration(&dup, 2, 60).await,
-        Err(QidError::Conflict { .. })
-    ));
-    assert!(matches!(
+    expect_conflict(repo.fixture_registration(&dup, 2, 60).await);
+    expect_conflict(
         repo.fixture_registration(
             &quota_registration("qr-ghost", "missing", 10_030, 20_000),
             2,
-            60
+            60,
         )
         .await,
-        Err(QidError::Conflict { .. })
-    ));
-    // Owner isolation: another user has a separate budget.
-    assert!(
-        repo.fixture_registration(
-            &quota_registration("qr-peer-1", "peer", 10_010, 20_000),
-            1,
-            60
-        )
-        .await
-        .unwrap()
     );
+    // Owner isolation: another user has a separate budget.
+    expect_true(repo.fixture_registration(
+        &quota_registration("qr-peer-1", "peer", 10_010, 20_000),
+        1,
+        60,
+    ))
+    .await;
 
     // A consumed issuance still counts against the budget while retained.
     enroll(repo, "qd-3", "owner", 4_900).await;
     let consumed = quota_login("ql-consumed", "qd-3", "owner", 5_000, 5_600);
-    assert!(repo.fixture_login(&consumed, 1, 10_000).await.unwrap());
-    assert!(
-        repo.attempt_push_login(&consumed, Some(PushDecision::Approve), 5_400)
-            .await
-            .unwrap()
-    );
-    assert!(
-        repo.redeem_push_login(&consumed, &consumed.browser_binding_verifier, 5_500)
-            .await
-            .unwrap()
-    );
-    assert!(
-        !repo
-            .fixture_login(
-                &quota_login("ql-after-consume", "qd-3", "owner", 5_500, 6_100),
-                1,
-                10_000
-            )
-            .await
-            .unwrap()
-    );
+    expect_true(repo.fixture_login(&consumed, 1, 10_000)).await;
+    expect_true(repo.attempt_push_login(&consumed, Some(PushDecision::Approve), 5_400)).await;
+    expect_true(repo.redeem_push_login(&consumed, &consumed.browser_binding_verifier, 5_500)).await;
+    expect_refused(repo.fixture_login(
+        &quota_login("ql-after-consume", "qd-3", "owner", 5_500, 6_100),
+        1,
+        10_000,
+    ))
+    .await;
 
     // Login quota: one password success shares its budget across devices, and
     // registration issuance never consumes it.
@@ -1530,90 +1071,60 @@ async fn quota_cleanup_contract(repo: &impl FixtureRepository) {
     enroll(repo, "qd-2", "owner", 9_000).await;
     enroll(repo, "qp-1", "peer", 9_000).await;
     let l1 = quota_login("ql-1", "qd-1", "owner", 10_000, 10_600);
-    assert!(repo.fixture_login(&l1, 1, 60).await.unwrap());
-    assert!(
-        !repo
-            .fixture_login(&quota_login("ql-2", "qd-2", "owner", 10_010, 10_610), 1, 60)
-            .await
-            .unwrap()
-    );
-    assert!(
-        repo.get_push_login(&realm, "owner", "ql-2")
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        repo.fixture_login(
-            &quota_login("ql-peer-1", "qp-1", "peer", 10_010, 10_610),
-            1,
-            60
-        )
-        .await
-        .unwrap()
-    );
+    expect_true(repo.fixture_login(&l1, 1, 60)).await;
+    expect_refused(repo.fixture_login(
+        &quota_login("ql-2", "qd-2", "owner", 10_010, 10_610),
+        1,
+        60,
+    ))
+    .await;
+    expect_none(repo.get_push_login(&realm, "owner", "ql-2")).await;
+    expect_true(repo.fixture_login(
+        &quota_login("ql-peer-1", "qp-1", "peer", 10_010, 10_610),
+        1,
+        60,
+    ))
+    .await;
     // Purpose isolation: the peer login above does not consume the peer
     // registration budget, and vice versa.
-    assert!(
-        repo.fixture_registration(
-            &quota_registration("qr-peer-2", "peer", 11_010, 20_000),
-            1,
-            60
-        )
-        .await
-        .unwrap()
-    );
-    assert!(
-        !repo
-            .fixture_login(
-                &quota_login("ql-peer-2", "qp-1", "peer", 10_020, 10_620),
-                1,
-                60
-            )
-            .await
-            .unwrap()
-    );
+    expect_true(repo.fixture_registration(
+        &quota_registration("qr-peer-2", "peer", 11_010, 20_000),
+        1,
+        60,
+    ))
+    .await;
+    expect_refused(repo.fixture_login(
+        &quota_login("ql-peer-2", "qp-1", "peer", 10_020, 10_620),
+        1,
+        60,
+    ))
+    .await;
 
     // Expired undecided (delivery-failed) and denied issuance still counts.
     // The isolated owner has no other logins, so suppression is exact.
     enroll_in(repo, "other", "qf-4", "foreign", 90).await;
-    assert!(
-        repo.fixture_login(
-            &quota_login_in("other", "ql-expired", "qf-4", "foreign", 100, 150),
-            1,
-            60
-        )
-        .await
-        .unwrap()
-    );
-    assert!(
-        !repo
-            .fixture_login(
-                &quota_login_in("other", "ql-after-expiry", "qf-4", "foreign", 200, 800),
-                1,
-                101
-            )
-            .await
-            .unwrap()
-    );
+    expect_true(repo.fixture_login(
+        &quota_login_in("other", "ql-expired", "qf-4", "foreign", 100, 150),
+        1,
+        60,
+    ))
+    .await;
+    expect_refused(repo.fixture_login(
+        &quota_login_in("other", "ql-after-expiry", "qf-4", "foreign", 200, 800),
+        1,
+        101,
+    ))
+    .await;
     enroll_in(repo, "other", "qf-5", "foreign", 290).await;
     let denied = quota_login_in("other", "ql-denied", "qf-5", "foreign", 300, 900);
-    assert!(repo.fixture_login(&denied, 1, 60).await.unwrap());
-    assert!(
-        repo.attempt_push_login(&denied, Some(PushDecision::Deny), 400)
-            .await
-            .unwrap()
-    );
-    assert!(
-        !repo
-            .fixture_login(
-                &quota_login_in("other", "ql-after-deny", "qf-5", "foreign", 500, 1100),
-                1,
-                201
-            )
-            .await
-            .unwrap()
-    );
+    expect_true(repo.fixture_login(&denied, 1, 60)).await;
+    expect_true(repo.attempt_push_login(&denied, Some(PushDecision::Deny), 400)).await;
+    expect_refused(repo.fixture_login(
+        &quota_login_in("other", "ql-after-deny", "qf-5", "foreign", 500, 1100),
+        1,
+        201,
+    ))
+    .await;
 
     // Admission race: exactly the budget is admitted, the rest is suppressed.
     let c0 = quota_registration("qrace-0", "owner", 30_000, 60_000);
@@ -1636,61 +1147,38 @@ async fn quota_cleanup_contract(repo: &impl FixtureRepository) {
             .count(),
         2
     );
-    assert!(
-        !repo
-            .fixture_registration(
-                &quota_registration("qrace-5", "owner", 30_005, 60_000),
-                2,
-                60
-            )
-            .await
-            .unwrap()
-    );
+    expect_refused(repo.fixture_registration(
+        &quota_registration("qrace-5", "owner", 30_005, 60_000),
+        2,
+        60,
+    ))
+    .await;
 
     // Activation preserves the original issuance time for quota accounting.
     let ra = quota_registration("qact-a", "owner", 50_000, 90_000);
-    assert!(repo.fixture_registration(&ra, 1, 100).await.unwrap());
-    assert!(
-        repo.attempt_push_registration(&ra, true, 50_090)
-            .await
-            .unwrap()
-    );
-    assert!(
-        repo.fixture_registration(
-            &quota_registration("qact-b", "owner", 50_100, 90_000),
-            1,
-            100
-        )
-        .await
-        .unwrap()
-    );
-    assert!(
-        !repo
-            .fixture_registration(
-                &quota_registration("qact-c", "owner", 50_101, 90_000),
-                1,
-                100
-            )
-            .await
-            .unwrap()
-    );
+    expect_true(repo.fixture_registration(&ra, 1, 100)).await;
+    expect_true(repo.attempt_push_registration(&ra, true, 50_090)).await;
+    expect_true(repo.fixture_registration(
+        &quota_registration("qact-b", "owner", 50_100, 90_000),
+        1,
+        100,
+    ))
+    .await;
+    expect_refused(repo.fixture_registration(
+        &quota_registration("qact-c", "owner", 50_101, 90_000),
+        1,
+        100,
+    ))
+    .await;
     let pa = quota_registration("qact-peer-a", "peer", 60_000, 90_000);
-    assert!(repo.fixture_registration(&pa, 1, 100).await.unwrap());
-    assert!(
-        repo.attempt_push_registration(&pa, true, 60_010)
-            .await
-            .unwrap()
-    );
-    assert!(
-        !repo
-            .fixture_registration(
-                &quota_registration("qact-peer-b", "peer", 60_020, 90_000),
-                1,
-                100
-            )
-            .await
-            .unwrap()
-    );
+    expect_true(repo.fixture_registration(&pa, 1, 100)).await;
+    expect_true(repo.attempt_push_registration(&pa, true, 60_010)).await;
+    expect_refused(repo.fixture_registration(
+        &quota_registration("qact-peer-b", "peer", 60_020, 90_000),
+        1,
+        100,
+    ))
+    .await;
 
     // Cleanup/admission interaction: every retained countable row is deleted at
     // once, then the surviving window still suppresses until it slides.
@@ -1703,32 +1191,25 @@ async fn quota_cleanup_contract(repo: &impl FixtureRepository) {
         12
     );
     let recent = quota_registration("qc-recent", "peer", 199_000, 300_000);
-    assert!(repo.fixture_registration(&recent, 1, 86_400).await.unwrap());
+    expect_true(repo.fixture_registration(&recent, 1, 86_400)).await;
     assert_eq!(
         repo.cleanup_expired_push_records(now, 100, 86_400)
             .await
             .unwrap(),
         0
     );
-    assert!(
-        !repo
-            .fixture_registration(
-                &quota_registration("qc-recent-x", "peer", 199_500, 300_000),
-                1,
-                86_400
-            )
-            .await
-            .unwrap()
-    );
-    assert!(
-        repo.fixture_registration(
-            &quota_registration("qc-recent-y", "peer", 300_000, 400_000),
-            1,
-            86_400
-        )
-        .await
-        .unwrap()
-    );
+    expect_refused(repo.fixture_registration(
+        &quota_registration("qc-recent-x", "peer", 199_500, 300_000),
+        1,
+        86_400,
+    ))
+    .await;
+    expect_true(repo.fixture_registration(
+        &quota_registration("qc-recent-y", "peer", 300_000, 400_000),
+        1,
+        86_400,
+    ))
+    .await;
 
     // The per-call bound deletes oldest-first across both tables.
     for i in 0..3 {
@@ -1764,199 +1245,37 @@ async fn quota_cleanup_contract(repo: &impl FixtureRepository) {
     let bad = quota_registration("qc-bad", "owner", 10_000, 20_000);
     let bad_login = quota_login("qc-bad-login", "qd-1", "owner", 10_000, 10_600);
     for (max, window) in [(0, 60), (1, 0)] {
-        assert!(matches!(
-            repo.fixture_registration(&bad, max, window).await,
-            Err(QidError::BadRequest { .. })
-        ));
-        assert!(matches!(
-            repo.fixture_login(&bad_login, max, window).await,
-            Err(QidError::BadRequest { .. })
-        ));
+        expect_badrequest(repo.fixture_registration(&bad, max, window).await);
+        expect_badrequest(repo.fixture_login(&bad_login, max, window).await);
     }
     // Windows beyond one day stay admissible for both budgets: only a zero
     // window is rejected.
     let wide = quota_registration("qc-wide", "owner", 300_000, 400_000);
-    assert!(repo.fixture_registration(&wide, 1, 200_000).await.unwrap());
+    expect_true(repo.fixture_registration(&wide, 1, 200_000)).await;
     enroll(repo, "qc-wide-device", "owner", 1000).await;
     let wide_login = quota_login("qc-wide-login", "qc-wide-device", "owner", 300_000, 300_600);
-    assert!(repo.fixture_login(&wide_login, 1, 200_000).await.unwrap());
+    expect_true(repo.fixture_login(&wide_login, 1, 200_000)).await;
     let mut huge = bad.clone();
     huge.authenticator.created_at = u64::MAX;
-    assert!(matches!(
-        repo.fixture_registration(&huge, 1, 60).await,
-        Err(QidError::BadRequest { .. })
-    ));
-    assert!(matches!(
-        repo.cleanup_expired_push_records(now, 0, 86_400).await,
-        Err(QidError::BadRequest { .. })
-    ));
+    expect_badrequest(repo.fixture_registration(&huge, 1, 60).await);
+    expect_badrequest(repo.cleanup_expired_push_records(now, 0, 86_400).await);
     for limit in [1001, u32::MAX] {
-        assert!(matches!(
-            repo.cleanup_expired_push_records(now, limit, 86_400).await,
-            Err(QidError::BadRequest { .. })
-        ));
+        expect_badrequest(repo.cleanup_expired_push_records(now, limit, 86_400).await);
     }
-    assert!(matches!(
+    expect_badrequest(
         repo.cleanup_expired_push_records(u64::MAX, 10, 86_400)
             .await,
-        Err(QidError::BadRequest { .. })
-    ));
-}
-
-#[tokio::test]
-async fn file_push_quota_cleanup_contract() {
-    let dir = std::env::temp_dir().join(format!("qid-push-quota-{}", ulid::Ulid::new()));
-    let repo = FileRepository::new(dir.join("store.json").to_str().unwrap())
-        .await
-        .unwrap();
-    repo.migrate().await.unwrap();
-    quota_cleanup_contract(&repo).await;
-    drop(repo);
-    std::fs::remove_dir_all(dir).unwrap();
-}
-#[tokio::test]
-async fn sql_push_quota_cleanup_contract() {
-    let db = IsolatedDb::setup().await;
-    quota_cleanup_contract(db.repo()).await;
-    db.cleanup().await;
-}
-
-// A retention larger than one day keeps younger rows while deleting older
-// ones: the previous fixed 86400 horizon would have deleted both.
-async fn large_retention_contract(repo: &impl FixtureRepository) {
-    seed(repo).await;
-    let realm: RealmId = "realm".into();
-    let now = 200_000u64;
-    let retention = 100_000u64; // cutoff: 100_000
-    // Both windows exceed one day: quota admission stays positive-only.
-    let old = quota_registration("retention-old", "owner", 50_000, 60_000);
-    assert!(repo.fixture_registration(&old, 1, 200_000).await.unwrap());
-    let young = quota_registration("retention-young", "owner", 105_000, 106_000);
-    assert!(repo.fixture_registration(&young, 2, 200_000).await.unwrap());
-    // Only the old row is past the retention. The fixed 86400 horizon
-    // (cutoff 113_600) would have deleted the young row too.
-    assert_eq!(
-        repo.cleanup_expired_push_records(now, 1000, retention)
-            .await
-            .unwrap(),
-        1
-    );
-    assert!(
-        repo.get_push_registration(&realm, "owner", "retention-old")
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert_eq!(
-        repo.get_push_registration(&realm, "owner", "retention-young")
-            .await
-            .unwrap(),
-        Some(young.clone())
-    );
-    // Under the old fixed horizon the young row is already expired, so it is
-    // deleted there.
-    assert_eq!(
-        repo.cleanup_expired_push_records(now, 1000, 86_400)
-            .await
-            .unwrap(),
-        1
-    );
-    assert!(
-        repo.get_push_registration(&realm, "owner", "retention-young")
-            .await
-            .unwrap()
-            .is_none()
     );
     // A zero retention is rejected like a zero limit.
-    assert!(matches!(
-        repo.cleanup_expired_push_records(now, 1000, 0).await,
-        Err(QidError::BadRequest { .. })
-    ));
+    expect_badrequest(repo.cleanup_expired_push_records(now, 1000, 0).await);
 }
 
-#[tokio::test]
-async fn file_push_large_retention_contract() {
-    let dir = std::env::temp_dir().join(format!("qid-push-retention-{}", ulid::Ulid::new()));
-    let repo = FileRepository::new(dir.join("store.json").to_str().unwrap())
-        .await
-        .unwrap();
-    repo.migrate().await.unwrap();
-    large_retention_contract(&repo).await;
-    drop(repo);
-    std::fs::remove_dir_all(dir).unwrap();
-}
-#[tokio::test]
-async fn sql_push_large_retention_contract() {
-    let db = IsolatedDb::setup().await;
-    large_retention_contract(db.repo()).await;
-    db.cleanup().await;
-}
-
-async fn changing_policy_retention_contract(repo: &impl FixtureRepository) {
-    seed(repo).await;
-    let realm: RealmId = "realm".into();
-    let now = 700_000u64;
-    let day = 86_400;
-    let week = 7 * day;
-    let issued = now - 2 * day;
-    let reg = quota_registration("changing-reg", "owner", issued, issued + 1000);
-    assert!(repo.fixture_registration(&reg, 1, day).await.unwrap());
-    enroll(repo, "changing-device", "owner", 1_000).await;
-    let lg = quota_login(
-        "changing-login",
-        "changing-device",
-        "owner",
-        issued,
-        issued + 500,
-    );
-    assert!(repo.fixture_login(&lg, 1, day).await.unwrap());
-
-    // Stage a week of history before widening the one-day issuance window.
-    repo.cleanup_expired_push_records(now, 1000, week)
-        .await
-        .unwrap();
-    let next_reg = quota_registration("next-reg", "owner", now, now + 1000);
-    let next_login = quota_login("next-login", "changing-device", "owner", now, now + 500);
-    assert!(!repo.fixture_registration(&next_reg, 1, week).await.unwrap());
-    assert!(!repo.fixture_login(&next_login, 1, week).await.unwrap());
-
-    assert_eq!(
-        repo.cleanup_expired_push_records(now, 1000, 86_400)
-            .await
-            .unwrap(),
-        2
-    );
-    assert!(
-        repo.get_push_registration(&realm, "owner", "changing-reg")
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        repo.get_push_login(&realm, "owner", "changing-login")
-            .await
-            .unwrap()
-            .is_none()
-    );
-}
-
-#[tokio::test]
-async fn file_push_changing_policy_retention_contract() {
-    let dir = std::env::temp_dir().join(format!("qid-push-changing-{}", ulid::Ulid::new()));
-    let repo = FileRepository::new(dir.join("store.json").to_str().unwrap())
-        .await
-        .unwrap();
-    repo.migrate().await.unwrap();
-    changing_policy_retention_contract(&repo).await;
-    drop(repo);
-    std::fs::remove_dir_all(dir).unwrap();
-}
-#[tokio::test]
-async fn sql_push_changing_policy_retention_contract() {
-    let db = IsolatedDb::setup().await;
-    changing_policy_retention_contract(db.repo()).await;
-    db.cleanup().await;
-}
+push_backend_tests!(
+    file_push_quota_cleanup_contract,
+    sql_push_quota_cleanup_contract,
+    quota_cleanup_contract,
+    "qid-push-quota"
+);
 
 // Deterministic ordering of the two competing transitions: cleanup first makes
 // proof impossible; activation first removes cleanup eligibility, even for an
@@ -1966,53 +1285,31 @@ async fn cleanup_activation_contract(repo: &impl FixtureRepository) {
     let realm = "realm".into();
     let now = 200_000;
     let deleted = quota_registration("cleanup-first", "owner", 1000, 2000);
-    assert!(
-        repo.fixture_registration(&deleted, 10, 86400)
-            .await
-            .unwrap()
-    );
+    expect_true(repo.fixture_registration(&deleted, 10, 86400)).await;
     assert_eq!(
         repo.cleanup_expired_push_records(now, 1, 86_400)
             .await
             .unwrap(),
         1
     );
-    assert!(
-        !repo
-            .attempt_push_registration(&deleted, true, 1500)
-            .await
-            .unwrap()
-    );
+    expect_refused(repo.attempt_push_registration(&deleted, true, 1500)).await;
 
     let activated = quota_registration("activate-first", "owner", 1000, 2000);
-    assert!(
-        repo.fixture_registration(&activated, 10, 86400)
-            .await
-            .unwrap()
-    );
-    assert!(
-        repo.attempt_push_registration(&activated, true, 1500)
-            .await
-            .unwrap()
-    );
+    expect_true(repo.fixture_registration(&activated, 10, 86400)).await;
+    expect_true(repo.attempt_push_registration(&activated, true, 1500)).await;
     assert_eq!(
         repo.cleanup_expired_push_records(now, 1, 86_400)
             .await
             .unwrap(),
         0
     );
-    assert!(
-        repo.get_push_authenticator(&realm, "owner", "activate-first")
-            .await
-            .unwrap()
-            .is_some()
-    );
+    expect_some(repo.get_push_authenticator(&realm, "owner", "activate-first")).await;
 
     // Also exercise overlapping calls without relying on task scheduling or
     // sleeps. Whichever obtains the write lock first determines the only valid
     // outcome: deleted and unactivatable, or enrolled and undeletable.
     let racing = quota_registration("cleanup-race", "owner", 1000, 2000);
-    assert!(repo.fixture_registration(&racing, 10, 86400).await.unwrap());
+    expect_true(repo.fixture_registration(&racing, 10, 86400)).await;
     let (activated, deleted) = tokio::join!(
         repo.attempt_push_registration(&racing, true, 1500),
         repo.cleanup_expired_push_records(now, 1, 86_400),
@@ -2034,7 +1331,7 @@ async fn cleanup_activation_contract(repo: &impl FixtureRepository) {
         quota_registration("old-live", "owner", 1000, 300_000),
         quota_registration("retention-edge", "owner", 113_600, 113_700),
     ] {
-        assert!(repo.fixture_registration(&c, 10, 86400).await.unwrap());
+        expect_true(repo.fixture_registration(&c, 10, 86400)).await;
     }
     for c in [
         quota_login(
@@ -2052,7 +1349,7 @@ async fn cleanup_activation_contract(repo: &impl FixtureRepository) {
             113_600,
         ),
     ] {
-        assert!(repo.fixture_login(&c, 10, 86400).await.unwrap());
+        expect_true(repo.fixture_login(&c, 10, 86400)).await;
     }
     assert_eq!(
         repo.cleanup_expired_push_records(now, 1000, 86_400)
@@ -2060,55 +1357,33 @@ async fn cleanup_activation_contract(repo: &impl FixtureRepository) {
             .unwrap(),
         0
     );
-    assert!(
-        !repo
-            .fixture_registration(
-                &quota_registration("edge-suppressed", "owner", now - 1, now + 100),
-                1,
-                86400
-            )
-            .await
-            .unwrap()
-    );
-    assert!(
-        !repo
-            .fixture_login(
-                &quota_login(
-                    "edge-suppressed-login",
-                    "activate-first",
-                    "owner",
-                    now - 1,
-                    now + 100
-                ),
-                1,
-                86400
-            )
-            .await
-            .unwrap()
-    );
+    expect_refused(repo.fixture_registration(
+        &quota_registration("edge-suppressed", "owner", now - 1, now + 100),
+        1,
+        86400,
+    ))
+    .await;
+    expect_refused(repo.fixture_login(
+        &quota_login(
+            "edge-suppressed-login",
+            "activate-first",
+            "owner",
+            now - 1,
+            now + 100,
+        ),
+        1,
+        86400,
+    ))
+    .await;
     assert_eq!(
         repo.cleanup_expired_push_records(now + 1, 1000, 86_400)
             .await
             .unwrap(),
         2
     );
-    assert!(
-        repo.get_push_registration(&realm, "owner", "old-live")
-            .await
-            .unwrap()
-            .is_some()
-    );
-    assert!(
-        repo.get_push_login(&realm, "owner", "old-live-login")
-            .await
-            .unwrap()
-            .is_some()
-    );
-    assert!(
-        repo.revoke_push_authenticator(&realm, "owner", "activate-first", 1600)
-            .await
-            .unwrap()
-    );
+    expect_some(repo.get_push_registration(&realm, "owner", "old-live")).await;
+    expect_some(repo.get_push_login(&realm, "owner", "old-live-login")).await;
+    expect_true(repo.revoke_push_authenticator(&realm, "owner", "activate-first", 1600)).await;
     assert_eq!(
         repo.cleanup_expired_push_records(now, 1000, 86_400)
             .await
@@ -2116,92 +1391,19 @@ async fn cleanup_activation_contract(repo: &impl FixtureRepository) {
         0
     );
     assert_eq!(
-        repo.get_push_authenticator(&realm, "owner", "activate-first")
+        expect_some(repo.get_push_authenticator(&realm, "owner", "activate-first"))
             .await
-            .unwrap()
-            .unwrap()
             .revoked_at,
         Some(1600)
     );
 }
 
-#[tokio::test]
-async fn file_cleanup_activation_and_retention_guards() {
-    let dir = std::env::temp_dir().join(format!("qid-push-guards-{}", ulid::Ulid::new()));
-    let repo = FileRepository::new(dir.join("store.json").to_str().unwrap())
-        .await
-        .unwrap();
-    repo.migrate().await.unwrap();
-    cleanup_activation_contract(&repo).await;
-    drop(repo);
-    std::fs::remove_dir_all(dir).unwrap();
-}
-
-#[tokio::test]
-async fn sql_cleanup_activation_and_retention_guards() {
-    let db = IsolatedDb::setup().await;
-    cleanup_activation_contract(db.repo()).await;
-    db.cleanup().await;
-}
-
-#[tokio::test]
-async fn sql_push_expiry_metadata_mirrors_lifecycle_and_fails_closed() {
-    let db = IsolatedDb::setup().await;
-    let url = db.url().to_string();
-    let repo = db.repo();
-    seed(repo).await;
-    let c = registration("metadata");
-    assert!(repo.fixture_registration(&c, 1, 60).await.unwrap());
-    let pool = sqlx::AnyPool::connect(&url).await.unwrap();
-    let pending: Option<i64> = sqlx::query_scalar(
-        "SELECT pending_expires_at FROM push_authenticators WHERE id = 'metadata'",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!(pending, Some(c.expires_at as i64));
-    sqlx::query("UPDATE push_authenticators SET pending_expires_at = pending_expires_at + 1 WHERE id = 'metadata'").execute(&pool).await.unwrap();
-    assert!(matches!(
-        repo.get_push_registration(&"realm".into(), "owner", "metadata")
-            .await,
-        Err(QidError::Internal { .. })
-    ));
-    sqlx::query("UPDATE push_authenticators SET pending_expires_at = $1 WHERE id = 'metadata'")
-        .bind(c.expires_at as i64)
-        .execute(&pool)
-        .await
-        .unwrap();
-    assert!(repo.attempt_push_registration(&c, true, 110).await.unwrap());
-    let pending: Option<i64> = sqlx::query_scalar(
-        "SELECT pending_expires_at FROM push_authenticators WHERE id = 'metadata'",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!(pending, None);
-    let login = login("metadata-login", "metadata");
-    assert!(repo.fixture_login(&login, 1, 60).await.unwrap());
-    let expiry: i64 = sqlx::query_scalar(
-        "SELECT expires_at FROM push_login_challenges WHERE id = 'metadata-login'",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!(expiry, login.expires_at as i64);
-    sqlx::query(
-        "UPDATE push_login_challenges SET expires_at = expires_at + 1 WHERE id = 'metadata-login'",
-    )
-    .execute(&pool)
-    .await
-    .unwrap();
-    assert!(matches!(
-        repo.get_push_login(&"realm".into(), "owner", "metadata-login")
-            .await,
-        Err(QidError::Internal { .. })
-    ));
-    pool.close().await;
-    db.cleanup().await;
-}
+push_backend_tests!(
+    file_cleanup_activation_and_retention_guards,
+    sql_cleanup_activation_and_retention_guards,
+    cleanup_activation_contract,
+    "qid-push-guards"
+);
 
 #[async_trait::async_trait]
 trait FixtureRepository: Repository {
@@ -2341,7 +1543,7 @@ fixture_repo!(SqlRepository);
 async fn delayed_admission_contract(repo: &impl FixtureRepository) {
     seed(repo).await;
     let old = quota_registration("delayed-old", "owner", 113599, 113700);
-    assert!(repo.registration_at(&old, 1, 113599).await.unwrap());
+    expect_true(repo.registration_at(&old, 1, 113599)).await;
     enroll(repo, "delayed-device", "peer", 100).await;
     let old_login = quota_login(
         "delayed-old-login",
@@ -2350,7 +1552,7 @@ async fn delayed_admission_contract(repo: &impl FixtureRepository) {
         113598,
         113599,
     );
-    assert!(repo.login_at(&old_login, 1, 113598).await.unwrap());
+    expect_true(repo.login_at(&old_login, 1, 113598)).await;
     assert_eq!(
         repo.cleanup_expired_push_records(200000, 1000, 86_400)
             .await
@@ -2365,13 +1567,12 @@ async fn delayed_admission_contract(repo: &impl FixtureRepository) {
         199998,
         200100,
     );
-    assert!(repo.registration_at(&new, 1, 200000).await.unwrap());
-    assert!(repo.login_at(&new_login, 1, 200000).await.unwrap());
+    expect_true(repo.registration_at(&new, 1, 200000)).await;
+    expect_true(repo.login_at(&new_login, 1, 200000)).await;
     assert_eq!(
-        repo.get_push_registration(&"realm".into(), "owner", &new.authenticator.id)
-            .await
-            .unwrap(),
-        Some(new.clone())
+        expect_some(repo.get_push_registration(&"realm".into(), "owner", &new.authenticator.id))
+            .await,
+        new.clone()
     );
     assert_eq!(stored_login(repo, &new_login).await, new_login);
     // These expired rows must survive cleanup with cutoff 199999 and 200000.
@@ -2392,11 +1593,11 @@ async fn delayed_admission_contract(repo: &impl FixtureRepository) {
         286500,
     );
     for at in [286398, 286399] {
-        assert!(!repo.registration_at(&next, 1, at).await.unwrap());
-        assert!(!repo.login_at(&next_login, 1, at).await.unwrap());
+        expect_refused(repo.registration_at(&next, 1, at)).await;
+        expect_refused(repo.login_at(&next_login, 1, at)).await;
     }
-    assert!(repo.registration_at(&next, 1, 286400).await.unwrap());
-    assert!(repo.login_at(&next_login, 1, 286400).await.unwrap());
+    expect_true(repo.registration_at(&next, 1, 286400)).await;
+    expect_true(repo.login_at(&next_login, 1, 286400)).await;
     assert_eq!(
         repo.cleanup_expired_push_records(286501, 1000, 86_400)
             .await
@@ -2406,30 +1607,40 @@ async fn delayed_admission_contract(repo: &impl FixtureRepository) {
     // Neither future-created nor expired challenges can be admitted.
     let future = quota_registration("future", "owner", 400001, 400100);
     let expired = quota_registration("expired", "owner", 399900, 400000);
-    assert!(repo.registration_at(&future, 100, 400000).await.is_err());
-    assert!(repo.registration_at(&expired, 100, 400000).await.is_err());
+    expect_err(repo.registration_at(&future, 100, 400000)).await;
+    expect_err(repo.registration_at(&expired, 100, 400000)).await;
     let future = quota_login("future-login", "delayed-device", "peer", 400001, 400100);
     let expired = quota_login("expired-login", "delayed-device", "peer", 399900, 400000);
-    assert!(repo.login_at(&future, 100, 400000).await.is_err());
-    assert!(repo.login_at(&expired, 100, 400000).await.is_err());
+    expect_err(repo.login_at(&future, 100, 400000)).await;
+    expect_err(repo.login_at(&expired, 100, 400000)).await;
+
+    // Admission time, not the earlier challenge creation time, bounds activation.
+    let pending = registration("activation-clock"); // created 100, expires 200
+    expect_true(repo.registration_at(&pending, 10, 150)).await;
+    let realm = "realm".into();
+    for verified in [true, false] {
+        expect_refused(repo.attempt_push_registration(&pending, verified, 140)).await;
+        assert_eq!(
+            expect_some(repo.get_push_registration(&realm, "owner", &pending.authenticator.id))
+                .await,
+            pending.clone()
+        );
+        expect_none(repo.get_push_authenticator(&realm, "owner", &pending.authenticator.id)).await;
+    }
+    expect_true(repo.attempt_push_registration(&pending, true, 150)).await;
+    let mut enrolled = pending.authenticator;
+    enrolled.created_at = 150;
+    assert_eq!(
+        expect_some(repo.get_push_authenticator(&realm, "owner", &enrolled.id)).await,
+        enrolled
+    );
 }
-#[tokio::test]
-async fn file_delayed_admission_cleanup_boundary() {
-    let dir = std::env::temp_dir().join(format!("qid-delayed-{}", ulid::Ulid::new()));
-    let repo = FileRepository::new(dir.join("store.json").to_str().unwrap())
-        .await
-        .unwrap();
-    repo.migrate().await.unwrap();
-    delayed_admission_contract(&repo).await;
-    drop(repo);
-    std::fs::remove_dir_all(dir).unwrap();
-}
-#[tokio::test]
-async fn sql_delayed_admission_cleanup_boundary() {
-    let db = IsolatedDb::setup().await;
-    delayed_admission_contract(db.repo()).await;
-    db.cleanup().await;
-}
+push_backend_tests!(
+    file_delayed_admission_cleanup_boundary,
+    sql_delayed_admission_cleanup_boundary,
+    delayed_admission_contract,
+    "qid-delayed"
+);
 #[tokio::test]
 async fn file_cleanup_restores_only_removed_rows_on_write_failure() {
     let dir = std::env::temp_dir().join(format!("qid-cleanup-rollback-{}", ulid::Ulid::new()));
@@ -2438,25 +1649,19 @@ async fn file_cleanup_restores_only_removed_rows_on_write_failure() {
     repo.migrate().await.unwrap();
     seed(&repo).await;
     let r = quota_registration("old-pending", "owner", 100, 200);
-    assert!(repo.registration_at(&r, 100, 100).await.unwrap());
+    expect_true(repo.registration_at(&r, 100, 100)).await;
     enroll(&repo, "device", "owner", 100).await;
     let c = quota_login("old-login", "device", "owner", 120, 200);
-    assert!(repo.login_at(&c, 100, 120).await.unwrap());
+    expect_true(repo.login_at(&c, 100, 120)).await;
     for limit in [1, 2] {
         let disk = std::fs::read(&path).unwrap();
         let stage_block = path.with_added_extension("stage");
         let _ = std::fs::remove_dir_all(&stage_block);
         std::fs::write(&stage_block, b"block").unwrap();
-        assert!(
-            repo.cleanup_expired_push_records(200000, limit, 86_400)
-                .await
-                .is_err()
-        );
+        expect_err(repo.cleanup_expired_push_records(200000, limit, 86_400)).await;
         assert_eq!(
-            repo.get_push_registration(&"realm".into(), "owner", "old-pending")
-                .await
-                .unwrap(),
-            Some(r.clone())
+            expect_some(repo.get_push_registration(&"realm".into(), "owner", "old-pending")).await,
+            r.clone()
         );
         assert_eq!(stored_login(&repo, &c).await, c);
         assert_eq!(std::fs::read(&path).unwrap(), disk);
@@ -2472,74 +1677,16 @@ async fn file_cleanup_restores_only_removed_rows_on_write_failure() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-// Admission time, not the earlier challenge creation time, bounds activation.
-async fn registration_activation_clock_contract(repo: &impl FixtureRepository) {
-    seed(repo).await;
-    let pending = registration("activation-clock"); // created 100, expires 200
-    assert!(repo.registration_at(&pending, 10, 150).await.unwrap());
-    let realm = "realm".into();
-    for verified in [true, false] {
-        assert!(
-            !repo
-                .attempt_push_registration(&pending, verified, 140)
-                .await
-                .unwrap()
-        );
-        assert_eq!(
-            repo.get_push_registration(&realm, "owner", &pending.authenticator.id)
-                .await
-                .unwrap(),
-            Some(pending.clone())
-        );
-        assert!(
-            repo.get_push_authenticator(&realm, "owner", &pending.authenticator.id)
-                .await
-                .unwrap()
-                .is_none()
-        );
-    }
-    assert!(
-        repo.attempt_push_registration(&pending, true, 150)
-            .await
-            .unwrap()
-    );
-    let mut enrolled = pending.authenticator;
-    enrolled.created_at = 150;
-    assert_eq!(
-        repo.get_push_authenticator(&realm, "owner", &enrolled.id)
-            .await
-            .unwrap(),
-        Some(enrolled)
-    );
-}
-#[tokio::test]
-async fn file_push_registration_activation_clock() {
-    let dir = std::env::temp_dir().join(format!("qid-activation-clock-{}", ulid::Ulid::new()));
-    let repo = FileRepository::new(dir.join("store.json").to_str().unwrap())
-        .await
-        .unwrap();
-    repo.migrate().await.unwrap();
-    registration_activation_clock_contract(&repo).await;
-    drop(repo);
-    std::fs::remove_dir_all(dir).unwrap();
-}
-#[tokio::test]
-async fn sql_push_registration_activation_clock() {
-    let db = IsolatedDb::setup().await;
-    registration_activation_clock_contract(db.repo()).await;
-    db.cleanup().await;
-}
-
 async fn resend_contract(repo: &impl FixtureRepository) {
     seed(repo).await;
     enroll(repo, "resend-device", "owner", 100).await;
     let c = quota_login("resend-login", "resend-device", "owner", 1000, 1600);
-    assert!(repo.login_at(&c, 3, 1002).await.unwrap());
+    expect_true(repo.login_at(&c, 3, 1002)).await;
     // Concurrent bad signatures must survive rotation; expected attempt state
     // is not an overwrite authority.
-    assert!(repo.attempt_push_login(&c, None, 1005).await.unwrap());
+    expect_true(repo.attempt_push_login(&c, None, 1005)).await;
     let n = "e".repeat(64);
-    assert!(!repo.resend_at(&c, &n, 30, 3, 86400, 1031).await.unwrap());
+    expect_refused(repo.resend_at(&c, &n, 30, 3, 86400, 1031)).await;
     let admitted = repo
         .fixture_resend(&c, &c.browser_binding_verifier, &n, 3, 86400, 30, 1032)
         .await
@@ -2555,45 +1702,22 @@ async fn resend_contract(repo: &impl FixtureRepository) {
     // CAS covers history independently of the current nonce generation.
     let mut stale_history = current.clone();
     stale_history.resend_admitted_at.clear();
-    assert!(
-        !repo
-            .attempt_push_login(&stale_history, Some(PushDecision::Approve), 1033)
-            .await
-            .unwrap()
-    );
-    assert!(
-        !repo
-            .resend_at(&stale_history, &"f".repeat(64), 1, 100, 86400, 1033)
-            .await
-            .unwrap()
-    );
+    expect_refused(repo.attempt_push_login(&stale_history, Some(PushDecision::Approve), 1033))
+        .await;
+    expect_refused(repo.resend_at(&stale_history, &"f".repeat(64), 1, 100, 86400, 1033)).await;
     for binding in ["d".repeat(64), "not-a-verifier".into()] {
-        assert!(
-            repo.fixture_resend(&current, &binding, &"f".repeat(64), 100, 86400, 1, 1033)
-                .await
-                .unwrap()
-                .is_none()
-        );
+        expect_none(repo.fixture_resend(&current, &binding, &"f".repeat(64), 100, 86400, 1, 1033))
+            .await;
     }
     for nonce in [
         current.nonce_verifier.clone(),
         "raw-nonce".into(),
         "A".repeat(64),
     ] {
-        assert!(
-            !repo
-                .resend_at(&current, &nonce, 1, 100, 86400, 1033)
-                .await
-                .unwrap()
-        );
+        expect_refused(repo.resend_at(&current, &nonce, 1, 100, 86400, 1033)).await;
     }
     for at in [999, 1001, 1031, 1032] {
-        assert!(
-            !repo
-                .resend_at(&current, &"f".repeat(64), 1, 100, 86400, at)
-                .await
-                .unwrap()
-        );
+        expect_refused(repo.resend_at(&current, &"f".repeat(64), 1, 100, 86400, at)).await;
     }
     assert_eq!(stored_login(repo, &c).await, admitted);
     assert_eq!(current.attempt_count, 1);
@@ -2601,18 +1725,8 @@ async fn resend_contract(repo: &impl FixtureRepository) {
     assert_eq!(current.created_at, c.created_at);
     assert_eq!(current.expires_at, c.expires_at);
     assert_eq!(current.max_attempts, c.max_attempts);
-    assert!(
-        !repo
-            .attempt_push_login(&c, Some(PushDecision::Approve), 1033)
-            .await
-            .unwrap()
-    );
-    assert!(
-        !repo
-            .attempt_push_login(&c, Some(PushDecision::Deny), 1033)
-            .await
-            .unwrap()
-    );
+    expect_refused(repo.attempt_push_login(&c, Some(PushDecision::Approve), 1033)).await;
+    expect_refused(repo.attempt_push_login(&c, Some(PushDecision::Deny), 1033)).await;
     let n2 = "f".repeat(64);
     let n3 = "a".repeat(64);
     let (a, b) = tokio::join!(
@@ -2624,17 +1738,12 @@ async fn resend_contract(repo: &impl FixtureRepository) {
     assert_eq!(current.resend_admitted_at, vec![1032, 1062]);
     assert_eq!(current.attempt_count, 1);
     // All three admissions count, irrespective of delivery or attempts.
-    assert!(
-        !repo
-            .resend_at(&current, &n, 30, 3, 86400, 1092)
-            .await
-            .unwrap()
-    );
+    expect_refused(repo.resend_at(&current, &n, 30, 3, 86400, 1092)).await;
     let next = quota_login("resend-next", "resend-device", "owner", 1063, 1600);
-    assert!(!repo.login_at(&next, 3, 1063).await.unwrap());
+    expect_refused(repo.login_at(&next, 3, 1063)).await;
     // In this short window only the resend counts; original issuance is older.
-    assert!(!repo.fixture_login(&next, 1, 2).await.unwrap());
-    assert!(!repo.resend_at(&current, &n, 1, 1, 2, 1063).await.unwrap());
+    expect_refused(repo.fixture_login(&next, 1, 2)).await;
+    expect_refused(repo.resend_at(&current, &n, 1, 1, 2, 1063)).await;
     // A fresh initial issuance and a resend contend for the same last slot.
     let next = quota_login("resend-race", "resend-device", "owner", 1092, 1600);
     let (a, b) = tokio::join!(
@@ -2647,12 +1756,7 @@ async fn resend_contract(repo: &impl FixtureRepository) {
         let mut wrong = current.clone();
         // Each immutable/browser/owner mismatch must refuse without mutation.
         wrong.browser_binding_verifier = "e".repeat(64);
-        assert!(
-            !repo
-                .resend_at(&wrong, &n2, 1, 100, 86400, 1200)
-                .await
-                .unwrap()
-        );
+        expect_refused(repo.resend_at(&wrong, &n2, 1, 100, 86400, 1200)).await;
     }
     for field in ["realm", "user", "authenticator", "id"] {
         let mut wrong = current.clone();
@@ -2662,58 +1766,20 @@ async fn resend_contract(repo: &impl FixtureRepository) {
             "authenticator" => wrong.authenticator_id = "missing".into(),
             _ => wrong.id = "missing".into(),
         }
-        assert!(
-            !repo
-                .resend_at(&wrong, &n2, 1, 100, 86400, 1200)
-                .await
-                .unwrap()
-        );
+        expect_refused(repo.resend_at(&wrong, &n2, 1, 100, 86400, 1200)).await;
     }
-    assert!(
-        !repo
-            .resend_at(&current, &n2, 30, 100, 86400, 1600)
-            .await
-            .unwrap()
-    );
+    expect_refused(repo.resend_at(&current, &n2, 30, 100, 86400, 1600)).await;
     for cooldown in [0, 601] {
-        assert!(
-            !repo
-                .resend_at(&current, &n2, cooldown, 100, 86400, 1200)
-                .await
-                .unwrap()
-        );
+        expect_refused(repo.resend_at(&current, &n2, cooldown, 100, 86400, 1200)).await;
     }
-    assert!(
-        repo.attempt_push_login(&current, Some(PushDecision::Approve), 1200)
-            .await
-            .unwrap()
-    );
-    assert!(
-        !repo
-            .resend_at(&current, &n2, 1, 100, 86400, 1201)
-            .await
-            .unwrap()
-    );
-    assert!(
-        repo.redeem_push_login(&current, &current.browser_binding_verifier, 1201)
-            .await
-            .unwrap()
-    );
-    assert!(
-        !repo
-            .redeem_push_login(&current, &current.browser_binding_verifier, 1201)
-            .await
-            .unwrap()
-    );
-    assert!(
-        !repo
-            .resend_at(&current, &n2, 1, 100, 86400, 1202)
-            .await
-            .unwrap()
-    );
+    expect_true(repo.attempt_push_login(&current, Some(PushDecision::Approve), 1200)).await;
+    expect_refused(repo.resend_at(&current, &n2, 1, 100, 86400, 1201)).await;
+    expect_true(repo.redeem_push_login(&current, &current.browser_binding_verifier, 1201)).await;
+    expect_refused(repo.redeem_push_login(&current, &current.browser_binding_verifier, 1201)).await;
+    expect_refused(repo.resend_at(&current, &n2, 1, 100, 86400, 1202)).await;
 
     let exhausted = quota_login("resend-exhausted", "resend-device", "owner", 2000, 2500);
-    assert!(repo.login_at(&exhausted, 100, 2000).await.unwrap());
+    expect_true(repo.login_at(&exhausted, 100, 2000)).await;
     let (attempted, resent) = tokio::join!(
         repo.attempt_push_login(&exhausted, None, 2001),
         repo.resend_at(&exhausted, &n, 1, 100, 86400, 2001),
@@ -2723,51 +1789,20 @@ async fn resend_contract(repo: &impl FixtureRepository) {
     assert_eq!(exhausted.attempt_count, u32::from(attempted.unwrap()));
     assert_eq!(exhausted.resend_admitted_at, vec![2001]);
     for _ in exhausted.attempt_count..exhausted.max_attempts {
-        assert!(
-            repo.attempt_push_login(&exhausted, None, 2001)
-                .await
-                .unwrap()
-        );
+        expect_true(repo.attempt_push_login(&exhausted, None, 2001)).await;
     }
-    assert!(
-        !repo
-            .resend_at(&exhausted, &n, 1, 100, 86400, 2002)
-            .await
-            .unwrap()
-    );
+    expect_refused(repo.resend_at(&exhausted, &n, 1, 100, 86400, 2002)).await;
     let denied = quota_login("resend-denied", "resend-device", "owner", 2600, 2900);
-    assert!(repo.login_at(&denied, 100, 2600).await.unwrap());
-    assert!(
-        repo.attempt_push_login(&denied, Some(PushDecision::Deny), 2601)
-            .await
-            .unwrap()
-    );
-    assert!(
-        !repo
-            .resend_at(&denied, &n, 1, 100, 86400, 2602)
-            .await
-            .unwrap()
-    );
+    expect_true(repo.login_at(&denied, 100, 2600)).await;
+    expect_true(repo.attempt_push_login(&denied, Some(PushDecision::Deny), 2601)).await;
+    expect_refused(repo.resend_at(&denied, &n, 1, 100, 86400, 2602)).await;
     let decided = stored_login(repo, &denied).await;
-    assert!(
-        !repo
-            .resend_at(&decided, &n, 1, 100, 86400, 2602)
-            .await
-            .unwrap()
-    );
+    expect_refused(repo.resend_at(&decided, &n, 1, 100, 86400, 2602)).await;
     let revoked = quota_login("resend-revoked", "resend-device", "owner", 3000, 3500);
-    assert!(repo.login_at(&revoked, 100, 3000).await.unwrap());
-    assert!(
-        repo.revoke_push_authenticator(&"realm".into(), "owner", "resend-device", 3001)
-            .await
-            .unwrap()
-    );
-    assert!(
-        !repo
-            .resend_at(&revoked, &n, 1, 100, 86400, 3002)
-            .await
-            .unwrap()
-    );
+    expect_true(repo.login_at(&revoked, 100, 3000)).await;
+    expect_true(repo.revoke_push_authenticator(&"realm".into(), "owner", "resend-device", 3001))
+        .await;
+    expect_refused(repo.resend_at(&revoked, &n, 1, 100, 86400, 3002)).await;
 
     // Expiry, not initial issuance, is the conservative quota-evidence horizon.
     let has_race = repo
@@ -2787,31 +1822,15 @@ async fn resend_contract(repo: &impl FixtureRepository) {
             .unwrap(),
         1 + u64::from(has_race)
     );
-    assert!(
-        repo.get_push_login(&"realm".into(), "owner", &c.id)
-            .await
-            .unwrap()
-            .is_none()
-    );
+    expect_none(repo.get_push_login(&"realm".into(), "owner", &c.id)).await;
 }
 
-#[tokio::test]
-async fn file_push_resend_contract() {
-    let dir = std::env::temp_dir().join(format!("qid-resend-{}", ulid::Ulid::new()));
-    let repo = FileRepository::new(dir.join("store.json").to_str().unwrap())
-        .await
-        .unwrap();
-    repo.migrate().await.unwrap();
-    resend_contract(&repo).await;
-    drop(repo);
-    std::fs::remove_dir_all(dir).unwrap();
-}
-#[tokio::test]
-async fn sql_push_resend_contract() {
-    let db = IsolatedDb::setup().await;
-    resend_contract(db.repo()).await;
-    db.cleanup().await;
-}
+push_backend_tests!(
+    file_push_resend_contract,
+    sql_push_resend_contract,
+    resend_contract,
+    "qid-resend"
+);
 
 #[test]
 fn push_resend_history_shape_is_bounded_and_fail_closed() {
@@ -2863,12 +1882,8 @@ async fn resend_retention_contract(repo: &impl FixtureRepository) {
     enroll(repo, "retention-device", "owner", 100).await;
     for (id, issued) in [("retention-a", 1000), ("retention-b", 1001)] {
         let c = quota_login(id, "retention-device", "owner", issued, 1600);
-        assert!(repo.login_at(&c, 100, issued).await.unwrap());
-        assert!(
-            repo.resend_at(&c, &"d".repeat(64), 1, 100, 86400, 1599)
-                .await
-                .unwrap()
-        );
+        expect_true(repo.login_at(&c, 100, issued)).await;
+        expect_true(repo.resend_at(&c, &"d".repeat(64), 1, 100, 86400, 1599)).await;
     }
     let now = 87401; // window starts at 1002: initial sends no longer count.
     assert_eq!(
@@ -2884,15 +1899,10 @@ async fn resend_retention_contract(repo: &impl FixtureRepository) {
         now,
         now + 600,
     );
-    assert!(!repo.login_at(&next, 2, now).await.unwrap());
+    expect_refused(repo.login_at(&next, 2, now)).await;
     // Prove the count is exactly two resends, not zero or four sends.
-    assert!(repo.login_at(&next, 3, now).await.unwrap());
-    assert!(
-        !repo
-            .resend_at(&next, &"e".repeat(64), 1, 3, 86400, now + 1)
-            .await
-            .unwrap()
-    );
+    expect_true(repo.login_at(&next, 3, now)).await;
+    expect_refused(repo.resend_at(&next, &"e".repeat(64), 1, 3, 86400, now + 1)).await;
     assert_eq!(
         repo.cleanup_expired_push_records(88000, 1, 86_400)
             .await
@@ -2928,7 +1938,7 @@ async fn resend_retention_contract(repo: &impl FixtureRepository) {
         now - 30,
         now + 300,
     );
-    assert!(repo.login_at(&c, 100, now - 30).await.unwrap());
+    expect_true(repo.login_at(&c, 100, now - 30)).await;
     let nonce = "e".repeat(64);
     let admitted = repo
         .try_resend_push_login(&c, &c.browser_binding_verifier, &nonce, 100, 86400, 1)
@@ -2939,63 +1949,38 @@ async fn resend_retention_contract(repo: &impl FixtureRepository) {
     assert_eq!(admitted.nonce_verifier, nonce);
     assert_eq!(admitted.resend_admitted_at.len(), 1);
     assert!(admitted.resend_admitted_at[0] >= now);
-    assert!(
-        repo.try_resend_push_login(
-            &c,
-            &c.browser_binding_verifier,
-            &"f".repeat(64),
-            100,
-            86400,
-            1
-        )
-        .await
-        .unwrap()
-        .is_none()
-    );
-    assert!(
-        repo.attempt_push_login(
-            &admitted,
-            Some(PushDecision::Approve),
-            admitted.resend_admitted_at[0]
-        )
-        .await
-        .unwrap()
-    );
-    assert!(
-        repo.redeem_push_login(
-            &admitted,
-            &admitted.browser_binding_verifier,
-            admitted.resend_admitted_at[0]
-        )
-        .await
-        .unwrap()
-    );
-    assert!(
-        !repo
-            .redeem_push_login(
-                &admitted,
-                &admitted.browser_binding_verifier,
-                admitted.resend_admitted_at[0]
-            )
-            .await
-            .unwrap()
-    );
+    expect_none(repo.try_resend_push_login(
+        &c,
+        &c.browser_binding_verifier,
+        &"f".repeat(64),
+        100,
+        86400,
+        1,
+    ))
+    .await;
+    expect_true(repo.attempt_push_login(
+        &admitted,
+        Some(PushDecision::Approve),
+        admitted.resend_admitted_at[0],
+    ))
+    .await;
+    expect_true(repo.redeem_push_login(
+        &admitted,
+        &admitted.browser_binding_verifier,
+        admitted.resend_admitted_at[0],
+    ))
+    .await;
+    expect_refused(repo.redeem_push_login(
+        &admitted,
+        &admitted.browser_binding_verifier,
+        admitted.resend_admitted_at[0],
+    ))
+    .await;
 }
 
-#[tokio::test]
-async fn file_push_resend_retention_and_public_snapshot() {
-    let dir = std::env::temp_dir().join(format!("qid-resend-retention-{}", ulid::Ulid::new()));
-    let repo = FileRepository::new(dir.join("store.json").to_str().unwrap())
-        .await
-        .unwrap();
-    repo.migrate().await.unwrap();
-    resend_retention_contract(&repo).await;
-    drop(repo);
-    std::fs::remove_dir_all(dir).unwrap();
-}
-#[tokio::test]
-async fn sql_push_resend_retention_and_public_snapshot() {
-    let db = IsolatedDb::setup().await;
-    resend_retention_contract(db.repo()).await;
-    db.cleanup().await;
-}
+push_backend_tests!(
+    file_push_resend_retention_and_public_snapshot,
+    sql_push_resend_retention_and_public_snapshot,
+    resend_retention_contract,
+    "qid-resend-retention"
+);

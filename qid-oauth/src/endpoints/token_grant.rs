@@ -519,21 +519,113 @@ pub async fn refresh_token_grant<R: Repository>(
     authenticated_client: &Client,
     cnf: Option<&serde_json::Value>,
 ) -> QidResult<TokenResponse> {
-    let refresh_token = req
-        .refresh_token
+    let refresh_token = required_refresh_token(req)?;
+    let mut claims = decode_refresh_token(state, refresh_token)?;
+    check_refresh_audience(&claims, authenticated_client)?;
+    let refresh_jti = take_refresh_jti(&mut claims)?;
+    let family_id = refresh_family_id(&claims)?;
+    let family = load_refresh_family(state, family_id).await?;
+    check_refresh_family_client(&family, authenticated_client)?;
+    check_refresh_family_revoked(&family)?;
+
+    let now = qid_core::util::now_seconds();
+    let refresh_deadline = refresh_family_deadline(state, &family, now)?;
+    check_refresh_family_session(state, &family, now).await?;
+    let expected_hash = verify_refresh_reuse(state, &family, &refresh_jti).await?;
+
+    let pairwise_subject = resolve_refresh_pairwise_subject(state, authenticated_client, &family)?;
+    let user = load_refresh_user(state, &family).await?;
+    check_refresh_user_realm(&user, &family)?;
+    let realm = find_refresh_realm(state, &family)?;
+    let issuer = realm.issuer.clone();
+
+    check_refresh_scopes_established(&family)?;
+    let scopes = resolve_refresh_scopes(req, &family)?;
+    check_refresh_mtls_binding(&family, cnf)?;
+    check_refresh_dpop_binding(state, &family, cnf).await?;
+    let family_audience = resolve_refresh_audience(realm, &family, cnf)?;
+
+    let ttl = token_ttl(state, &family.realm_id);
+    let (access_expires_at, signed_refresh_exp) =
+        capped_refresh_expiries(now, refresh_deadline, &ttl)?;
+    let new_refresh_jti = generate_jti();
+    let new_hash = qid_core::util::sha256_base64url(&new_refresh_jti);
+    rotate_refresh_hash(
+        state,
+        &family,
+        authenticated_client,
+        &expected_hash,
+        &new_hash,
+        refresh_deadline,
+    )
+    .await?;
+
+    let access_token = build_refresh_access_token(
+        &family,
+        cnf,
+        pairwise_subject,
+        &scopes,
+        &family_audience,
+        &ttl,
+        access_expires_at,
+        now,
+    );
+    state.repo.create_access_token(&access_token).await?;
+    let access = format_refresh_access_token(
+        state,
+        &issuer,
+        &access_token,
+        &family,
+        cnf,
+        &family_audience,
+    )?;
+    let refresh = sign_refresh(
+        state,
+        &issuer,
+        &new_refresh_jti,
+        &user,
+        &family,
+        now,
+        signed_refresh_exp,
+    )?;
+
+    let response_cnf = cnf.or(family.sender_constraint.as_ref());
+    Ok(build_refresh_response(
+        access,
+        refresh,
+        response_cnf,
+        access_expires_at,
+        signed_refresh_exp,
+        refresh_deadline,
+        &scopes,
+    ))
+}
+
+fn required_refresh_token(req: &TokenRequest) -> QidResult<&str> {
+    req.refresh_token
         .as_deref()
         .ok_or_else(|| QidError::BadRequest {
             message: "refresh_token required".to_string(),
-        })?;
+        })
+}
 
-    let data = state
+fn decode_refresh_token<R: Repository>(
+    state: &SharedState<R>,
+    refresh_token: &str,
+) -> QidResult<qid_core::jwt::JwtClaims> {
+    state
         .signer
         .decode_signature_only(refresh_token)
+        .map(|data| data.claims)
         .map_err(|e| QidError::Crypto {
             message: format!("failed to decode refresh token: {e}"),
-        })?;
-    let claims = data.claims;
+        })
+}
 
+fn check_refresh_audience(
+    claims: &qid_core::jwt::JwtClaims,
+    authenticated_client: &Client,
+) -> QidResult<()> {
     // RFC 6749 section 6 and RFC 9700 section 4.13: the refresh token must
     // have been issued to the authenticated caller. The `aud` claim carries
     // the original client_id; it must match the caller before any mutation
@@ -550,26 +642,42 @@ pub async fn refresh_token_grant<R: Repository>(
             message: "refresh token was not issued to authenticated client".to_string(),
         });
     }
+    Ok(())
+}
 
-    let refresh_jti = claims.jti.ok_or_else(|| QidError::Crypto {
+fn take_refresh_jti(claims: &mut qid_core::jwt::JwtClaims) -> QidResult<String> {
+    claims.jti.take().ok_or_else(|| QidError::Crypto {
         message: "refresh token missing jti".to_string(),
-    })?;
+    })
+}
 
-    let family_id = claims
+fn refresh_family_id(claims: &qid_core::jwt::JwtClaims) -> QidResult<&str> {
+    claims
         .extra
         .get("family_id")
         .and_then(|v| v.as_str())
         .ok_or_else(|| QidError::BadRequest {
             message: "refresh token missing family_id".to_string(),
-        })?;
+        })
+}
 
-    let family = state
+async fn load_refresh_family<R: Repository>(
+    state: &SharedState<R>,
+    family_id: &str,
+) -> QidResult<TokenFamily> {
+    state
         .repo
         .get_token_family(family_id)
         .await?
         .ok_or_else(|| QidError::Unauthorized {
             message: "invalid refresh token".to_string(),
-        })?;
+        })
+}
+
+fn check_refresh_family_client(
+    family: &TokenFamily,
+    authenticated_client: &Client,
+) -> QidResult<()> {
     if family.client_id != authenticated_client.client_id
         || family.realm_id != authenticated_client.realm_id
         || !qid_core::oauth::client_registration_matches(
@@ -581,17 +689,27 @@ pub async fn refresh_token_grant<R: Repository>(
             message: "refresh token was not issued to authenticated client".to_string(),
         });
     }
+    Ok(())
+}
+
+fn check_refresh_family_revoked(family: &TokenFamily) -> QidResult<()> {
     if family.revoked {
         return Err(QidError::Unauthorized {
             message: "refresh token family revoked".to_string(),
         });
     }
+    Ok(())
+}
 
+fn refresh_family_deadline<R: Repository>(
+    state: &SharedState<R>,
+    family: &TokenFamily,
+    now: u64,
+) -> QidResult<u64> {
     // RFC 10017 section 6.3.2.3: rotation must not extend a token past the
     // initial expiration. The deadline persists with the family so later TTL
     // changes cannot extend existing grants; the rotation write pins legacy
     // families without one to issued_at plus the realm TTL.
-    let now = qid_core::util::now_seconds();
     let refresh_deadline = match family.refresh_expires_at {
         Some(deadline) => deadline,
         None => checked_token_expiry(
@@ -605,7 +723,14 @@ pub async fn refresh_token_grant<R: Repository>(
             message: "refresh token family expired".to_string(),
         });
     }
+    Ok(refresh_deadline)
+}
 
+async fn check_refresh_family_session<R: Repository>(
+    state: &SharedState<R>,
+    family: &TokenFamily,
+    now: u64,
+) -> QidResult<()> {
     // Logout linkage: a family authorized in a browser session dies with
     // it. Families without a known session are unaffected; a missing,
     // revoked, or expired session fails closed without consuming the token.
@@ -622,56 +747,89 @@ pub async fn refresh_token_grant<R: Repository>(
             message: "refresh token family session ended".to_string(),
         });
     }
+    Ok(())
+}
 
-    let expected_hash = qid_core::util::sha256_base64url(&refresh_jti);
+async fn verify_refresh_reuse<R: Repository>(
+    state: &SharedState<R>,
+    family: &TokenFamily,
+    refresh_jti: &str,
+) -> QidResult<String> {
+    let expected_hash = qid_core::util::sha256_base64url(refresh_jti);
     if family.current_refresh_hash != expected_hash {
         // Token theft detected: revoke the entire family to contain the breach.
-        return Err(revoke_reused_family(&*state.repo, &family).await);
+        return Err(revoke_reused_family(&*state.repo, family).await);
     }
+    Ok(expected_hash)
+}
 
+fn resolve_refresh_pairwise_subject<R: Repository>(
+    state: &SharedState<R>,
+    authenticated_client: &Client,
+    family: &TokenFamily,
+) -> QidResult<Option<String>> {
     let realm_config = super::token::oauth_realm_config(state, &family.realm_id)?;
-    let pairwise_subject = super::token::issued_pairwise_subject(
+    super::token::issued_pairwise_subject(
         realm_config,
         authenticated_client,
         &family.user_id,
         family.pairwise_subject.as_deref(),
-    )?;
+    )
+}
 
-    let user = state
+async fn load_refresh_user<R: Repository>(
+    state: &SharedState<R>,
+    family: &TokenFamily,
+) -> QidResult<User> {
+    state
         .repo
         .get_user_by_id(&family.user_id)
         .await?
         .ok_or_else(|| QidError::NotFound {
             resource: "user".to_string(),
-        })?;
+        })
+}
+
+fn check_refresh_user_realm(user: &User, family: &TokenFamily) -> QidResult<()> {
     if user.realm_id != family.realm_id {
         return Err(QidError::Unauthorized {
             message: "refresh token user realm mismatch".to_string(),
         });
     }
+    Ok(())
+}
 
-    let realm = state
+fn find_refresh_realm<'a, R: Repository>(
+    state: &'a SharedState<R>,
+    family: &TokenFamily,
+) -> QidResult<&'a qid_core::config::RealmConfig> {
+    state
         .config
         .realms
         .iter()
         .find(|r| r.id == family.realm_id)
         .ok_or_else(|| QidError::NotFound {
             resource: format!("realm {}", family.realm_id),
-        })?;
+        })
+}
 
-    let issuer = realm.issuer.clone();
+fn check_refresh_scopes_established(family: &TokenFamily) -> QidResult<()> {
+    if family.scopes.is_empty() {
+        return Err(QidError::Unauthorized {
+            message: "refresh token scope is not established".to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn resolve_refresh_scopes(req: &TokenRequest, family: &TokenFamily) -> QidResult<Vec<String>> {
     // RFC 6749 section 6: refresh preserves the original scope ceiling.
     // Omitted scope means the originally granted scopes; an explicit scope
     // must be a subset of that grant. The family ceiling never widens on
     // refresh, even when one access-token request narrows scope. Families
     // without trustworthy scope state fail closed and require fresh
     // authorization rather than inheriting the current default.
-    if family.scopes.is_empty() {
-        return Err(QidError::Unauthorized {
-            message: "refresh token scope is not established".to_string(),
-        });
-    }
-    let scopes = match req.scope.as_deref() {
+    match req.scope.as_deref() {
         Some(requested) => {
             let narrowed: Vec<String> = requested.split_whitespace().map(str::to_string).collect();
             for scope in &narrowed {
@@ -681,11 +839,16 @@ pub async fn refresh_token_grant<R: Repository>(
                     });
                 }
             }
-            narrowed
+            Ok(narrowed)
         }
-        None => family.scopes.clone(),
-    };
+        None => Ok(family.scopes.clone()),
+    }
+}
 
+fn check_refresh_mtls_binding(
+    family: &TokenFamily,
+    cnf: Option<&serde_json::Value>,
+) -> QidResult<()> {
     // mTLS refresh token binding enforcement:
     // if the original token family had an x5t#S256 sender constraint,
     // the refresh request must present a matching x5t#S256.
@@ -709,7 +872,14 @@ pub async fn refresh_token_grant<R: Repository>(
             });
         }
     }
+    Ok(())
+}
 
+async fn check_refresh_dpop_binding<R: Repository>(
+    state: &SharedState<R>,
+    family: &TokenFamily,
+    cnf: Option<&serde_json::Value>,
+) -> QidResult<()> {
     // DPoP refresh token binding enforcement (RFC 9449 section 5):
     // if the original token family is bound to a DPoP key and belongs to a
     // public client, the refresh request must present a matching DPoP proof.
@@ -737,7 +907,14 @@ pub async fn refresh_token_grant<R: Repository>(
             }
         }
     }
+    Ok(())
+}
 
+fn resolve_refresh_audience(
+    realm: &qid_core::config::RealmConfig,
+    family: &TokenFamily,
+    cnf: Option<&serde_json::Value>,
+) -> QidResult<Vec<String>> {
     // Re-resolve the stored target against the current realm registration
     // before consuming the refresh hash. A registered audience that was
     // removed, restricted to fewer scopes, or newly sender-constrained ends
@@ -752,28 +929,32 @@ pub async fn refresh_token_grant<R: Repository>(
             .audience
             .iter()
             .all(|audience| audience == &family.client_id);
-    let family_audience = if implicit_client_audience {
-        vec![family.client_id.clone()]
-    } else {
-        let resolved = qid_core::oauth::resolve_token_audience(
-            realm,
-            &family.audience,
-            &family.resource,
-            &family.scopes,
-            cnf,
-        )?;
-        if resolved
-            .iter()
-            .any(|audience| !family.audience.contains(audience))
-        {
-            return Err(QidError::Unauthorized {
-                message: "refresh target audience is no longer granted".to_string(),
-            });
-        }
-        resolved
-    };
+    if implicit_client_audience {
+        return Ok(vec![family.client_id.clone()]);
+    }
+    let resolved = qid_core::oauth::resolve_token_audience(
+        realm,
+        &family.audience,
+        &family.resource,
+        &family.scopes,
+        cnf,
+    )?;
+    if resolved
+        .iter()
+        .any(|audience| !family.audience.contains(audience))
+    {
+        return Err(QidError::Unauthorized {
+            message: "refresh target audience is no longer granted".to_string(),
+        });
+    }
+    Ok(resolved)
+}
 
-    let ttl = token_ttl(state, &family.realm_id);
+fn capped_refresh_expiries(
+    now: u64,
+    refresh_deadline: u64,
+    ttl: &qid_core::config::TokenTtlConfig,
+) -> QidResult<(u64, u64)> {
     let access_expires_at = checked_capped_token_expiry(
         now,
         ttl.access_token_ttl_seconds,
@@ -786,8 +967,17 @@ pub async fn refresh_token_grant<R: Repository>(
         refresh_deadline,
         "refresh token",
     )?;
-    let new_refresh_jti = generate_jti();
-    let new_hash = qid_core::util::sha256_base64url(&new_refresh_jti);
+    Ok((access_expires_at, signed_refresh_exp))
+}
+
+async fn rotate_refresh_hash<R: Repository>(
+    state: &SharedState<R>,
+    family: &TokenFamily,
+    authenticated_client: &Client,
+    expected_hash: &str,
+    new_hash: &str,
+    refresh_deadline: u64,
+) -> QidResult<()> {
     // Atomically consume the presented refresh hash before issuing anything:
     // only one overlapping redemption can win; the loser is handled as reuse
     // below and leaves no usable access token behind.
@@ -798,8 +988,8 @@ pub async fn refresh_token_grant<R: Repository>(
         .update_token_family_refresh_hash(
             &family.id,
             &authenticated_client.realm_id,
-            &expected_hash,
-            &new_hash,
+            expected_hash,
+            new_hash,
             refresh_deadline,
         )
         .await
@@ -811,13 +1001,26 @@ pub async fn refresh_token_grant<R: Repository>(
                 });
             }
             QidError::Conflict { .. } => {
-                return Err(revoke_reused_family(&*state.repo, &family).await);
+                return Err(revoke_reused_family(&*state.repo, family).await);
             }
             other => return Err(other),
         }
     }
+    Ok(())
+}
 
-    let access_token = AccessToken {
+#[allow(clippy::too_many_arguments)]
+fn build_refresh_access_token(
+    family: &TokenFamily,
+    cnf: Option<&serde_json::Value>,
+    pairwise_subject: Option<String>,
+    scopes: &[String],
+    family_audience: &[String],
+    ttl: &qid_core::config::TokenTtlConfig,
+    expires_at: u64,
+    issued_at: u64,
+) -> AccessToken {
+    AccessToken {
         jti: generate_jti(),
         family_id: Some(family.id.clone()),
         user_id: family.user_id.clone(),
@@ -825,8 +1028,8 @@ pub async fn refresh_token_grant<R: Repository>(
         client_registration_id: family.client_registration_id.clone(),
         realm_id: family.realm_id.clone(),
         pairwise_subject,
-        scopes: scopes.clone(),
-        audience: family_audience.clone(),
+        scopes: scopes.to_vec(),
+        audience: family_audience.to_vec(),
         resource: family.resource.clone(),
         authorization_details: family.authorization_details.clone(),
         cnf: cnf.cloned().or(family.sender_constraint.clone()),
@@ -836,18 +1039,26 @@ pub async fn refresh_token_grant<R: Repository>(
         nonce: None,
         sender_constraint: cnf.cloned().or(family.sender_constraint.clone()),
         token_format: ttl.access_token_format,
-        expires_at: access_expires_at,
+        expires_at,
         revoked: false,
-        issued_at: now,
-    };
-    state.repo.create_access_token(&access_token).await?;
+        issued_at,
+    }
+}
 
-    let access = format_access_token(
+fn format_refresh_access_token<R: Repository>(
+    state: &SharedState<R>,
+    issuer: &str,
+    access_token: &AccessToken,
+    family: &TokenFamily,
+    cnf: Option<&serde_json::Value>,
+    family_audience: &[String],
+) -> QidResult<String> {
+    format_access_token(
         state,
-        &issuer,
-        &access_token,
+        issuer,
+        access_token,
         TokenIssueClaims {
-            audience: Some(&family_audience),
+            audience: Some(family_audience),
             resource: Some(&family.resource),
             authorization_details: family.authorization_details.as_ref(),
             cnf: cnf.or(family.sender_constraint.as_ref()),
@@ -856,19 +1067,39 @@ pub async fn refresh_token_grant<R: Repository>(
             amr: Some(&family.amr),
             ..Default::default()
         },
-    )?;
-    let refresh = sign_refresh_token(
+    )
+}
+
+fn sign_refresh<R: Repository>(
+    state: &SharedState<R>,
+    issuer: &str,
+    new_refresh_jti: &str,
+    user: &User,
+    family: &TokenFamily,
+    now: u64,
+    signed_refresh_exp: u64,
+) -> QidResult<String> {
+    sign_refresh_token(
         state,
-        &issuer,
-        &new_refresh_jti,
-        &user,
+        issuer,
+        new_refresh_jti,
+        user,
         &family.client_id,
         Some(&family.id),
         now,
         signed_refresh_exp,
-    )?;
+    )
+}
 
-    let response_cnf = cnf.or(family.sender_constraint.as_ref());
+fn build_refresh_response(
+    access: String,
+    refresh: String,
+    response_cnf: Option<&serde_json::Value>,
+    access_expires_at: u64,
+    signed_refresh_exp: u64,
+    refresh_deadline: u64,
+    scopes: &[String],
+) -> TokenResponse {
     // Report what enforcement signed, sampled at response generation (not
     // the rotation-start `now`): signed_refresh_exp is the exp actually
     // signed above and refresh_deadline already pins legacy families.
@@ -879,7 +1110,7 @@ pub async fn refresh_token_grant<R: Repository>(
             signed_refresh_exp,
             refresh_deadline,
         );
-    Ok(TokenResponse {
+    TokenResponse {
         access_token: access,
         token_type: access_token_type_for_cnf(response_cnf).to_string(),
         expires_in: access_expires_at.saturating_sub(response_now),
@@ -889,7 +1120,7 @@ pub async fn refresh_token_grant<R: Repository>(
         id_token: None,
         scope: Some(scopes.join(" ")),
         issued_token_type: None,
-    })
+    }
 }
 
 fn log_token_issued(realm_id: &str, subject_id: &str) {

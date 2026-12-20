@@ -804,119 +804,49 @@ mod agent_verify_tests {
     }
 
     #[tokio::test]
-    async fn component_set_problems_are_invalid_input() {
-        let fixture = fixture().await;
-        let (public_jwk, private) = ed_keys();
-        enroll(
-            &fixture,
-            "aauth:alice@example.com",
-            public_jwk.clone(),
-            NOW - 100,
-            NOW + 3600,
-        )
-        .await;
-        for covered in [
-            vec!["@method", "@authority", "@path"],
-            vec!["@method", "@authority", "@path", "signature-key", "@query"],
-            vec!["@method", "@authority", "@path", "@signature-params"],
-            vec!["@method", "@method", "@path", "signature-key"],
-            vec!["@METHOD", "@authority", "@path", "signature-key"],
-        ] {
-            // Sign a valid base, then swap in the bad component list: the
-            // component gate fires before the signature is ever checked.
-            let mut request = signed_request(
-                "GET",
-                "ps.example.com",
-                "/resource",
-                &public_jwk,
-                |base| ed_sign(&private, base),
-                "sig1",
-                &components(),
-                NOW,
-                Some("EdDSA"),
-            );
-            request.signature_input = input("sig1", &covered, NOW, Some("EdDSA"));
-            assert_eq!(
-                verify(&fixture, &request, NOW).await,
-                Err(AauthVerifyError::InvalidInput),
-                "{covered:?}"
-            );
-        }
-        assert_eq!(
-            AauthVerifyError::InvalidInput.header_value(),
-            r#"error="invalid_input", required_input=("@method" "@authority" "@path" "signature-key")"#
-        );
-        fixture.close().await;
-    }
-
-    #[tokio::test]
     async fn missing_headers_are_invalid_request() {
-        let headers = HeaderMap::new();
-        assert_eq!(
-            extract_signed_request("GET", "/resource", &headers),
-            Err(AauthVerifyError::InvalidRequest)
-        );
-        let mut headers = HeaderMap::new();
-        headers.insert("host", "ps.example.com".parse().unwrap());
-        headers.insert("signature-key", "hwk=abc".parse().unwrap());
-        assert_eq!(
-            extract_signed_request("GET", "/resource", &headers),
-            Err(AauthVerifyError::InvalidRequest)
-        );
-        // Repeated Signature-Input values merge into two labels.
-        let mut headers = HeaderMap::new();
-        headers.insert("host", "ps.example.com".parse().unwrap());
-        headers.insert("signature-key", "hwk=abc".parse().unwrap());
-        headers.append(
-            "signature-input",
-            "sig1=(\"@method\");created=1".parse().unwrap(),
-        );
-        headers.append(
+        let opaque = HeaderValue::from_bytes(&[0xff]).expect("opaque header value");
+        let signed = |signature_input: &str, signature: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert("host", "ps.example.com".parse().unwrap());
+            headers.insert("signature-key", "hwk=abc".parse().unwrap());
+            headers.insert("signature-input", signature_input.parse().unwrap());
+            headers.insert("signature", signature.parse().unwrap());
+            headers
+        };
+        let mut incomplete = HeaderMap::new();
+        incomplete.insert("host", "ps.example.com".parse().unwrap());
+        incomplete.insert("signature-key", "hwk=abc".parse().unwrap());
+        let mut repeated = signed("sig1=(\"@method\");created=1", "sig1=:abc:");
+        repeated.append(
             "signature-input",
             "sig2=(\"@method\");created=1".parse().unwrap(),
         );
-        headers.insert("signature", "sig1=:abc:".parse().unwrap());
-        let request = extract_signed_request("GET", "/resource", &headers).expect("parts");
+        let mut malformed_member = signed("sig1=(\"@method\");created=1", "sig1=:abc:");
+        malformed_member.append("signature-input", opaque.clone());
+        let mut malformed_digest = signed("sig1=(\"@method\");created=1", "sig1=:abc:");
+        malformed_digest.insert("content-digest", opaque);
+        for (name, headers) in [
+            ("no headers", HeaderMap::new()),
+            ("missing signature headers", incomplete),
+            ("malformed member beside a valid one", malformed_member),
+            ("malformed optional content-digest", malformed_digest),
+        ] {
+            assert_eq!(
+                extract_signed_request("GET", "/resource", &headers),
+                Err(AauthVerifyError::InvalidRequest),
+                "{name}"
+            );
+        }
+        // Repeated Signature-Input values merge into two labels, which
+        // verification rejects.
+        let request = extract_signed_request("GET", "/resource", &repeated).expect("parts");
         let fixture = fixture().await;
         assert_eq!(
             verify(&fixture, &request, NOW).await,
             Err(AauthVerifyError::InvalidRequest)
         );
         fixture.close().await;
-
-        // Never discard a malformed member while accepting a valid sibling.
-        let mut headers = HeaderMap::new();
-        headers.insert("host", "ps.example.com".parse().unwrap());
-        headers.insert("signature-key", "hwk=abc".parse().unwrap());
-        headers.insert(
-            "signature-input",
-            "sig1=(\"@method\");created=1".parse().unwrap(),
-        );
-        headers.insert("signature", "sig1=:abc:".parse().unwrap());
-        headers.append(
-            "signature-input",
-            HeaderValue::from_bytes(&[0xff]).expect("opaque header value"),
-        );
-        assert_eq!(
-            extract_signed_request("GET", "/resource", &headers),
-            Err(AauthVerifyError::InvalidRequest)
-        );
-
-        // Optional means absent is allowed for GET; a malformed present value
-        // must not be swallowed as if the header were absent.
-        headers.remove("signature-input");
-        headers.insert(
-            "signature-input",
-            "sig1=(\"@method\");created=1".parse().unwrap(),
-        );
-        headers.insert(
-            "content-digest",
-            HeaderValue::from_bytes(&[0xff]).expect("opaque header value"),
-        );
-        assert_eq!(
-            extract_signed_request("GET", "/resource", &headers),
-            Err(AauthVerifyError::InvalidRequest)
-        );
     }
 
     #[tokio::test]
@@ -1079,7 +1009,9 @@ mod agent_verify_tests {
     }
 
     #[tokio::test]
-    async fn malformed_inputs_are_invalid_request() {
+    async fn invalid_signature_inputs_are_rejected() {
+        use AauthVerifyError::{InvalidInput, InvalidRequest};
+
         let fixture = fixture().await;
         let (public_jwk, private) = ed_keys();
         enroll(
@@ -1101,40 +1033,69 @@ mod agent_verify_tests {
             NOW,
             Some("EdDSA"),
         );
-        // Two labels, missing created, non-integer created, bad signature
-        // shape, and a signature for another label all fail before crypto.
+        let bad_components = |covered: &[&str]| AauthSignedRequest {
+            signature_input: input("sig1", covered, NOW, Some("EdDSA")),
+            ..template.clone()
+        };
+        let bad_input = |signature_input: &str| AauthSignedRequest {
+            signature_input: signature_input.to_owned(),
+            ..template.clone()
+        };
+        let bad_signature = |signature: &str| AauthSignedRequest {
+            signature: signature.to_owned(),
+            ..template.clone()
+        };
+        // Bad component sets report invalid_input; structurally malformed
+        // signature material reports invalid_request. Both fail before crypto.
         let cases = [
             (
-                "sig1=(\"@method\");created=1, sig2=(\"@method\");created=1".to_owned(),
-                template.signature.clone(),
+                bad_components(&["@method", "@authority", "@path"]),
+                InvalidInput,
             ),
             (
-                "sig1=(\"@method\" \"@authority\" \"@path\" \"signature-key\")".to_owned(),
-                template.signature.clone(),
+                bad_components(&["@method", "@authority", "@path", "signature-key", "@query"]),
+                InvalidInput,
             ),
             (
-                "sig1=(\"@method\" \"@authority\" \"@path\" \"signature-key\");created=yesterday"
-                    .to_owned(),
-                template.signature.clone(),
+                bad_components(&["@method", "@authority", "@path", "@signature-params"]),
+                InvalidInput,
             ),
             (
-                template.signature_input.clone(),
-                "sig1=not-base64!!".to_owned(),
+                bad_components(&["@method", "@method", "@path", "signature-key"]),
+                InvalidInput,
             ),
-            (template.signature_input.clone(), sig("other", &[0u8; 64])),
+            (
+                bad_components(&["@METHOD", "@authority", "@path", "signature-key"]),
+                InvalidInput,
+            ),
+            (
+                bad_input("sig1=(\"@method\");created=1, sig2=(\"@method\");created=1"),
+                InvalidRequest,
+            ),
+            (
+                bad_input("sig1=(\"@method\" \"@authority\" \"@path\" \"signature-key\")"),
+                InvalidRequest,
+            ),
+            (
+                bad_input(
+                    "sig1=(\"@method\" \"@authority\" \"@path\" \"signature-key\");created=yesterday",
+                ),
+                InvalidRequest,
+            ),
+            (bad_signature("sig1=not-base64!!"), InvalidRequest),
+            (bad_signature(&sig("other", &[0u8; 64])), InvalidRequest),
         ];
-        for (signature_input, signature) in cases {
-            let request = AauthSignedRequest {
-                signature_input: signature_input.clone(),
-                signature,
-                ..template.clone()
-            };
+        for (request, expected) in cases {
             assert_eq!(
                 verify(&fixture, &request, NOW).await,
-                Err(AauthVerifyError::InvalidRequest),
+                Err(expected),
                 "{request:?}"
             );
         }
+        assert_eq!(
+            AauthVerifyError::InvalidInput.header_value(),
+            r#"error="invalid_input", required_input=("@method" "@authority" "@path" "signature-key")"#
+        );
         fixture.close().await;
     }
 

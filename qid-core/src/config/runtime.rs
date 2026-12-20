@@ -1023,6 +1023,18 @@ impl ServerPaths {
     }
 
     fn validate(&self, public_base_url: &str) -> QidResult<()> {
+        let paths = self.validate_path_entries()?;
+        self.validate_literal_paths()?;
+        self.validate_authzen_base()?;
+        self.validate_authzen_trimmed_collisions(public_base_url, &paths)?;
+        self.validate_authzen_discovery_collisions(public_base_url, &paths)?;
+        self.validate_authzen_limits()?;
+        self.validate_email_magic_link_paths()?;
+        self.validate_capport_paths()?;
+        Ok(())
+    }
+
+    fn validate_path_entries(&self) -> QidResult<Vec<(&str, &str)>> {
         let mut seen = std::collections::HashSet::new();
         let paths: Vec<(&str, &str)> = vec![
             ("health", self.health.as_str()),
@@ -1127,6 +1139,10 @@ impl ServerPaths {
                 });
             }
         }
+        Ok(paths)
+    }
+
+    fn validate_literal_paths(&self) -> QidResult<()> {
         // Axum 0.7 treats `:` and `*` as router syntax anywhere in a route
         // pattern, so a literally-mounted path containing either would mount
         // a parameter/wildcard route instead of the intended fixed path
@@ -1197,6 +1213,10 @@ impl ServerPaths {
                 });
             }
         }
+        Ok(())
+    }
+
+    fn validate_authzen_base(&self) -> QidResult<()> {
         // The discovery base is literal by contract: it is concatenated with
         // the identifier path and mounted by `pep_decision_routes`, so a `:`
         // or `*` anywhere in the trimmed base would silently become Axum
@@ -1211,6 +1231,14 @@ impl ServerPaths {
                 ),
             });
         }
+        Ok(())
+    }
+
+    fn validate_authzen_trimmed_collisions(
+        &self,
+        public_base_url: &str,
+        paths: &[(&str, &str)],
+    ) -> QidResult<()> {
         // pep_decision_routes registers the trimmed well-known authzen
         // configuration plus the PDP identifier path as exact GET routes
         // (plus the trailing-slash form), so a trimmed collision with any
@@ -1223,62 +1251,74 @@ impl ServerPaths {
                 message: "server.paths.well_known_authzen_configuration must not be empty: trimmed route is empty"
                     .to_string(),
             });
-        } else {
-            // Axum 0.7 treats `:` (path params) and `*` (wildcard) in the
-            // route pattern as router syntax, so an identifier path containing
-            // either would mount a parameter/wildcard route instead of the
-            // literal discovery route. Reject it here, before any router
-            // construction, regardless of collision outcome. A root
-            // identifier (empty path) always passes.
-            let identifier = authzen_identifier_path(public_base_url);
-            if !identifier.is_empty() && (identifier.contains(':') || identifier.contains('*')) {
+        }
+        // Axum 0.7 treats `:` (path params) and `*` (wildcard) in the
+        // route pattern as router syntax, so an identifier path containing
+        // either would mount a parameter/wildcard route instead of the
+        // literal discovery route. Reject it here, before any router
+        // construction, regardless of collision outcome. A root
+        // identifier (empty path) always passes.
+        let identifier = authzen_identifier_path(public_base_url);
+        if !identifier.is_empty() && (identifier.contains(':') || identifier.contains('*')) {
+            return Err(QidError::Config {
+                message: format!(
+                    "server.public_base_url identifier path '{identifier}' must not contain ':' or '*' (AuthZEN discovery route would be interpreted as a router pattern)"
+                ),
+            });
+        }
+        let slash_form = format!("{effective}/");
+        for (name, value) in paths {
+            if *name == "well_known_authzen_configuration" {
+                continue;
+            }
+            if *value == effective || *value == slash_form {
                 return Err(QidError::Config {
                     message: format!(
-                        "server.public_base_url identifier path '{identifier}' must not contain ':' or '*' (AuthZEN discovery route would be interpreted as a router pattern)"
+                        "server.paths.{name} collides with server.paths.well_known_authzen_configuration: trimmed route '{effective}' collision with '{value}'"
                     ),
                 });
             }
-            let slash_form = format!("{effective}/");
-            for (name, value) in &paths {
+        }
+        Ok(())
+    }
+
+    fn validate_authzen_discovery_collisions(
+        &self,
+        public_base_url: &str,
+        paths: &[(&str, &str)],
+    ) -> QidResult<()> {
+        let effective = self.well_known_authzen_configuration.trim_end_matches('/');
+        // The router mounts the computed discovery route (trimmed base
+        // plus the identifier path derived from `public_base_url`) and
+        // its trailing-slash form, using the shared
+        // `authzen_discovery_route` derivation. A non-root identifier
+        // moves the mounted route off the bare base, so collisions there
+        // are invisible to the trimmed-base check above and must be
+        // rejected here with the same exact-match normalization (other
+        // values compare untrimmed against the discovery route and its
+        // slash form). When the identifier is root, discovery equals the
+        // trimmed base already checked above, so there is nothing more
+        // to compare.
+        let discovery = self.authzen_discovery_route(public_base_url);
+        if discovery != effective {
+            let discovery_slash = format!("{discovery}/");
+            for (name, value) in paths {
                 if *name == "well_known_authzen_configuration" {
                     continue;
                 }
-                if *value == effective || *value == slash_form {
+                if *value == discovery || *value == discovery_slash {
                     return Err(QidError::Config {
                         message: format!(
-                            "server.paths.{name} collides with server.paths.well_known_authzen_configuration: trimmed route '{effective}' collision with '{value}'"
+                            "server.paths.{name} collides with server.paths.well_known_authzen_configuration: computed discovery route '{discovery}' collision with '{value}'"
                         ),
                     });
                 }
             }
-            // The router mounts the computed discovery route (trimmed base
-            // plus the identifier path derived from `public_base_url`) and
-            // its trailing-slash form, using the shared
-            // `authzen_discovery_route` derivation. A non-root identifier
-            // moves the mounted route off the bare base, so collisions there
-            // are invisible to the trimmed-base check above and must be
-            // rejected here with the same exact-match normalization (other
-            // values compare untrimmed against the discovery route and its
-            // slash form). When the identifier is root, discovery equals the
-            // trimmed base already checked above, so there is nothing more
-            // to compare.
-            let discovery = self.authzen_discovery_route(public_base_url);
-            if discovery != effective {
-                let discovery_slash = format!("{discovery}/");
-                for (name, value) in &paths {
-                    if *name == "well_known_authzen_configuration" {
-                        continue;
-                    }
-                    if *value == discovery || *value == discovery_slash {
-                        return Err(QidError::Config {
-                            message: format!(
-                                "server.paths.{name} collides with server.paths.well_known_authzen_configuration: computed discovery route '{discovery}' collision with '{value}'"
-                            ),
-                        });
-                    }
-                }
-            }
         }
+        Ok(())
+    }
+
+    fn validate_authzen_limits(&self) -> QidResult<()> {
         if self.authzen_evaluations_max == 0 {
             return Err(QidError::Config {
                 message: "server.paths.authzen_evaluations_max must be at least 1".to_string(),
@@ -1294,6 +1334,10 @@ impl ServerPaths {
                 message: "server.paths.authzen_search_scan_max must be at least 1".to_string(),
             });
         }
+        Ok(())
+    }
+
+    fn validate_email_magic_link_paths(&self) -> QidResult<()> {
         for path in [
             &self.auth_email_magic_link_send,
             &self.auth_email_magic_link_verify,
@@ -1313,6 +1357,10 @@ impl ServerPaths {
                 return Err(QidError::Config { message: "email magic link paths require one :realm segment and literal URL-safe path segments".into() });
             }
         }
+        Ok(())
+    }
+
+    fn validate_capport_paths(&self) -> QidResult<()> {
         if !self
             .capport_details
             .split('/')

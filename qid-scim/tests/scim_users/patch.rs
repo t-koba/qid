@@ -165,22 +165,19 @@ async fn scim_patch_requires_values_for_add_and_replace() {
     assert_patch_requires_values(&app).await;
     drop((app, repo));
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
-}
 
-#[tokio::test]
-async fn sql_scim_patch_requires_values_for_add_and_replace() {
     let fixture = SqliteTestDb::setup().await;
-    let repo = fixture.repo.clone();
-    repo.create_realm(
-        &"tenant".into(),
-        &"corp".into(),
-        "https://corp.example.com",
-        None,
-    )
-    .await
-    .unwrap();
-    assert_patch_requires_values(&test_app(repo.clone())).await;
-    drop(repo);
+    fixture
+        .repo
+        .create_realm(
+            &"tenant".into(),
+            &"corp".into(),
+            "https://corp.example.com",
+            None,
+        )
+        .await
+        .unwrap();
+    assert_patch_requires_values(&test_app(fixture.repo.clone())).await;
     fixture.cleanup().await;
 }
 
@@ -190,23 +187,19 @@ async fn scim_patch_replace_preserves_omitted_name_and_manager_subattributes() {
     assert_complex_replace_preserves_omitted(&app).await;
     drop((app, repo));
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
-}
 
-#[tokio::test]
-async fn sql_scim_patch_replace_preserves_omitted_name_and_manager_subattributes() {
     let fixture = SqliteTestDb::setup().await;
-    let repo = fixture.repo.clone();
-    repo.create_realm(
-        &"tenant".into(),
-        &"corp".into(),
-        "https://corp.example.com",
-        None,
-    )
-    .await
-    .unwrap();
-    let app = test_app(repo.clone());
-    assert_complex_replace_preserves_omitted(&app).await;
-    drop((app, repo));
+    fixture
+        .repo
+        .create_realm(
+            &"tenant".into(),
+            &"corp".into(),
+            "https://corp.example.com",
+            None,
+        )
+        .await
+        .unwrap();
+    assert_complex_replace_preserves_omitted(&test_app(fixture.repo.clone())).await;
     fixture.cleanup().await;
 }
 
@@ -219,10 +212,9 @@ async fn scim_pathless_user_patch_combines_core_manager_and_extension_attributes
     region.name = "region".into();
     schema.attributes.push(region);
     let (app, repo, dir) = setup_custom_users(schema).await;
-    let (mut tag, created) = custom_user_request(
+    let (mut tag, created) = post(
         &app,
-        Method::POST,
-        "/scim/v2/Users",
+        "Users",
         json!({
             "userName": "before",
             (ENTERPRISE_USER_SCHEMA): {
@@ -232,8 +224,6 @@ async fn scim_pathless_user_patch_combines_core_manager_and_extension_attributes
             },
             (CUSTOM_URN): {"label": "Ops", "region": "West"}
         }),
-        None,
-        StatusCode::CREATED,
     )
     .await;
     let uri = format!("/scim/v2/Users/{}", created["id"].as_str().unwrap());
@@ -284,11 +274,10 @@ async fn scim_pathless_user_patch_combines_core_manager_and_extension_attributes
             }),
         ),
     ] {
-        let (next_tag, updated) = custom_user_request(
+        let (next_tag, updated) = patch(
             &app,
-            Method::PATCH,
             &uri,
-            json!({"Operations": [{"op": op, "value": value}]}),
+            json!([{"op": op, "value": value}]),
             tag.as_deref(),
             StatusCode::OK,
         )
@@ -309,17 +298,14 @@ async fn scim_pathless_user_patch_combines_core_manager_and_extension_attributes
 }
 
 #[tokio::test]
-async fn scim_pathless_user_patch_rejects_invalid_mixed_manager_and_other_values_atomically() {
+async fn scim_user_patch_rejects_invalid_values_atomically() {
     use serde_json::{Value, json};
 
     let (app, repo, dir) = setup_custom_users(custom_schema(CUSTOM_URN, "Profile", "label")).await;
-    let (tag, created) = custom_user_request(
+    let (tag, created) = post(
         &app,
-        Method::POST,
-        "/scim/v2/Users",
+        "Users",
         json!({"userName": "before", (CUSTOM_URN): {"label": "Ops"}}),
-        None,
-        StatusCode::CREATED,
     )
     .await;
     let id = created["id"].as_str().unwrap();
@@ -356,16 +342,33 @@ async fn scim_pathless_user_patch_rejects_invalid_mixed_manager_and_other_values
     ] {
         let mut value = json!({"active": false, (CUSTOM_URN): {"label": "not committed"}});
         value[key] = invalid;
-        let (_, error) = custom_user_request(
+        let (_, error) = patch(
             &app,
-            Method::PATCH,
             &uri,
-            json!({"Operations": [{"op": "replace", "value": value}]}),
+            json!([{"op": "replace", "value": value}]),
             tag.as_deref(),
             StatusCode::BAD_REQUEST,
         )
         .await;
         assert_scim_error_body(&error, Some(message));
+        assert_eq!(
+            repo.get_scim_user(id).await.unwrap().as_ref(),
+            Some(&stored)
+        );
+    }
+    for operation in [
+        json!({"op": "replace", "path": ENTERPRISE_USER_SCHEMA, "value": ["x", "y"]}),
+        json!({"op": "add", "path": "enterprise", "value": ["x", "y"]}),
+    ] {
+        let (_, error) = patch(
+            &app,
+            &uri,
+            json!([operation]),
+            tag.as_deref(),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+        assert_scim_error_body(&error, None);
         assert_eq!(
             repo.get_scim_user(id).await.unwrap().as_ref(),
             Some(&stored)
@@ -384,16 +387,13 @@ async fn scim_pathless_enterprise_replace_rejects_ambiguous_stored_names() {
     use serde_json::{Value, json};
 
     let (app, repo, dir) = setup_custom_users(custom_schema(CUSTOM_URN, "Profile", "label")).await;
-    let (_, created) = custom_user_request(
+    let (_, created) = post(
         &app,
-        Method::POST,
-        "/scim/v2/Users",
+        "Users",
         json!({
             "userName": "before",
             (ENTERPRISE_USER_SCHEMA): {"department": "Sales"}
         }),
-        None,
-        StatusCode::CREATED,
     )
     .await;
     let id = created["id"].as_str().unwrap();
@@ -404,16 +404,13 @@ async fn scim_pathless_enterprise_replace_rejects_ambiguous_stored_names() {
     let (tag, before) =
         custom_user_request(&app, Method::GET, &uri, Value::Null, None, StatusCode::OK).await;
 
-    let (_, error) = custom_user_request(
+    let (_, error) = patch(
         &app,
-        Method::PATCH,
         &uri,
-        json!({
-            "Operations": [{
-                "op": "replace",
-                "value": {(ENTERPRISE_USER_SCHEMA): {"department": "Research"}}
-            }]
-        }),
+        json!([{
+            "op": "replace",
+            "value": {(ENTERPRISE_USER_SCHEMA): {"department": "Research"}}
+        }]),
         tag.as_deref(),
         StatusCode::CONFLICT,
     )
@@ -442,31 +439,25 @@ async fn scim_patch_manager_and_extension_paths_keep_canonical_names_and_bare_ur
 
     let custom_urn = CUSTOM_DISCOVERY_URN;
     let (app, repo, dir) = setup_custom_users(custom_schema(custom_urn, "Profile", "label")).await;
-    let (_, created) = custom_user_request(
+    let (_, created) = post(
         &app,
-        Method::POST,
-        "/scim/v2/Users",
+        "Users",
         json!({
             "userName": "before", "externalId": "user-1",
             (ENTERPRISE_USER_SCHEMA): {"department": "Sales", "manager": {"value": "before"}},
             (custom_urn): {"label": "initial"}
         }),
-        None,
-        StatusCode::CREATED,
     )
     .await;
     let path = format!("/Users/{}", created["id"].as_str().unwrap());
     let uri = format!("/scim/v2{path}");
     let qualified = ENTERPRISE_USER_SCHEMA.to_ascii_uppercase();
-    let (_, patched) = custom_user_request(
-        &app, Method::PATCH, &uri,
-        json!({"Operations": [
+    let (_, patched) = patch(&app, &uri, json!([
             {"op": "replace", "path": "UsErNaMe", "value": "direct"},
             {"op": "replace", "path": format!("{qualified}:DePaRtMeNt"), "value": "IT"},
             {"op": "add", "path": format!("{qualified}:eMpLoYeEnUmBeR"), "value": "E1"},
             {"op": "replace", "path": format!("{}:LaBeL", custom_urn.to_ascii_uppercase()), "value": "qualified"}
-        ]}), None, StatusCode::OK,
-    ).await;
+        ]) , None, StatusCode::OK).await;
     let mut expected = created;
     expected["userName"] = json!("direct");
     expected[ENTERPRISE_USER_SCHEMA]["department"] = json!("IT");
@@ -526,14 +517,13 @@ async fn scim_patch_manager_and_extension_paths_keep_canonical_names_and_bare_ur
     );
 
     for bare in [qualified, custom_urn.to_ascii_uppercase()] {
-        let (_, error) = custom_user_request(
+        let (_, error) = patch(
             &app,
-            Method::PATCH,
             &uri,
-            json!({"Operations": [
+            json!([
                 {"op": "replace", "path": "UsErNaMe", "value": "not committed"},
                 {"op": "remove", "path": bare}
-            ]}),
+            ]),
             tag.as_deref(),
             StatusCode::BAD_REQUEST,
         )
@@ -563,10 +553,9 @@ async fn scim_patch_user_name_subattributes_direct_and_bulk() {
     }));
     let qualified = CORE_USER_SCHEMA.to_ascii_uppercase();
     for bulk in [false, true] {
-        let (etag, mut current) = custom_user_request(
+        let (etag, mut current) = post(
             &app,
-            Method::POST,
-            "/scim/v2/Users",
+            "Users",
             json!({
                 "userName": format!("name-patch-{bulk}"),
                 "externalId": "preserve-id",
@@ -574,8 +563,6 @@ async fn scim_patch_user_name_subattributes_direct_and_bulk() {
                 "emails": [{"value": "keep@example.test"}],
                 (ENTERPRISE_USER_SCHEMA): {"department": "Keep"}
             }),
-            None,
-            StatusCode::CREATED,
         )
         .await;
         let path = format!("/Users/{}", current["id"].as_str().unwrap());
@@ -875,63 +862,75 @@ async fn sql_scim_patch_value_path_add_errors_match_bulk_and_roll_back() {
     for (path, value, scim_type) in [
         (
             r#"emails[value eq "absent@example.test"].display"#,
-            json!("Missing"),
+            Some(json!("Missing")),
             "noTarget",
         ),
         (
             r#"emails[type eq "work"].display"#,
-            json!("Ambiguous"),
+            Some(json!("Ambiguous")),
             "invalidPath",
         ),
         (
             r#"emails[display eq "Changed"].primary"#,
-            json!("true"),
+            Some(json!("true")),
             "invalidValue",
         ),
         (
             r#"emails[display eq "Changed"].type"#,
-            Value::Null,
+            Some(Value::Null),
             "invalidValue",
         ),
         (
             r#"emails[display eq "Changed"]"#,
-            json!({"display": "Whole"}),
+            Some(json!({"display": "Whole"})),
             "invalidPath",
         ),
         (
             r#"emails[display eq "Changed".type"#,
-            json!("home"),
+            Some(json!("home")),
             "invalidPath",
         ),
         (
             r#"emails[display eq "Changed" and type eq "work"].type"#,
-            json!("home"),
+            Some(json!("home")),
             "invalidPath",
         ),
         (
             r#"emails[display ne "Changed"].type"#,
-            json!("home"),
+            Some(json!("home")),
             "invalidPath",
         ),
         (
             r#"emails[primary eq "true"].display"#,
-            json!("Wrong selector type"),
+            Some(json!("Wrong selector type")),
             "invalidPath",
         ),
         (
             r#"emails[display eq "Changed"].unknown"#,
-            json!("Unknown target"),
+            Some(json!("Unknown target")),
             "invalidPath",
         ),
         (
             r#"name[display eq "Changed"].value"#,
-            json!("Wrong collection"),
+            Some(json!("Wrong collection")),
             "invalidPath",
         ),
+        (r#"emails[type eq "work"]"#, None, "invalidPath"),
+        (r#"emails[type eq "work""#, None, "invalidPath"),
+        (
+            r#"emails[value eq "first@example.test"].display"#,
+            None,
+            "invalidValue",
+        ),
+        (r#"name[display eq "Changed"].value"#, None, "invalidPath"),
     ] {
+        let mut operation = json!({"op": "add", "path": path});
+        if let Some(value) = value {
+            operation["value"] = value;
+        }
         let edits = json!({"Operations": [
             {"op": "add", "path": r#"emails[value eq "first@example.test"].display"#, "value": "Changed"},
-            {"op": "add", "path": path, "value": value}
+            operation
         ]});
         let (_, error) = custom_user_request(
             &app,
@@ -959,46 +958,6 @@ async fn sql_scim_patch_value_path_add_errors_match_bulk_and_roll_back() {
         .await;
         assert_eq!(bulk["Operations"][0]["status"], "400", "{path}");
         assert_eq!(bulk["Operations"][0]["response"], error, "{path}");
-        assert_eq!(get_json(&app, &uri, None).await, created, "Bulk {path}");
-    }
-
-    for (path, scim_type) in [
-        (r#"emails[type eq "work"]"#, "invalidPath"),
-        (r#"emails[type eq "work""#, "invalidPath"),
-        (
-            r#"emails[value eq "first@example.test"].display"#,
-            "invalidValue",
-        ),
-        (r#"name[display eq "Changed"].value"#, "invalidPath"),
-    ] {
-        let edits = json!({"Operations": [
-            {"op": "add", "path": r#"emails[value eq "first@example.test"].display"#, "value": "Changed"},
-            {"op": "add", "path": path}
-        ]});
-        let (_, error) = custom_user_request(
-            &app,
-            Method::PATCH,
-            &uri,
-            edits.clone(),
-            Some(version),
-            StatusCode::BAD_REQUEST,
-        )
-        .await;
-        assert_eq!(error["scimType"], scim_type, "direct {path}");
-        assert_eq!(get_json(&app, &uri, None).await, created, "direct {path}");
-
-        let bulk = version_test_bulk(
-            &app,
-            json!({"Operations": [{
-                "method": "PATCH", "path": format!("/Users/{id}"), "version": version, "data": edits
-            }]}),
-        )
-        .await;
-        assert_eq!(bulk["Operations"][0]["status"], "400", "Bulk {path}");
-        assert_eq!(
-            bulk["Operations"][0]["response"]["scimType"], scim_type,
-            "Bulk {path}"
-        );
         assert_eq!(get_json(&app, &uri, None).await, created, "Bulk {path}");
     }
     drop(app);
@@ -1114,10 +1073,9 @@ async fn qualified_core_paths_dispatch_for_user_and_group_patch() {
     let user_schema = CORE_USER_SCHEMA.to_ascii_uppercase();
     let group_schema = CORE_GROUP_SCHEMA.to_ascii_uppercase();
     for bulk in [false, true] {
-        let (_, created_user) = custom_user_request(
+        let (_, created_user) = post(
             &app,
-            Method::POST,
-            "/scim/v2/Users",
+            "Users",
             json!({
                 "realm": "corp",
                 "userName": format!("qualified-patch-{bulk}@example.test"),
@@ -1125,8 +1083,6 @@ async fn qualified_core_paths_dispatch_for_user_and_group_patch() {
                 "name": {"familyName": "Before"},
                 "emails": [{"value": "keep@example.test", "type": "work"}]
             }),
-            None,
-            StatusCode::CREATED,
         )
         .await;
         let user_uri = format!("/scim/v2/Users/{}", created_user["id"].as_str().unwrap());
@@ -1229,17 +1185,14 @@ async fn qualified_core_paths_dispatch_for_user_and_group_patch() {
                 .contains(&json!(ENTERPRISE_USER_SCHEMA))
         );
 
-        let (_, created_group) = custom_user_request(
+        let (_, created_group) = post(
             &app,
-            Method::POST,
-            "/scim/v2/Groups",
+            "Groups",
             json!({
                 "realm": "corp",
                 "displayName": format!("qualified-group-{bulk}"),
                 "members": [{"value": "member-1", "type": "User"}]
             }),
-            None,
-            StatusCode::CREATED,
         )
         .await;
         let mut group = patch_versioned_group(
@@ -1323,7 +1276,7 @@ async fn qualified_core_paths_dispatch_for_user_and_group_patch() {
 }
 
 #[tokio::test]
-async fn scim_patch_value_path_adds_group_member_type_direct_and_bulk() {
+async fn scim_patch_value_path_edits_group_member_type_direct_and_bulk() {
     use serde_json::{Value, json};
 
     let (app, repo, store) = setup_with_store().await;
@@ -1336,25 +1289,24 @@ async fn scim_patch_value_path_adds_group_member_type_direct_and_bulk() {
         realm_id: "corp".into(),
     }));
     let target = r#"MEMBERS[VALUE eq "MASSE"].TYPE"#;
-    let set = json!({"op": "add", "path": target, "value": "uSeR"});
-    let replace = json!({"op": "Add", "path": target, "value": "Group"});
+    let remove = |path: &str| json!({"op": "remove", "path": path});
     for bulk in [false, true] {
-        let (_, created) = custom_user_request(
-            &app,
-            Method::POST,
-            "/scim/v2/Groups",
-            json!({"displayName": format!("filtered-add-{bulk}"), "members": [
-                {"value": "dup"}, {"value": "DUP"}, {"value": "keep", "type": "User"}
-            ]}),
-            None,
-            StatusCode::CREATED,
-        )
-        .await;
-        let path = format!("/Groups/{}", created["id"].as_str().unwrap());
-        let uri = format!("/scim/v2{path}");
         let patch = async |app: &Router, before: &Value, operations: Value, status: StatusCode| {
             patch_versioned_group(app, bulk, before, operations, status).await
         };
+
+        // add appends a member and assigns its type through a case-insensitive filter.
+        let (_, created) = post(
+            &app,
+            "Groups",
+            json!({"displayName": format!("filtered-add-{bulk}"), "members": [
+                {"value": "dup"}, {"value": "DUP"}, {"value": "keep", "type": "User"}
+            ]}),
+        )
+        .await;
+        let uri = format!("/scim/v2/Groups/{}", created["id"].as_str().unwrap());
+        let set = json!({"op": "add", "path": target, "value": "uSeR"});
+        let replace = json!({"op": "Add", "path": target, "value": "Group"});
         let add = json!({"op": "add", "path": "members", "value": {"value": "Maße"}});
         let added = patch(&app, &created, json!([add, set]), StatusCode::OK).await;
         let mut expected = created["members"].as_array().unwrap().clone();
@@ -1364,7 +1316,6 @@ async fn scim_patch_value_path_adds_group_member_type_direct_and_bulk() {
         expected.last_mut().unwrap()["type"] = json!("Group");
         assert_eq!(updated["members"], json!(expected));
         assert_ne!(updated["meta"]["version"], added["meta"]["version"]);
-
         for (path, value, scim_type) in [
             (
                 r#"members[value eq "absent"].type"#,
@@ -1404,75 +1355,33 @@ async fn scim_patch_value_path_adds_group_member_type_direct_and_bulk() {
             if let Some(value) = value {
                 invalid["value"] = value;
             }
-            let error = patch(
+            assert_group_patch_rejected(
                 &app,
+                bulk,
                 &updated,
                 json!([set, invalid]),
-                StatusCode::BAD_REQUEST,
+                scim_type,
+                &uri,
             )
             .await;
-            assert_eq!(error["scimType"], scim_type, "Bulk={bulk}: {invalid}");
-            assert_eq!(
-                get_json(&app, &uri, None).await,
-                updated,
-                "Bulk={bulk}: {invalid}"
-            );
         }
-
-        // Prevent the file repository from saving: a same-value edit must not write.
-        let tmp = store.with_added_extension("tmp");
-        std::fs::create_dir(&tmp).unwrap();
-        assert_eq!(
-            patch(&app, &updated, json!([replace]), StatusCode::OK).await,
-            updated
-        );
-        std::fs::remove_dir(tmp).unwrap();
-        patch(
+        assert_group_noops_do_not_save(
             &app,
-            &added,
-            json!([replace]),
-            StatusCode::PRECONDITION_FAILED,
+            &store,
+            bulk,
+            &updated,
+            std::slice::from_ref(&replace),
         )
         .await;
-        patch(&foreign, &updated, json!([replace]), StatusCode::NOT_FOUND).await;
-        assert_eq!(get_json(&app, &uri, None).await, updated);
-    }
-    drop((app, foreign, repo));
-    std::fs::remove_dir_all(store.parent().unwrap()).unwrap();
-}
+        assert_group_patch_guarded(&app, &foreign, bulk, &updated, &added, &replace).await;
 
-#[tokio::test]
-async fn scim_patch_value_path_replaces_group_member_type_direct_and_bulk() {
-    use serde_json::{Value, json};
-
-    let (app, repo, store) = setup_with_store().await;
-    let foreign = app
-        .clone()
-        .layer(axum::Extension(qid_scim::ScimRequestContext {
-            realm_id: "other".into(),
-        }));
-    let app = app.layer(axum::Extension(qid_scim::ScimRequestContext {
-        realm_id: "corp".into(),
-    }));
-    let target = r#"MEMBERS[VALUE eq "MASSE"].TYPE"#;
-    let edit = json!({"op": "Replace", "path": target, "value": "gRoUp"});
-    let undo = json!({"op": "replace", "path": target, "value": "User"});
-    for bulk in [false, true] {
-        let (_, created) = custom_user_request(
-            &app,
-            Method::POST,
-            "/scim/v2/Groups",
-            json!({"displayName": format!("filtered-replace-{bulk}"), "members": [
+        // replace applies to every case-insensitive match of the filter.
+        let (_, created) = post(&app, "Groups", json!({"displayName": format!("filtered-replace-{bulk}"), "members": [
                 {"value": "Maße", "type": "User"}, {"value": "keep", "type": "User"}, {"value": "Masse"}
-            ]}),
-            None,
-            StatusCode::CREATED,
-        )
-        .await;
+            ]})).await;
         let uri = format!("/scim/v2/Groups/{}", created["id"].as_str().unwrap());
-        let patch = async |app: &Router, before: &Value, operations: Value, status: StatusCode| {
-            patch_versioned_group(app, bulk, before, operations, status).await
-        };
+        let edit = json!({"op": "Replace", "path": target, "value": "gRoUp"});
+        let undo = json!({"op": "replace", "path": target, "value": "User"});
         let updated = patch(&app, &created, json!([edit]), StatusCode::OK).await;
         assert_eq!(
             updated["members"],
@@ -1483,7 +1392,6 @@ async fn scim_patch_value_path_replaces_group_member_type_direct_and_bulk() {
         );
         assert_ne!(updated["meta"]["version"], created["meta"]["version"]);
         assert_eq!(get_json(&app, &uri, None).await, updated);
-
         for (path, value, scim_type) in [
             (
                 r#"members[value eq "absent"].type"#,
@@ -1530,76 +1438,31 @@ async fn scim_patch_value_path_replaces_group_member_type_direct_and_bulk() {
             if let Some(value) = value {
                 invalid["value"] = value;
             }
-            let error = patch(
+            assert_group_patch_rejected(
                 &app,
+                bulk,
                 &updated,
                 json!([undo, invalid]),
-                StatusCode::BAD_REQUEST,
+                scim_type,
+                &uri,
             )
             .await;
-            assert_eq!(error["scimType"], scim_type, "Bulk={bulk}: {invalid}");
-            assert_eq!(
-                get_json(&app, &uri, None).await,
-                updated,
-                "Bulk={bulk}: {invalid}"
-            );
         }
+        assert_group_noops_do_not_save(&app, &store, bulk, &updated, std::slice::from_ref(&edit))
+            .await;
+        assert_group_patch_guarded(&app, &foreign, bulk, &updated, &created, &edit).await;
 
-        // An idempotent replacement must succeed even if the repository cannot save.
-        let tmp = store.with_added_extension("tmp");
-        std::fs::create_dir(&tmp).unwrap();
-        assert_eq!(
-            patch(&app, &updated, json!([edit]), StatusCode::OK).await,
-            updated
-        );
-        std::fs::remove_dir(tmp).unwrap();
-        patch(
+        // remove deletes the selected subattribute and treats unmatched removals as no-ops.
+        let (_, created) = post(
             &app,
-            &created,
-            json!([edit]),
-            StatusCode::PRECONDITION_FAILED,
-        )
-        .await;
-        patch(&foreign, &updated, json!([edit]), StatusCode::NOT_FOUND).await;
-        assert_eq!(get_json(&app, &uri, None).await, updated);
-    }
-    drop((app, foreign, repo));
-    std::fs::remove_dir_all(store.parent().unwrap()).unwrap();
-}
-
-#[tokio::test]
-async fn scim_patch_value_path_removes_group_member_type_direct_and_bulk() {
-    use serde_json::{Value, json};
-
-    let (app, repo, store) = setup_with_store().await;
-    let foreign = app
-        .clone()
-        .layer(axum::Extension(qid_scim::ScimRequestContext {
-            realm_id: "other".into(),
-        }));
-    let app = app.layer(axum::Extension(qid_scim::ScimRequestContext {
-        realm_id: "corp".into(),
-    }));
-    let remove = |path: &str| json!({"op": "remove", "path": path});
-    let target = r#"MEMBERS[VALUE eq "MASSE"].TYPE"#;
-    for bulk in [false, true] {
-        let (_, created) = custom_user_request(
-            &app,
-            Method::POST,
-            "/scim/v2/Groups",
+            "Groups",
             json!({"displayName": format!("filtered-remove-{bulk}"), "members": [
                 {"value": "Maße", "type": "Group"}, {"value": "keep", "type": "User"},
                 {"value": "Masse", "type": "Group"}, {"value": "MASSE"}
             ]}),
-            None,
-            StatusCode::CREATED,
         )
         .await;
         let uri = format!("/scim/v2/Groups/{}", created["id"].as_str().unwrap());
-        let patch = async |app: &Router, before: &Value, operations: Value, status: StatusCode| {
-            patch_versioned_group(app, bulk, before, operations, status).await
-        };
-
         for (path, scim_type) in [
             (r#"members[value eq "MASSE"].value"#, "mutability"),
             (r#"members[value eq "missing"].display"#, "invalidPath"),
@@ -1607,17 +1470,16 @@ async fn scim_patch_value_path_removes_group_member_type_direct_and_bulk() {
             (r#"members[display eq "MASSE"]"#, "invalidPath"),
             ("members[value eq true]", "invalidPath"),
         ] {
-            let error = patch(
+            assert_group_patch_rejected(
                 &app,
+                bulk,
                 &created,
                 json!([remove(target), remove(path)]),
-                StatusCode::BAD_REQUEST,
+                scim_type,
+                &uri,
             )
             .await;
-            assert_eq!(error["scimType"], scim_type, "Bulk={bulk}: {path}");
-            assert_eq!(get_json(&app, &uri, None).await, created);
         }
-
         let updated = patch(&app, &created, json!([remove(target)]), StatusCode::OK).await;
         assert_eq!(
             updated["members"],
@@ -1628,33 +1490,28 @@ async fn scim_patch_value_path_removes_group_member_type_direct_and_bulk() {
         );
         assert_ne!(updated["meta"]["version"], created["meta"]["version"]);
         assert_eq!(get_json(&app, &uri, None).await, updated);
-
-        // Successful no-ops must not attempt to save or change the version.
-        let tmp = store.with_added_extension("tmp");
-        std::fs::create_dir(&tmp).unwrap();
-        for path in [
-            target,
-            r#"members[value eq "missing"].type"#,
-            r#"members[value eq "missing"].value"#,
-            r#"members[value eq "missing"]"#,
-        ] {
-            assert_eq!(
-                patch(&app, &updated, json!([remove(path)]), StatusCode::OK).await,
-                updated,
-                "Bulk={bulk}: {path}"
-            );
-        }
-        std::fs::remove_dir(tmp).unwrap();
-        let no_match = json!([remove(r#"members[value eq "missing"].type"#)]);
-        patch(
+        assert_group_noops_do_not_save(
             &app,
-            &created,
-            no_match.clone(),
-            StatusCode::PRECONDITION_FAILED,
+            &store,
+            bulk,
+            &updated,
+            &[
+                remove(target),
+                remove(r#"members[value eq "missing"].type"#),
+                remove(r#"members[value eq "missing"].value"#),
+                remove(r#"members[value eq "missing"]"#),
+            ],
         )
         .await;
-        patch(&foreign, &updated, no_match, StatusCode::NOT_FOUND).await;
-        assert_eq!(get_json(&app, &uri, None).await, updated);
+        assert_group_patch_guarded(
+            &app,
+            &foreign,
+            bulk,
+            &updated,
+            &created,
+            &remove(r#"members[value eq "missing"].type"#),
+        )
+        .await;
 
         let patched = patch(
             &app,
@@ -1674,15 +1531,12 @@ async fn scim_patch_value_path_removes_group_member_type_direct_and_bulk() {
 }
 
 #[tokio::test]
-async fn file_scim_no_target_patch_skips_save() {
+async fn scim_no_target_patch_skips_save_and_preserves_resource_and_version() {
     let (app, repo, path) = setup_with_store().await;
     assert_no_target_patch(app, Some(path.with_added_extension("tmp"))).await;
     drop(repo);
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
-}
 
-#[tokio::test]
-async fn sqlite_scim_no_target_patch_preserves_resource_and_version() {
     let fixture = SqliteTestDb::setup().await;
     fixture
         .repo
@@ -1699,94 +1553,20 @@ async fn sqlite_scim_no_target_patch_preserves_resource_and_version() {
 }
 
 #[tokio::test]
-async fn scim_patch_bodies_must_be_json_objects() {
-    let app = setup().await;
-    let user_request = Request::builder()
-        .method(Method::POST)
-        .uri("/scim/v2/Users")
-        .header("Content-Type", "application/json")
-        .body(Body::from(
-            r#"{"realm":"corp","userName":"alice@example.com"}"#,
-        ))
-        .unwrap();
-    let user_response = app.clone().oneshot(user_request).await.unwrap();
-    assert_eq!(user_response.status(), StatusCode::CREATED);
-    let user_id = response_json(user_response).await["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-
-    let group_request = Request::builder()
-        .method(Method::POST)
-        .uri("/scim/v2/Groups")
-        .header("Content-Type", "application/json")
-        .body(Body::from(
-            r#"{"realm":"corp","displayName":"engineering"}"#,
-        ))
-        .unwrap();
-    let group_response = app.clone().oneshot(group_request).await.unwrap();
-    assert_eq!(group_response.status(), StatusCode::CREATED);
-    let group_id = response_json(group_response).await["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-
-    // A JSON sequence must not be mapped positionally onto the operations list.
-    for (resource, id, body) in [
-        (
-            "Users",
-            &user_id,
-            r#"[[{"op":"replace","path":"userName","value":"hacked"}]]"#,
-        ),
-        ("Users", &user_id, "[]"),
-        (
-            "Groups",
-            &group_id,
-            r#"[[{"op":"replace","path":"displayName","value":"hacked"}]]"#,
-        ),
-        ("Groups", &group_id, "[]"),
-    ] {
-        let request = Request::builder()
-            .method(Method::PATCH)
-            .uri(format!("/scim/v2/{resource}/{id}"))
-            .header("Content-Type", "application/json")
-            .body(Body::from(body))
-            .unwrap();
-        let response = app.clone().oneshot(request).await.unwrap();
-        assert_eq!(
-            response.status(),
-            StatusCode::BAD_REQUEST,
-            "body must be rejected: {body}"
-        );
-    }
-
-    let user = get_json(&app, &format!("/scim/v2/Users/{user_id}"), None).await;
-    assert_eq!(user["userName"], "alice@example.com");
-    let group = get_json(&app, &format!("/scim/v2/Groups/{group_id}"), None).await;
-    assert_eq!(group["displayName"], "engineering");
-}
-
-#[tokio::test]
 async fn scim_patch_envelopes_and_operations_fail_closed_atomically() {
     use serde_json::json;
 
     let app = setup().await;
-    let (_, user) = custom_user_request(
+    let (_, user) = post(
         &app,
-        Method::POST,
-        "/scim/v2/Users",
+        "Users",
         json!({"realm": "corp", "userName": "patch-strict@example.com"}),
-        None,
-        StatusCode::CREATED,
     )
     .await;
-    let (_, group) = custom_user_request(
+    let (_, group) = post(
         &app,
-        Method::POST,
-        "/scim/v2/Groups",
+        "Groups",
         json!({"realm": "corp", "displayName": "patch-strict-group"}),
-        None,
-        StatusCode::CREATED,
     )
     .await;
     let user_uri = format!("/scim/v2/Users/{}", user["id"].as_str().unwrap());
@@ -1875,6 +1655,38 @@ async fn scim_patch_envelopes_and_operations_fail_closed_atomically() {
         assert_eq!(result["Operations"][0]["status"], "400");
     }
 
+    // A JSON sequence must not be mapped positionally onto the operations list.
+    for (uri, body) in [
+        (
+            user_uri.as_str(),
+            r#"[[{"op":"replace","path":"userName","value":"hacked"}]]"#,
+        ),
+        (user_uri.as_str(), "[]"),
+        (
+            group_uri.as_str(),
+            r#"[[{"op":"replace","path":"displayName","value":"hacked"}]]"#,
+        ),
+        (group_uri.as_str(), "[]"),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PATCH)
+                    .uri(uri)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_REQUEST,
+            "body must be rejected: {body}"
+        );
+    }
+
     let unchanged_user = version_test_get(&app, &user_uri).await;
     assert_eq!(unchanged_user["userName"], "patch-strict@example.com");
     assert_eq!(unchanged_user["meta"]["version"], user["meta"]["version"]);
@@ -1915,64 +1727,48 @@ async fn scim_patch_envelopes_and_operations_fail_closed_atomically() {
     }
 }
 
-#[tokio::test]
-async fn scim_patch_rejects_a_non_object_enterprise_container() {
-    let app = setup().await;
-    let create_request = Request::builder()
-        .method(Method::POST)
-        .uri("/scim/v2/Users")
-        .header("Content-Type", "application/json")
-        .body(Body::from(
-            r#"{"realm":"corp","userName":"alice@example.com"}"#,
-        ))
-        .unwrap();
-    let create_response = app.clone().oneshot(create_request).await.unwrap();
-    assert_eq!(create_response.status(), StatusCode::CREATED);
-    let created = response_json(create_response).await;
-    let id = created["id"].as_str().unwrap().to_string();
-    let version = created["meta"]["version"].as_str().unwrap().to_string();
+async fn patch(
+    app: &Router,
+    uri: &str,
+    operations: serde_json::Value,
+    version: Option<&str>,
+    status: StatusCode,
+) -> (Option<String>, serde_json::Value) {
+    custom_user_request(
+        app,
+        Method::PATCH,
+        uri,
+        serde_json::json!({"Operations": operations}),
+        version,
+        status,
+    )
+    .await
+}
 
-    for body in [
-        r#"{"Operations":[{"op":"replace","path":"urn:ietf:params:scim:schemas:extension:enterprise:2.0:User","value":["x","y"]}]}"#,
-        r#"{"Operations":[{"op":"add","path":"enterprise","value":["x","y"]}]}"#,
-    ] {
-        let request = Request::builder()
-            .method(Method::PATCH)
-            .uri(format!("/scim/v2/Users/{id}"))
-            .header("Content-Type", "application/json")
-            .body(Body::from(body))
-            .unwrap();
-        let response = app.clone().oneshot(request).await.unwrap();
-        assert_eq!(
-            response.status(),
-            StatusCode::BAD_REQUEST,
-            "body must be rejected: {body}"
-        );
-    }
-
-    let get_request = Request::builder()
-        .method(Method::GET)
-        .uri(format!("/scim/v2/Users/{id}"))
-        .body(Body::empty())
-        .unwrap();
-    let get_response = app.clone().oneshot(get_request).await.unwrap();
-    assert_eq!(get_response.status(), StatusCode::OK);
-    let fetched = response_json(get_response).await;
-    assert_eq!(fetched["meta"]["version"], version);
-    assert!(fetched.get(ENTERPRISE_USER_SCHEMA).is_none());
+async fn post(
+    app: &Router,
+    collection: &str,
+    body: serde_json::Value,
+) -> (Option<String>, serde_json::Value) {
+    custom_user_request(
+        app,
+        Method::POST,
+        &format!("/scim/v2/{collection}"),
+        body,
+        None,
+        StatusCode::CREATED,
+    )
+    .await
 }
 
 async fn assert_patch_requires_values(app: &Router) {
     use serde_json::json;
 
-    let (_, user) = custom_user_request(
+    let (_, user) = post(
         app,
-        Method::POST,
-        "/scim/v2/Users",
+        "Users",
         json!({"realm": "corp", "externalId": "external-1", "userName": "value-check@example.com",
             "name": {"givenName": "Alice"}, "emails": [{"value": "alice@example.com"}]}),
-        None,
-        StatusCode::CREATED,
     )
     .await;
     let user_uri = format!("/scim/v2/Users/{}", user["id"].as_str().unwrap());
@@ -1986,14 +1782,13 @@ async fn assert_patch_requires_values(app: &Router) {
         json!({"op": "replace"}),
         json!({"op": "add", "path": "emails"}),
     ] {
-        let (_, error) = custom_user_request(
+        let (_, error) = patch(
             app,
-            Method::PATCH,
             &user_uri,
-            json!({"Operations": [
+            json!([
                 {"op": "replace", "path": "userName", "value": "must-not-commit"},
                 missing
-            ]}),
+            ]),
             Some(user_version),
             StatusCode::BAD_REQUEST,
         )
@@ -2007,11 +1802,10 @@ async fn assert_patch_requires_values(app: &Router) {
         assert_eq!(current["name"]["givenName"], "Alice");
     }
 
-    let (_, null_error) = custom_user_request(
+    let (_, null_error) = patch(
         app,
-        Method::PATCH,
         &user_uri,
-        json!({"Operations": [{"op": "replace", "path": "active", "value": null}]}),
+        json!([{"op": "replace", "path": "active", "value": null}]),
         Some(user_version),
         StatusCode::BAD_REQUEST,
     )
@@ -2034,40 +1828,30 @@ async fn assert_patch_requires_values(app: &Router) {
         user["meta"]["version"]
     );
 
-    let (_, removed) = custom_user_request(
+    let (_, removed) = patch(
         app,
-        Method::PATCH,
         &user_uri,
-        json!({"Operations": [{"op": "remove", "path": "externalId"}]}),
+        json!([{"op": "remove", "path": "externalId"}]),
         Some(user_version),
         StatusCode::OK,
     )
     .await;
     assert!(removed.get("externalId").is_none());
 
-    let (_, group) = custom_user_request(
-        app,
-        Method::POST,
-        "/scim/v2/Groups",
-        json!({"realm": "corp", "displayName": "value-check-group", "members": [{"value": "member-1"}]}),
-        None,
-        StatusCode::CREATED,
-    )
-    .await;
+    let (_, group) = post(app, "Groups", json!({"realm": "corp", "displayName": "value-check-group", "members": [{"value": "member-1"}]})).await;
     let group_uri = format!("/scim/v2/Groups/{}", group["id"].as_str().unwrap());
     let group_version = group["meta"]["version"].as_str().unwrap();
     for missing in [
         json!({"op": "replace", "path": "members"}),
         json!({"op": "add", "path": "members"}),
     ] {
-        let (_, error) = custom_user_request(
+        let (_, error) = patch(
             app,
-            Method::PATCH,
             &group_uri,
-            json!({"Operations": [
+            json!([
                 {"op": "replace", "path": "displayName", "value": "must-not-commit"},
                 missing
-            ]}),
+            ]),
             Some(group_version),
             StatusCode::BAD_REQUEST,
         )
@@ -2079,11 +1863,10 @@ async fn assert_patch_requires_values(app: &Router) {
         assert_eq!(current["members"][0]["value"], "member-1");
     }
 
-    let (_, removed) = custom_user_request(
+    let (_, removed) = patch(
         app,
-        Method::PATCH,
         &group_uri,
-        json!({"Operations": [{"op": "remove", "path": "members"}]}),
+        json!([{"op": "remove", "path": "members"}]),
         Some(group_version),
         StatusCode::OK,
     )
@@ -2094,10 +1877,9 @@ async fn assert_patch_requires_values(app: &Router) {
 async fn assert_complex_replace_preserves_omitted(app: &Router) {
     use serde_json::{Value, json};
 
-    let (tag, created) = custom_user_request(
+    let (tag, created) = post(
         app,
-        Method::POST,
-        "/scim/v2/Users",
+        "Users",
         json!({
             "userName": "partial-replace@example.com",
             "name": {"givenName": "Ada", "familyName": "Lovelace"},
@@ -2107,16 +1889,13 @@ async fn assert_complex_replace_preserves_omitted(app: &Router) {
                 "manager": {"value": "manager-1"}
             }
         }),
-        None,
-        StatusCode::CREATED,
     )
     .await;
     let uri = format!("/scim/v2/Users/{}", created["id"].as_str().unwrap());
-    let (tag, pathless) = custom_user_request(
+    let (tag, pathless) = patch(
         app,
-        Method::PATCH,
         &uri,
-        json!({"Operations": [{
+        json!([{
             "op": "replace",
             "value": {
                 "name": {"givenName": "Grace"},
@@ -2125,7 +1904,7 @@ async fn assert_complex_replace_preserves_omitted(app: &Router) {
                     "manager": {"$ref": "/scim/v2/Users/manager-1"}
                 }
             }
-        }]}),
+        }]),
         tag.as_deref(),
         StatusCode::OK,
     )
@@ -2149,18 +1928,17 @@ async fn assert_complex_replace_preserves_omitted(app: &Router) {
         pathless
     );
 
-    let (tag, explicit) = custom_user_request(
+    let (tag, explicit) = patch(
         app,
-        Method::PATCH,
         &uri,
-        json!({"Operations": [
+        json!([
             {"op": "replace", "path": "name", "value": {"middleName": "Byron"}},
             {
                 "op": "replace",
                 "path": ENTERPRISE_USER_SCHEMA,
                 "value": {"organization": "Research Labs"}
             }
-        ]}),
+        ]),
         tag.as_deref(),
         StatusCode::OK,
     )
@@ -2185,14 +1963,13 @@ async fn assert_complex_replace_preserves_omitted(app: &Router) {
         explicit
     );
 
-    let (_, error) = custom_user_request(
+    let (_, error) = patch(
         app,
-        Method::PATCH,
         &uri,
-        json!({"Operations": [{
+        json!([{
             "op": "replace",
             "value": {"active": false, "name": {"givenName": false}}
-        }]}),
+        }]),
         tag.as_deref(),
         StatusCode::BAD_REQUEST,
     )
@@ -2242,6 +2019,82 @@ async fn patch_versioned_group(
         }
         body
     }
+}
+
+async fn assert_group_patch_rejected(
+    app: &Router,
+    bulk: bool,
+    before: &serde_json::Value,
+    operations: serde_json::Value,
+    scim_type: &str,
+    uri: &str,
+) {
+    let error = patch_versioned_group(
+        app,
+        bulk,
+        before,
+        operations.clone(),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert_eq!(error["scimType"], scim_type, "Bulk={bulk}: {operations}");
+    assert_eq!(
+        get_json(app, uri, None).await,
+        *before,
+        "Bulk={bulk}: {operations}"
+    );
+}
+
+async fn assert_group_noops_do_not_save(
+    app: &Router,
+    store: &std::path::Path,
+    bulk: bool,
+    current: &serde_json::Value,
+    noops: &[serde_json::Value],
+) {
+    use serde_json::json;
+
+    // A successful no-op must not attempt to save: block the file repository from writing.
+    let tmp = store.with_added_extension("tmp");
+    std::fs::create_dir(&tmp).unwrap();
+    for operation in noops {
+        assert_eq!(
+            patch_versioned_group(app, bulk, current, json!([operation]), StatusCode::OK).await,
+            *current,
+            "Bulk={bulk}: {operation}"
+        );
+    }
+    std::fs::remove_dir(tmp).unwrap();
+}
+
+async fn assert_group_patch_guarded(
+    app: &Router,
+    foreign: &Router,
+    bulk: bool,
+    current: &serde_json::Value,
+    stale: &serde_json::Value,
+    stale_op: &serde_json::Value,
+) {
+    use serde_json::json;
+
+    let uri = format!("/scim/v2/Groups/{}", current["id"].as_str().unwrap());
+    patch_versioned_group(
+        app,
+        bulk,
+        stale,
+        json!([stale_op]),
+        StatusCode::PRECONDITION_FAILED,
+    )
+    .await;
+    patch_versioned_group(
+        foreign,
+        bulk,
+        current,
+        json!([stale_op]),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    assert_eq!(get_json(app, &uri, None).await, *current);
 }
 
 async fn assert_no_target_patch(app: Router, file_tmp: Option<PathBuf>) {

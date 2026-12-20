@@ -8,9 +8,11 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use qid_core::oauth::{bearer_token, is_supported_grant_type};
 use qid_core::web::JsonObject;
 use qid_core::{
+    config::{DynamicClientRegistrationConfig, RealmConfig},
     error::{QidError, QidResult},
     jwt::{Audience, JwtClaims},
     models::{Client, ClientType},
+    plan::RuntimeRealm,
     state::SharedState,
     tenant::RealmId,
 };
@@ -189,175 +191,308 @@ pub async fn dynamic_client_registration<R: Repository>(
     headers: HeaderMap,
     JsonObject(req): JsonObject<DynamicClientRegistrationRequest>,
 ) -> Response {
-    let (realm, token_use, open_registration_max_clients) = match super::error_response_or_return!(
-        extract_bearer_token(&headers)
-    ) {
-        Some(token) => {
-            let data = match state.signer.decode_signature_only(token) {
-                Ok(data) => data,
-                Err(_) => {
-                    return qid_http::error_response(QidError::Unauthorized {
-                        message: "invalid initial access token".to_string(),
-                    });
-                }
-            };
-            // Validate the initial access token claims.
-            let now = qid_core::util::now_seconds() as usize;
-            let Some(exp) = data.claims.exp else {
-                return qid_http::error_response(QidError::Unauthorized {
-                    message: "initial access token must have an exp claim".to_string(),
-                });
-            };
-            if exp <= now {
-                return qid_http::error_response(QidError::Unauthorized {
-                    message: "initial access token has expired".to_string(),
-                });
-            }
-            if let Some(nbf) = data.claims.nbf
-                && nbf > now + 60
-            {
-                return qid_http::error_response(QidError::Unauthorized {
-                    message: "initial access token is not yet valid".to_string(),
-                });
-            }
-            // The aud claim must match the DCR endpoint.
-            let issuer = data.claims.iss.as_deref().unwrap_or("");
-            let dcr_url = format!(
-                "{}{}",
-                issuer.trim_end_matches('/'),
-                state.paths.dynamic_client_registration
-            );
-            if let Some(aud) = &data.claims.aud {
-                if !aud.contains(&dcr_url) {
-                    return qid_http::error_response(QidError::Unauthorized {
-                        message: "initial access token audience mismatch".to_string(),
-                    });
-                }
-            } else {
-                return qid_http::error_response(QidError::Unauthorized {
-                    message: "initial access token must have an aud claim".to_string(),
-                });
-            }
-            let realm = match state.plan.realms.iter().find(|r| r.issuer == issuer) {
-                Some(r) => r,
-                None => {
-                    return qid_http::error_response(QidError::Unauthorized {
-                        message: "invalid initial access token issuer".to_string(),
-                    });
-                }
-            };
-            let Some(dcr) = state
-                .config
-                .realms
-                .iter()
-                .find(|config| config.id == realm.id)
-                .map(|config| &config.protocols.oauth.dynamic_client_registration)
-                .filter(|dcr| dcr.enabled)
-            else {
-                return qid_http::error_response(QidError::BadRequest {
-                    message: "dynamic client registration is disabled".to_string(),
-                });
-            };
-            // Without a configured cap the token is unmetered and needs no `jti`.
-            // With a cap, the verified `jti` is the stable grant identity.
-            let token_use = match dcr.initial_access_token_max_registrations {
-                None => None,
-                Some(limit) => {
-                    let Some(jti) = data.claims.jti.as_deref() else {
-                        return qid_http::error_response(QidError::Unauthorized {
-                            message: "initial access token must have a jti claim".to_string(),
-                        });
-                    };
-                    if jti.trim().is_empty() {
-                        return qid_http::error_response(QidError::Unauthorized {
-                            message: "initial access token must have a jti claim".to_string(),
-                        });
-                    }
-                    Some(DcrInitialAccessTokenUse {
-                        fingerprint: initial_access_token_fingerprint(&realm.id, issuer, jti),
-                        expires_at: exp as u64,
-                        limit,
-                    })
-                }
-            };
-            (realm, token_use, None)
-        }
-        None => {
-            let mut open_realms = state.config.realms.iter().filter(|realm| {
-                realm.protocols.oauth.dynamic_client_registration.enabled
-                    && realm
-                        .protocols
-                        .oauth
-                        .dynamic_client_registration
-                        .allow_open_registration
-            });
-            let Some(open_realm) = open_realms.next() else {
-                if !state
-                    .config
-                    .realms
-                    .iter()
-                    .any(|realm| realm.protocols.oauth.dynamic_client_registration.enabled)
-                {
-                    return qid_http::error_response(QidError::BadRequest {
-                        message: "dynamic client registration is disabled".to_string(),
-                    });
-                }
-                return qid_http::error_response(QidError::Unauthorized {
-                    message: "initial access token is required for dynamic client registration"
-                        .to_string(),
-                });
-            };
-            if open_realms.next().is_some() {
-                return qid_http::error_response(QidError::Unauthorized {
-                    message:
-                        "initial access token is required when multiple realms allow open registration"
-                            .to_string(),
-                });
-            }
-            let open_cap = open_realm
-                .protocols
-                .oauth
-                .dynamic_client_registration
-                .open_registration_max_clients
-                .map(|cap| cap.get());
-            match state.realm(&open_realm.id) {
-                Some(realm) => (realm, None, open_cap),
-                None => {
-                    return qid_http::error_response(QidError::Config {
-                        message: format!("realm {} is not available at runtime", open_realm.id),
-                    });
-                }
-            }
-        }
-    };
+    let (realm, token_use, open_registration_max_clients) =
+        super::error_response_or_return!(resolve_registration_context(&state, &headers));
     let metadata = super::error_response_or_return!(validate_dynamic_client_metadata(&req));
     if let Some(response) = validate_callback_destinations(&state, &realm.id, &req) {
         return response;
     }
-    if req.require_pushed_authorization_requests
-        && !oauth_feature_enabled(&state, &realm.id, |oauth| oauth.par.enabled)
-    {
-        return unsupported_par_client_metadata_response();
+    if let Some(response) = reject_unsupported_par_metadata(&state, &realm.id, &req) {
+        return response;
     }
-    let client_id = req
-        .client_id
+    let client_id = requested_or_generated_client_id(&req);
+    let generated_secret = generated_client_secret(&metadata);
+    let client = new_client_record(
+        &realm.id,
+        client_id.clone(),
+        &metadata,
+        &req,
+        generated_secret.as_deref(),
+    );
+    super::error_response_or_return!(validate_pairwise_membership(&state, &client));
+    if let Err(error) = ensure_client_id_available(&state, &client).await {
+        return qid_http::error_response(error);
+    }
+    let response = super::error_response_or_return!(registration_response(
+        &state,
+        &realm.issuer,
+        client_id,
+        &client,
+        generated_secret,
+        metadata,
+        req,
+    ));
+    super::error_response_or_return!(
+        state
+            .repo
+            .create_client_with_dcr_admission(&client, token_use, open_registration_max_clients)
+            .await
+    );
+    Json(response).into_response()
+}
+
+/// Resolve the realm and admission context for a registration request: from
+/// its initial access token, or from the one realm open registration allows.
+fn resolve_registration_context<'a, R: Repository>(
+    state: &'a SharedState<R>,
+    headers: &HeaderMap,
+) -> QidResult<(
+    &'a RuntimeRealm,
+    Option<DcrInitialAccessTokenUse>,
+    Option<usize>,
+)> {
+    match extract_bearer_token(headers)? {
+        Some(token) => initial_access_token_registration_context(state, token),
+        None => open_registration_context(state),
+    }
+}
+
+fn initial_access_token_registration_context<'a, R: Repository>(
+    state: &'a SharedState<R>,
+    token: &str,
+) -> QidResult<(
+    &'a RuntimeRealm,
+    Option<DcrInitialAccessTokenUse>,
+    Option<usize>,
+)> {
+    let claims = decode_initial_access_token(state, token)?;
+    // Validate the initial access token claims.
+    let now = qid_core::util::now_seconds() as usize;
+    let exp = initial_access_token_expiry(&claims, now)?;
+    reject_initial_access_token_not_yet_valid(&claims, now)?;
+    // The aud claim must match the DCR endpoint.
+    let issuer = claims.iss.as_deref().unwrap_or("");
+    validate_initial_access_token_audience(state, &claims, issuer)?;
+    let realm = registration_realm(state, issuer)?;
+    let dcr = enabled_dynamic_client_registration(state, &realm.id)?;
+    // Without a configured cap the token is unmetered and needs no `jti`.
+    // With a cap, the verified `jti` is the stable grant identity.
+    let token_use = initial_access_token_use(dcr, &claims, exp, &realm.id, issuer)?;
+    Ok((realm, token_use, None))
+}
+
+fn decode_initial_access_token<R: Repository>(
+    state: &SharedState<R>,
+    token: &str,
+) -> QidResult<JwtClaims> {
+    state
+        .signer
+        .decode_signature_only(token)
+        .map(|data| data.claims)
+        .map_err(|_| QidError::Unauthorized {
+            message: "invalid initial access token".to_string(),
+        })
+}
+
+fn initial_access_token_expiry(claims: &JwtClaims, now: usize) -> QidResult<usize> {
+    let Some(exp) = claims.exp else {
+        return Err(QidError::Unauthorized {
+            message: "initial access token must have an exp claim".to_string(),
+        });
+    };
+    if exp <= now {
+        return Err(QidError::Unauthorized {
+            message: "initial access token has expired".to_string(),
+        });
+    }
+    Ok(exp)
+}
+
+fn reject_initial_access_token_not_yet_valid(claims: &JwtClaims, now: usize) -> QidResult<()> {
+    if let Some(nbf) = claims.nbf
+        && nbf > now + 60
+    {
+        return Err(QidError::Unauthorized {
+            message: "initial access token is not yet valid".to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_initial_access_token_audience<R: Repository>(
+    state: &SharedState<R>,
+    claims: &JwtClaims,
+    issuer: &str,
+) -> QidResult<()> {
+    let dcr_url = format!(
+        "{}{}",
+        issuer.trim_end_matches('/'),
+        state.paths.dynamic_client_registration
+    );
+    if let Some(aud) = &claims.aud {
+        if !aud.contains(&dcr_url) {
+            return Err(QidError::Unauthorized {
+                message: "initial access token audience mismatch".to_string(),
+            });
+        }
+    } else {
+        return Err(QidError::Unauthorized {
+            message: "initial access token must have an aud claim".to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn registration_realm<'a, R: Repository>(
+    state: &'a SharedState<R>,
+    issuer: &str,
+) -> QidResult<&'a RuntimeRealm> {
+    state
+        .plan
+        .realms
+        .iter()
+        .find(|realm| realm.issuer == issuer)
+        .ok_or_else(|| QidError::Unauthorized {
+            message: "invalid initial access token issuer".to_string(),
+        })
+}
+
+fn enabled_dynamic_client_registration<'a, R: Repository>(
+    state: &'a SharedState<R>,
+    realm_id: &str,
+) -> QidResult<&'a DynamicClientRegistrationConfig> {
+    state
+        .config
+        .realms
+        .iter()
+        .find(|config| config.id == realm_id)
+        .map(|config| &config.protocols.oauth.dynamic_client_registration)
+        .filter(|dcr| dcr.enabled)
+        .ok_or_else(|| QidError::BadRequest {
+            message: "dynamic client registration is disabled".to_string(),
+        })
+}
+
+fn initial_access_token_use(
+    dcr: &DynamicClientRegistrationConfig,
+    claims: &JwtClaims,
+    exp: usize,
+    realm_id: &str,
+    issuer: &str,
+) -> QidResult<Option<DcrInitialAccessTokenUse>> {
+    match dcr.initial_access_token_max_registrations {
+        None => Ok(None),
+        Some(limit) => {
+            let Some(jti) = claims.jti.as_deref() else {
+                return Err(QidError::Unauthorized {
+                    message: "initial access token must have a jti claim".to_string(),
+                });
+            };
+            if jti.trim().is_empty() {
+                return Err(QidError::Unauthorized {
+                    message: "initial access token must have a jti claim".to_string(),
+                });
+            }
+            Ok(Some(DcrInitialAccessTokenUse {
+                fingerprint: initial_access_token_fingerprint(realm_id, issuer, jti),
+                expires_at: exp as u64,
+                limit,
+            }))
+        }
+    }
+}
+
+fn open_registration_context<R: Repository>(
+    state: &SharedState<R>,
+) -> QidResult<(
+    &RuntimeRealm,
+    Option<DcrInitialAccessTokenUse>,
+    Option<usize>,
+)> {
+    let mut open_realms = state.config.realms.iter().filter(|realm| {
+        realm.protocols.oauth.dynamic_client_registration.enabled
+            && realm
+                .protocols
+                .oauth
+                .dynamic_client_registration
+                .allow_open_registration
+    });
+    let Some(open_realm) = open_realms.next() else {
+        return Err(no_open_registration_realm_error(state));
+    };
+    if open_realms.next().is_some() {
+        return Err(QidError::Unauthorized {
+            message:
+                "initial access token is required when multiple realms allow open registration"
+                    .to_string(),
+        });
+    }
+    let open_cap = open_registration_cap(open_realm);
+    match state.realm(&open_realm.id) {
+        Some(realm) => Ok((realm, None, open_cap)),
+        None => Err(QidError::Config {
+            message: format!("realm {} is not available at runtime", open_realm.id),
+        }),
+    }
+}
+
+fn no_open_registration_realm_error<R: Repository>(state: &SharedState<R>) -> QidError {
+    if !state
+        .config
+        .realms
+        .iter()
+        .any(|realm| realm.protocols.oauth.dynamic_client_registration.enabled)
+    {
+        return QidError::BadRequest {
+            message: "dynamic client registration is disabled".to_string(),
+        };
+    }
+    QidError::Unauthorized {
+        message: "initial access token is required for dynamic client registration".to_string(),
+    }
+}
+
+fn open_registration_cap(open_realm: &RealmConfig) -> Option<usize> {
+    open_realm
+        .protocols
+        .oauth
+        .dynamic_client_registration
+        .open_registration_max_clients
+        .map(|cap| cap.get())
+}
+
+fn reject_unsupported_par_metadata<R: Repository>(
+    state: &SharedState<R>,
+    realm_id: &str,
+    req: &DynamicClientRegistrationRequest,
+) -> Option<Response> {
+    if req.require_pushed_authorization_requests
+        && !oauth_feature_enabled(state, realm_id, |oauth| oauth.par.enabled)
+    {
+        return Some(unsupported_par_client_metadata_response());
+    }
+    None
+}
+
+fn requested_or_generated_client_id(req: &DynamicClientRegistrationRequest) -> String {
+    req.client_id
         .clone()
-        .unwrap_or_else(|| format!("client_{}", ulid::Ulid::new()));
-    let generated_secret = (metadata.client_type == ClientType::Confidential
+        .unwrap_or_else(|| format!("client_{}", ulid::Ulid::new()))
+}
+
+fn generated_client_secret(metadata: &DynamicClientMetadata) -> Option<String> {
+    (metadata.client_type == ClientType::Confidential
         && matches!(
             metadata.auth_method.as_str(),
             "client_secret_basic" | "client_secret_post"
         ))
-    .then(|| format!("secret_{}", ulid::Ulid::new()));
-    let client = Client {
+    .then(|| format!("secret_{}", ulid::Ulid::new()))
+}
+
+fn new_client_record(
+    realm_id: &str,
+    client_id: String,
+    metadata: &DynamicClientMetadata,
+    req: &DynamicClientRegistrationRequest,
+    generated_secret: Option<&str>,
+) -> Client {
+    Client {
         id: format!("cl_{}", ulid::Ulid::new()),
-        realm_id: realm.id.clone(),
-        client_id: client_id.clone(),
-        client_type: metadata.client_type,
+        realm_id: realm_id.to_string(),
+        client_id,
+        client_type: metadata.client_type.clone(),
         token_endpoint_auth_method: metadata.auth_method.clone(),
-        client_secret_hash: generated_secret
-            .as_deref()
-            .map(qid_core::util::client_secret_hash),
+        client_secret_hash: generated_secret.map(qid_core::util::client_secret_hash),
         mtls_certificate_thumbprints: req.mtls_certificate_thumbprints.clone(),
         jwks: req.jwks.clone(),
         redirect_uris: req.redirect_uris.clone(),
@@ -377,27 +512,40 @@ pub async fn dynamic_client_registration<R: Repository>(
             .backchannel_client_notification_endpoint
             .clone(),
         require_pushed_authorization_requests: req.require_pushed_authorization_requests,
-    };
-    super::error_response_or_return!(validate_pairwise_membership(&state, &client));
+    }
+}
+
+async fn ensure_client_id_available<R: Repository>(
+    state: &SharedState<R>,
+    client: &Client,
+) -> QidResult<()> {
     let served_realm_ids: Vec<RealmId> = state
         .config
         .realms
         .iter()
         .map(|realm_config| RealmId::from(realm_config.id.clone()))
         .collect();
-    if let Err(error) = qid_storage::ensure_client_id_unambiguous(
+    qid_storage::ensure_client_id_unambiguous(
         state.repo.as_ref(),
         &served_realm_ids,
         &client.client_id,
         &RealmId::from(client.realm_id.clone()),
     )
     .await
-    {
-        return qid_http::error_response(error);
-    }
-    let response = super::error_response_or_return!(build_dynamic_client_registration_response(
-        &state,
-        &realm.issuer,
+}
+
+fn registration_response<R: Repository>(
+    state: &SharedState<R>,
+    issuer: &str,
+    client_id: String,
+    client: &Client,
+    generated_secret: Option<String>,
+    metadata: DynamicClientMetadata,
+    req: DynamicClientRegistrationRequest,
+) -> QidResult<DynamicClientRegistrationResponse> {
+    build_dynamic_client_registration_response(
+        state,
+        issuer,
         DynamicClientRegistrationResponseInput {
             client_id,
             client_id_issued_at: Some(qid_core::util::now_seconds()),
@@ -424,14 +572,7 @@ pub async fn dynamic_client_registration<R: Repository>(
                 .clone(),
             require_pushed_authorization_requests: req.require_pushed_authorization_requests,
         },
-    ));
-    super::error_response_or_return!(
-        state
-            .repo
-            .create_client_with_dcr_admission(&client, token_use, open_registration_max_clients)
-            .await
-    );
-    Json(response).into_response()
+    )
 }
 
 struct DynamicClientRegistrationResponseInput {

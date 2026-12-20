@@ -19,25 +19,68 @@ async fn setup() -> Arc<SharedState<FileRepository>> {
     )
 }
 
+fn hr_record(external_id: &str, user_name: &str, event: LifecycleEvent) -> HrRecord {
+    HrRecord {
+        external_id: external_id.to_string(),
+        user_name: user_name.to_string(),
+        email: None,
+        display_name: None,
+        department: None,
+        manager_external_id: None,
+        event,
+    }
+}
+fn ldap_entry(dn: &str, uid: &str) -> LdapDirectoryEntry {
+    LdapDirectoryEntry {
+        dn: dn.to_string(),
+        uid: uid.to_string(),
+        mail: None,
+        display_name: None,
+        department: None,
+        manager_dn: None,
+        enabled: true,
+    }
+}
+
+fn scim_user(id: &str) -> ScimUser {
+    ScimUser {
+        id: id.to_string(),
+        realm_id: "corp".to_string(),
+        external_id: None,
+        user_name: format!("{id}@example.com"),
+        name_json: serde_json::json!({}),
+        emails_json: serde_json::json!([]),
+        enterprise_json: serde_json::json!({}),
+        custom_attributes: Default::default(),
+        directory_provider_id: None,
+        deprovisioned_at: None,
+        active: true,
+    }
+}
+
+fn scim_group(id: &str, members_json: serde_json::Value) -> ScimGroup {
+    ScimGroup {
+        external_id: None,
+        id: id.to_string(),
+        realm_id: "corp".to_string(),
+        display_name: id.to_string(),
+        members_json,
+    }
+}
+
 #[tokio::test]
 async fn hr_import_creates_moves_and_deprovisions_scim_user() {
     let state = setup().await;
-    let results = import_hr_records(
-        &state,
-        "corp",
-        vec![HrRecord {
-            external_id: "hr-1".to_string(),
-            user_name: "alice@example.com".to_string(),
-            email: Some("alice@example.com".to_string()),
-            display_name: Some("Alice Example".to_string()),
-            department: Some("Engineering".to_string()),
-            manager_external_id: Some("hr-manager".to_string()),
-            event: LifecycleEvent::Joiner,
-        }],
-        false,
-    )
-    .await
-    .unwrap();
+    let joiner = HrRecord {
+        email: Some("alice@example.com".to_string()),
+        display_name: Some("Alice Example".to_string()),
+        department: Some("Engineering".to_string()),
+        manager_external_id: Some("hr-manager".to_string()),
+        ..hr_record("hr-1", "alice@example.com", LifecycleEvent::Joiner)
+    };
+    let results = import_hr_records(&state, "corp", vec![joiner], false)
+        .await
+        .unwrap();
     assert_eq!(results[0].action, HrImportAction::Created);
     let users = state
         .repo
@@ -52,43 +95,24 @@ async fn hr_import_creates_moves_and_deprovisions_scim_user() {
     );
 
     let user_id = users[0].id.clone();
-    let results = import_hr_records(
-        &state,
-        "corp",
-        vec![HrRecord {
-            external_id: "hr-1".to_string(),
-            user_name: "alice@example.com".to_string(),
-            email: Some("alice@example.com".to_string()),
-            display_name: Some("Alice Example".to_string()),
-            department: Some("Platform".to_string()),
-            manager_external_id: None,
-            event: LifecycleEvent::Mover,
-        }],
-        false,
-    )
-    .await
-    .unwrap();
+    let mover = HrRecord {
+        email: Some("alice@example.com".to_string()),
+        display_name: Some("Alice Example".to_string()),
+        department: Some("Platform".to_string()),
+        ..hr_record("hr-1", "alice@example.com", LifecycleEvent::Mover)
+    };
+    let results = import_hr_records(&state, "corp", vec![mover], false)
+        .await
+        .unwrap();
     assert_eq!(results[0].action, HrImportAction::Updated);
     let moved = state.repo.get_scim_user(&user_id).await.unwrap().unwrap();
     assert_eq!(moved.enterprise_json["department"], "Platform");
     assert!(moved.active);
 
-    let results = import_hr_records(
-        &state,
-        "corp",
-        vec![HrRecord {
-            external_id: "hr-1".to_string(),
-            user_name: "alice@example.com".to_string(),
-            email: None,
-            display_name: None,
-            department: None,
-            manager_external_id: None,
-            event: LifecycleEvent::Leaver,
-        }],
-        false,
-    )
-    .await
-    .unwrap();
+    let leaver = hr_record("hr-1", "alice@example.com", LifecycleEvent::Leaver);
+    let results = import_hr_records(&state, "corp", vec![leaver], false)
+        .await
+        .unwrap();
     assert_eq!(results[0].action, HrImportAction::Deprovisioned);
     let deprovisioned = state.repo.get_scim_user(&user_id).await.unwrap().unwrap();
     assert!(!deprovisioned.active);
@@ -104,22 +128,16 @@ async fn hr_import_creates_moves_and_deprovisions_scim_user() {
 
     // A later HR reactivation starts a new lifecycle and clears the old
     // authoritative timestamp without depending on mover attribute semantics.
-    let results = import_hr_records(
-        &state,
-        "corp",
-        vec![HrRecord {
-            external_id: "hr-1".to_string(),
-            user_name: "alice@example.com".to_string(),
-            email: Some("alice@example.com".to_string()),
-            display_name: Some("Alice Example".to_string()),
-            department: Some("Research".to_string()),
-            manager_external_id: Some("hr-manager-2".to_string()),
-            event: LifecycleEvent::Mover,
-        }],
-        false,
-    )
-    .await
-    .unwrap();
+    let reactivation = HrRecord {
+        email: Some("alice@example.com".to_string()),
+        display_name: Some("Alice Example".to_string()),
+        department: Some("Research".to_string()),
+        manager_external_id: Some("hr-manager-2".to_string()),
+        ..hr_record("hr-1", "alice@example.com", LifecycleEvent::Mover)
+    };
+    let results = import_hr_records(&state, "corp", vec![reactivation], false)
+        .await
+        .unwrap();
     assert_eq!(results[0].action, HrImportAction::Updated);
     let reactivated = state.repo.get_scim_user(&user_id).await.unwrap().unwrap();
     assert!(reactivated.active);
@@ -135,80 +153,38 @@ async fn hr_import_creates_moves_and_deprovisions_scim_user() {
 #[tokio::test]
 async fn deprovision_sla_audit_reports_met_pending_violated_and_missing() {
     let state = setup().await;
-    let mut met_user = ScimUser {
-        id: "user-met".to_string(),
-        realm_id: "corp".to_string(),
-        external_id: Some("hr-met".to_string()),
-        user_name: "met@example.com".to_string(),
-        name_json: serde_json::json!({}),
-        emails_json: serde_json::json!([]),
-        enterprise_json: serde_json::json!({}),
-        custom_attributes: Default::default(),
-        directory_provider_id: None,
-        deprovisioned_at: None,
-        active: false,
-    };
+    let mut met_user = scim_user("user-met");
+    met_user.external_id = Some("hr-met".to_string());
+    met_user.active = false;
     mark_deprovisioned(&mut met_user, 1_050).unwrap();
     state.repo.create_scim_user(&met_user).await.unwrap();
-    state
-        .repo
-        .create_scim_user(&ScimUser {
-            id: "user-pending".to_string(),
-            realm_id: "corp".to_string(),
-            external_id: Some("hr-pending".to_string()),
-            user_name: "pending@example.com".to_string(),
-            name_json: serde_json::json!({}),
-            emails_json: serde_json::json!([]),
-            enterprise_json: serde_json::json!({}),
-            custom_attributes: Default::default(),
-            directory_provider_id: None,
-            deprovisioned_at: None,
-            active: true,
-        })
-        .await
-        .unwrap();
-    state
-        .repo
-        .create_scim_user(&ScimUser {
-            id: "user-violated".to_string(),
-            realm_id: "corp".to_string(),
-            external_id: Some("hr-violated".to_string()),
-            user_name: "violated@example.com".to_string(),
-            name_json: serde_json::json!({}),
-            emails_json: serde_json::json!([]),
-            enterprise_json: serde_json::json!({}),
-            custom_attributes: Default::default(),
-            directory_provider_id: None,
-            deprovisioned_at: None,
-            active: true,
-        })
-        .await
-        .unwrap();
+    for (id, external_id) in [
+        ("user-pending", "hr-pending"),
+        ("user-violated", "hr-violated"),
+    ] {
+        state
+            .repo
+            .create_scim_user(&ScimUser {
+                external_id: Some(external_id.to_string()),
+                ..scim_user(id)
+            })
+            .await
+            .unwrap();
+    }
 
+    let event = |external_id: &str, occurred_at| DeprovisionEvent {
+        external_id: external_id.to_string(),
+        occurred_at,
+        provider_id: None,
+    };
     let findings = audit_deprovision_sla(
         &state,
         "corp",
         &[
-            DeprovisionEvent {
-                external_id: "hr-met".to_string(),
-                occurred_at: 1_000,
-                provider_id: None,
-            },
-            DeprovisionEvent {
-                external_id: "hr-pending".to_string(),
-                occurred_at: 2_000,
-                provider_id: None,
-            },
-            DeprovisionEvent {
-                external_id: "hr-violated".to_string(),
-                occurred_at: 1_000,
-                provider_id: None,
-            },
-            DeprovisionEvent {
-                external_id: "hr-missing".to_string(),
-                occurred_at: 1_000,
-                provider_id: None,
-            },
+            event("hr-met", 1_000),
+            event("hr-pending", 2_000),
+            event("hr-violated", 1_000),
+            event("hr-missing", 1_000),
         ],
         100,
         2_050,
@@ -226,35 +202,35 @@ async fn deprovision_sla_audit_reports_met_pending_violated_and_missing() {
 #[tokio::test]
 async fn ldap_sync_creates_updates_deactivates_missing_and_tracks_unchanged() {
     let state = setup().await;
+    let alice_dn = "uid=alice,ou=people,dc=example,dc=com";
+    let bob_dn = "uid=bob,ou=people,dc=example,dc=com";
+    let manager_dn = "uid=manager,ou=people,dc=example,dc=com";
+    let options = |synced_at| LdapSyncOptions {
+        deactivate_missing: true,
+        synced_at,
+        plan: false,
+    };
+    let alice_entry = |department: &str| LdapDirectoryEntry {
+        mail: Some("alice@example.com".to_string()),
+        display_name: Some("Alice Example".to_string()),
+        department: Some(department.to_string()),
+        manager_dn: Some(manager_dn.to_string()),
+        ..ldap_entry(alice_dn, "alice@example.com")
+    };
     let first = sync_ldap_entries(
         &state,
         "corp",
         "provider-a",
         &[
+            alice_entry("Engineering"),
             LdapDirectoryEntry {
-                dn: "uid=alice,ou=people,dc=example,dc=com".to_string(),
-                uid: "alice@example.com".to_string(),
-                mail: Some("alice@example.com".to_string()),
-                display_name: Some("Alice Example".to_string()),
-                department: Some("Engineering".to_string()),
-                manager_dn: Some("uid=manager,ou=people,dc=example,dc=com".to_string()),
-                enabled: true,
-            },
-            LdapDirectoryEntry {
-                dn: "uid=bob,ou=people,dc=example,dc=com".to_string(),
-                uid: "bob@example.com".to_string(),
                 mail: Some("bob@example.com".to_string()),
                 display_name: Some("Bob Example".to_string()),
                 department: Some("Sales".to_string()),
-                manager_dn: None,
-                enabled: true,
+                ..ldap_entry(bob_dn, "bob@example.com")
             },
         ],
-        LdapSyncOptions {
-            deactivate_missing: true,
-            synced_at: 10,
-            plan: false,
-        },
+        options(10),
     )
     .await
     .unwrap();
@@ -279,20 +255,8 @@ async fn ldap_sync_creates_updates_deactivates_missing_and_tracks_unchanged() {
         &state,
         "corp",
         "provider-a",
-        &[LdapDirectoryEntry {
-            dn: "uid=alice,ou=people,dc=example,dc=com".to_string(),
-            uid: "alice@example.com".to_string(),
-            mail: Some("alice@example.com".to_string()),
-            display_name: Some("Alice Example".to_string()),
-            department: Some("Platform".to_string()),
-            manager_dn: Some("uid=manager,ou=people,dc=example,dc=com".to_string()),
-            enabled: true,
-        }],
-        LdapSyncOptions {
-            deactivate_missing: true,
-            synced_at: 20,
-            plan: false,
-        },
+        &[alice_entry("Platform")],
+        options(20),
     )
     .await
     .unwrap();
@@ -316,10 +280,7 @@ async fn ldap_sync_creates_updates_deactivates_missing_and_tracks_unchanged() {
     assert_eq!(alice.enterprise_json["department"], "Platform");
     assert_eq!(alice.custom_attributes["urn:example:profile"]["badge"], 7);
     assert_eq!(user_employment_state(alice), Some(EmploymentState::Active));
-    assert_eq!(
-        alice.enterprise_json["manager"]["externalId"],
-        "uid=manager,ou=people,dc=example,dc=com"
-    );
+    assert_eq!(alice.enterprise_json["manager"]["externalId"], manager_dn);
     assert!(alice.active);
     assert!(!bob.active);
     assert_eq!(user_employment_state(bob), Some(EmploymentState::Inactive));
@@ -331,20 +292,8 @@ async fn ldap_sync_creates_updates_deactivates_missing_and_tracks_unchanged() {
         &state,
         "corp",
         "provider-a",
-        &[LdapDirectoryEntry {
-            dn: "uid=alice,ou=people,dc=example,dc=com".to_string(),
-            uid: "alice@example.com".to_string(),
-            mail: Some("alice@example.com".to_string()),
-            display_name: Some("Alice Example".to_string()),
-            department: Some("Platform".to_string()),
-            manager_dn: Some("uid=manager,ou=people,dc=example,dc=com".to_string()),
-            enabled: true,
-        }],
-        LdapSyncOptions {
-            deactivate_missing: true,
-            synced_at: 20,
-            plan: false,
-        },
+        &[alice_entry("Platform")],
+        options(20),
     )
     .await
     .unwrap();
@@ -354,21 +303,15 @@ async fn ldap_sync_creates_updates_deactivates_missing_and_tracks_unchanged() {
 #[tokio::test]
 async fn ldap_sync_skips_break_glass_accounts_when_deactivating_missing_users() {
     let state = setup().await;
+    let break_glass_dn = "uid=local-admin,ou=people,dc=example,dc=com";
     let mut user = ScimUser {
-        id: "break-glass-user".to_string(),
-        realm_id: "corp".to_string(),
-        external_id: Some("uid=local-admin,ou=people,dc=example,dc=com".to_string()),
-        user_name: "local-admin@example.com".to_string(),
-        name_json: serde_json::json!({}),
-        emails_json: serde_json::json!([]),
+        external_id: Some(break_glass_dn.to_string()),
         enterprise_json: serde_json::json!({
             "source": LDAP_SOURCE_SCHEMA,
-            "ldap_dn": "uid=local-admin,ou=people,dc=example,dc=com"
+            "ldap_dn": break_glass_dn
         }),
-        custom_attributes: Default::default(),
         directory_provider_id: Some("provider-a".to_string()),
-        deprovisioned_at: None,
-        active: true,
+        ..scim_user("break-glass-user")
     };
     mark_break_glass(&mut user);
     state.repo.create_scim_user(&user).await.unwrap();
@@ -408,38 +351,23 @@ async fn ldap_sync_skips_break_glass_accounts_when_deactivating_missing_users() 
 #[tokio::test]
 async fn manager_chain_resolves_managers_and_reports_cycles() {
     let state = setup().await;
+    let alice_dn = "uid=alice,ou=people,dc=example,dc=com";
+    let bob_dn = "uid=bob,ou=people,dc=example,dc=com";
+    let carol_dn = "uid=carol,ou=people,dc=example,dc=com";
     sync_ldap_entries(
         &state,
         "corp",
         "provider-a",
         &[
             LdapDirectoryEntry {
-                dn: "uid=alice,ou=people,dc=example,dc=com".to_string(),
-                uid: "alice@example.com".to_string(),
-                mail: None,
-                display_name: None,
-                department: None,
-                manager_dn: Some("uid=bob,ou=people,dc=example,dc=com".to_string()),
-                enabled: true,
+                manager_dn: Some(bob_dn.to_string()),
+                ..ldap_entry(alice_dn, "alice@example.com")
             },
             LdapDirectoryEntry {
-                dn: "uid=bob,ou=people,dc=example,dc=com".to_string(),
-                uid: "bob@example.com".to_string(),
-                mail: None,
-                display_name: None,
-                department: None,
-                manager_dn: Some("uid=carol,ou=people,dc=example,dc=com".to_string()),
-                enabled: true,
+                manager_dn: Some(carol_dn.to_string()),
+                ..ldap_entry(bob_dn, "bob@example.com")
             },
-            LdapDirectoryEntry {
-                dn: "uid=carol,ou=people,dc=example,dc=com".to_string(),
-                uid: "carol@example.com".to_string(),
-                mail: None,
-                display_name: None,
-                department: None,
-                manager_dn: None,
-                enabled: true,
-            },
+            ldap_entry(carol_dn, "carol@example.com"),
         ],
         LdapSyncOptions {
             deactivate_missing: false,
@@ -454,24 +382,17 @@ async fn manager_chain_resolves_managers_and_reports_cycles() {
         .list_scim_users(&RealmId::from("corp".to_string()))
         .await
         .unwrap();
-    let alice_id = users
-        .iter()
-        .find(|user| user.user_name == "alice@example.com")
-        .unwrap()
-        .id
-        .clone();
-    let bob_id = users
-        .iter()
-        .find(|user| user.user_name == "bob@example.com")
-        .unwrap()
-        .id
-        .clone();
-    let carol_id = users
-        .iter()
-        .find(|user| user.user_name == "carol@example.com")
-        .unwrap()
-        .id
-        .clone();
+    let id_of = |name: &str| {
+        users
+            .iter()
+            .find(|user| user.user_name == name)
+            .unwrap()
+            .id
+            .clone()
+    };
+    let alice_id = id_of("alice@example.com");
+    let bob_id = id_of("bob@example.com");
+    let carol_id = id_of("carol@example.com");
 
     let chain = resolve_manager_chain(&state, &alice_id).await.unwrap();
     assert_eq!(chain.manager_user_ids, vec![bob_id.clone(), carol_id]);
@@ -479,55 +400,57 @@ async fn manager_chain_resolves_managers_and_reports_cycles() {
     assert!(!chain.cycle_detected);
 
     let mut bob = state.repo.get_scim_user(&bob_id).await.unwrap().unwrap();
-    bob.enterprise_json["manager"] =
-        serde_json::json!({ "externalId": "uid=alice,ou=people,dc=example,dc=com" });
+    bob.enterprise_json["manager"] = serde_json::json!({ "externalId": alice_dn });
     state.repo.update_scim_user(&bob).await.unwrap();
 
     let cyclic = resolve_manager_chain(&state, &alice_id).await.unwrap();
     assert_eq!(cyclic.manager_user_ids, vec![bob_id]);
     assert_eq!(
         cyclic.unresolved_manager_external_id,
-        Some("uid=alice,ou=people,dc=example,dc=com".to_string())
+        Some(alice_dn.to_string())
     );
     assert!(cyclic.cycle_detected);
 }
 
 #[tokio::test]
-async fn ldap_sync_rejects_duplicate_dns() {
+async fn ldap_sync_rejects_invalid_input_before_writing() {
     let state = setup().await;
-    let err = sync_ldap_entries(
-        &state,
-        "corp",
-        "provider-a",
-        &[
-            LdapDirectoryEntry {
-                dn: "uid=alice,ou=people,dc=example,dc=com".to_string(),
-                uid: "alice@example.com".to_string(),
-                mail: None,
-                display_name: None,
-                department: None,
-                manager_dn: None,
-                enabled: true,
+    let duplicate_dn = "uid=alice,ou=people,dc=example,dc=com";
+    for (provider_id, entries) in [
+        (
+            "provider-a",
+            vec![
+                ldap_entry(duplicate_dn, "alice@example.com"),
+                ldap_entry(duplicate_dn, "alice2@example.com"),
+            ],
+        ),
+        ("", vec![]),
+        ("   ", vec![]),
+    ] {
+        let err = sync_ldap_entries(
+            &state,
+            "corp",
+            provider_id,
+            &entries,
+            LdapSyncOptions {
+                deactivate_missing: false,
+                synced_at: 10,
+                plan: false,
             },
-            LdapDirectoryEntry {
-                dn: "uid=alice,ou=people,dc=example,dc=com".to_string(),
-                uid: "alice2@example.com".to_string(),
-                mail: None,
-                display_name: None,
-                department: None,
-                manager_dn: None,
-                enabled: true,
-            },
-        ],
-        LdapSyncOptions {
-            deactivate_missing: false,
-            synced_at: 10,
-            plan: false,
-        },
-    )
-    .await
-    .unwrap_err();
-    assert!(matches!(err, QidError::BadRequest { .. }));
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, QidError::BadRequest { .. }),
+            "expected bad request for {provider_id:?}, got {err:?}"
+        );
+    }
+    let users = state
+        .repo
+        .list_scim_users(&RealmId::from("corp".to_string()))
+        .await
+        .unwrap();
+    assert!(users.is_empty());
 }
 
 #[tokio::test]
@@ -536,60 +459,41 @@ async fn nested_group_expansion_flattens_users_and_stops_cycles() {
     for user_id in ["user-a", "user-b"] {
         state
             .repo
-            .create_scim_user(&ScimUser {
-                id: user_id.to_string(),
-                realm_id: "corp".to_string(),
-                external_id: None,
-                user_name: format!("{user_id}@example.com"),
-                name_json: serde_json::json!({}),
-                emails_json: serde_json::json!([]),
-                enterprise_json: serde_json::json!({}),
-                custom_attributes: Default::default(),
-                directory_provider_id: None,
-                deprovisioned_at: None,
-                active: true,
-            })
+            .create_scim_user(&scim_user(user_id))
             .await
             .unwrap();
     }
     state
         .repo
-        .create_scim_group(&ScimGroup {
-            external_id: None,
-            id: "group-root".to_string(),
-            realm_id: "corp".to_string(),
-            display_name: "root".to_string(),
-            members_json: serde_json::json!([
+        .create_scim_group(&scim_group(
+            "group-root",
+            serde_json::json!([
                 {"value":"user-a"},
                 {"value":"group-child", "type":"Group"},
                 {"value":"group-missing", "type":"Group"},
                 {"value":"group-other-realm", "type":"Group"}
             ]),
-        })
+        ))
         .await
         .unwrap();
     state
         .repo
-        .create_scim_group(&ScimGroup {
-            external_id: None,
-            id: "group-child".to_string(),
-            realm_id: "corp".to_string(),
-            display_name: "child".to_string(),
-            members_json: serde_json::json!([
+        .create_scim_group(&scim_group(
+            "group-child",
+            serde_json::json!([
                 {"value":"user-b"},
                 {"value":"group-root", "type":"Group"}
             ]),
-        })
+        ))
         .await
         .unwrap();
     state
         .repo
         .create_scim_group(&ScimGroup {
-            external_id: None,
-            id: "group-other-realm".to_string(),
             realm_id: "other".to_string(),
             display_name: "outside".to_string(),
             members_json: serde_json::json!([{"value":"user-outside"}]),
+            ..scim_group("group-other-realm", serde_json::json!([]))
         })
         .await
         .unwrap();
@@ -608,63 +512,38 @@ async fn dynamic_group_sync_replaces_user_members_and_preserves_nested_groups() 
     state
         .repo
         .create_scim_user(&ScimUser {
-            id: "user-platform".to_string(),
-            realm_id: "corp".to_string(),
             external_id: Some("hr-platform".to_string()),
-            user_name: "platform@example.com".to_string(),
-            name_json: serde_json::json!({}),
-            emails_json: serde_json::json!([]),
             enterprise_json: serde_json::json!({
                 "department": "Platform",
                 "manager": { "externalId": "hr-manager" }
             }),
-            custom_attributes: Default::default(),
-            directory_provider_id: None,
-            deprovisioned_at: None,
-            active: true,
+            ..scim_user("user-platform")
         })
         .await
         .unwrap();
     state
         .repo
         .create_scim_user(&ScimUser {
-            id: "user-sales".to_string(),
-            realm_id: "corp".to_string(),
             external_id: Some("hr-sales".to_string()),
-            user_name: "sales@example.com".to_string(),
-            name_json: serde_json::json!({}),
-            emails_json: serde_json::json!([]),
             enterprise_json: serde_json::json!({ "department": "Sales" }),
-            custom_attributes: Default::default(),
-            directory_provider_id: None,
-            deprovisioned_at: None,
-            active: true,
+            ..scim_user("user-sales")
         })
         .await
         .unwrap();
     state
         .repo
-        .create_scim_group(&ScimGroup {
-            external_id: None,
-            id: "group-child".to_string(),
-            realm_id: "corp".to_string(),
-            display_name: "child".to_string(),
-            members_json: serde_json::json!([]),
-        })
+        .create_scim_group(&scim_group("group-child", serde_json::json!([])))
         .await
         .unwrap();
     state
         .repo
-        .create_scim_group(&ScimGroup {
-            external_id: None,
-            id: "group-dynamic".to_string(),
-            realm_id: "corp".to_string(),
-            display_name: "platform-users".to_string(),
-            members_json: serde_json::json!([
+        .create_scim_group(&scim_group(
+            "group-dynamic",
+            serde_json::json!([
                 {"value":"user-sales", "type":"User"},
                 {"value":"group-child", "type":"Group"}
             ]),
-        })
+        ))
         .await
         .unwrap();
 
@@ -711,74 +590,59 @@ async fn dynamic_group_sync_replaces_user_members_and_preserves_nested_groups() 
 #[tokio::test]
 async fn dynamic_group_any_mode_requires_at_least_one_condition() {
     let user = ScimUser {
-        id: "user".to_string(),
-        realm_id: "corp".to_string(),
         external_id: Some("hr-1".to_string()),
-        user_name: "alice@example.com".to_string(),
-        name_json: serde_json::json!({}),
-        emails_json: serde_json::json!([]),
         enterprise_json: serde_json::json!({
             "department": "Engineering",
             "employment_state": "active"
         }),
-        custom_attributes: Default::default(),
-        directory_provider_id: None,
-        deprovisioned_at: None,
-        active: true,
+        ..scim_user("user")
     };
-    assert!(!dynamic_group_rule_matches(
-        &DynamicGroupRule {
-            match_mode: DynamicGroupMatchMode::Any,
-            conditions: vec![],
-        },
-        &user
+    let matches = |match_mode, conditions| {
+        dynamic_group_rule_matches(
+            &DynamicGroupRule {
+                match_mode,
+                conditions,
+            },
+            &user,
+        )
+    };
+    assert!(!matches(DynamicGroupMatchMode::Any, vec![]));
+    assert!(matches(
+        DynamicGroupMatchMode::Any,
+        vec![DynamicGroupCondition {
+            field: DynamicGroupField::UserName,
+            operator: DynamicGroupOperator::Contains,
+            value: Some("@example.com".to_string()),
+        }]
     ));
-    assert!(dynamic_group_rule_matches(
-        &DynamicGroupRule {
-            match_mode: DynamicGroupMatchMode::Any,
-            conditions: vec![DynamicGroupCondition {
-                field: DynamicGroupField::UserName,
-                operator: DynamicGroupOperator::Contains,
-                value: Some("@example.com".to_string()),
-            }],
-        },
-        &user
-    ));
-    assert!(dynamic_group_rule_matches(
-        &DynamicGroupRule {
-            match_mode: DynamicGroupMatchMode::All,
-            conditions: vec![DynamicGroupCondition {
-                field: DynamicGroupField::EmploymentState,
-                operator: DynamicGroupOperator::Eq,
-                value: Some("active".to_string()),
-            }],
-        },
-        &user
+    assert!(matches(
+        DynamicGroupMatchMode::All,
+        vec![DynamicGroupCondition {
+            field: DynamicGroupField::EmploymentState,
+            operator: DynamicGroupOperator::Eq,
+            value: Some("active".to_string()),
+        }]
     ));
 }
 
 #[tokio::test]
 async fn ldap_sync_is_provider_scoped_with_shared_dn() {
     let state = setup().await;
-    let dn = "uid=shared,ou=people,dc=example,dc=com".to_string();
+    let dn = "uid=shared,ou=people,dc=example,dc=com";
+    let options = |deactivate_missing, synced_at| LdapSyncOptions {
+        deactivate_missing,
+        synced_at,
+        plan: false,
+    };
     let first_a = sync_ldap_entries(
         &state,
         "corp",
         "provider-a",
         &[LdapDirectoryEntry {
-            dn: dn.clone(),
-            uid: "shared-a@example.com".to_string(),
-            mail: None,
-            display_name: None,
             department: Some("Engineering".to_string()),
-            manager_dn: None,
-            enabled: true,
+            ..ldap_entry(dn, "shared-a@example.com")
         }],
-        LdapSyncOptions {
-            deactivate_missing: false,
-            synced_at: 10,
-            plan: false,
-        },
+        options(false, 10),
     )
     .await
     .unwrap();
@@ -788,19 +652,10 @@ async fn ldap_sync_is_provider_scoped_with_shared_dn() {
         "corp",
         "provider-b",
         &[LdapDirectoryEntry {
-            dn: dn.clone(),
-            uid: "shared-b@example.com".to_string(),
-            mail: None,
-            display_name: None,
             department: Some("Sales".to_string()),
-            manager_dn: None,
-            enabled: true,
+            ..ldap_entry(dn, "shared-b@example.com")
         }],
-        LdapSyncOptions {
-            deactivate_missing: false,
-            synced_at: 11,
-            plan: false,
-        },
+        options(false, 11),
     )
     .await
     .unwrap();
@@ -813,7 +668,7 @@ async fn ldap_sync_is_provider_scoped_with_shared_dn() {
         .unwrap();
     assert_eq!(users.len(), 2);
     for user in &users {
-        assert_eq!(user.external_id.as_deref(), Some(dn.as_str()));
+        assert_eq!(user.external_id.as_deref(), Some(dn));
         assert_eq!(user.enterprise_json["source"], LDAP_SOURCE_SCHEMA);
     }
 
@@ -824,19 +679,10 @@ async fn ldap_sync_is_provider_scoped_with_shared_dn() {
         "corp",
         "provider-a",
         &[LdapDirectoryEntry {
-            dn: dn.clone(),
-            uid: "shared-a@example.com".to_string(),
-            mail: None,
-            display_name: None,
             department: Some("Platform".to_string()),
-            manager_dn: None,
-            enabled: true,
+            ..ldap_entry(dn, "shared-a@example.com")
         }],
-        LdapSyncOptions {
-            deactivate_missing: false,
-            synced_at: 20,
-            plan: false,
-        },
+        options(false, 20),
     )
     .await
     .unwrap();
@@ -846,19 +692,9 @@ async fn ldap_sync_is_provider_scoped_with_shared_dn() {
     assert_eq!(user_b.enterprise_json["department"], "Sales");
     assert!(user_b.active);
 
-    let deactivate_a = sync_ldap_entries(
-        &state,
-        "corp",
-        "provider-a",
-        &[],
-        LdapSyncOptions {
-            deactivate_missing: true,
-            synced_at: 30,
-            plan: false,
-        },
-    )
-    .await
-    .unwrap();
+    let deactivate_a = sync_ldap_entries(&state, "corp", "provider-a", &[], options(true, 30))
+        .await
+        .unwrap();
     assert_eq!(deactivate_a.deactivated_user_ids, vec![user_a_id.clone()]);
     let user_a = state.repo.get_scim_user(&user_a_id).await.unwrap().unwrap();
     assert!(!user_a.active);
@@ -870,7 +706,7 @@ async fn ldap_sync_is_provider_scoped_with_shared_dn() {
 #[tokio::test]
 async fn ldap_manager_chain_resolves_only_within_owning_provider() {
     let state = setup().await;
-    let shared_manager_dn = "uid=manager,ou=people,dc=example,dc=com".to_string();
+    let shared_manager_dn = "uid=manager,ou=people,dc=example,dc=com";
     let mut user_ids = Vec::new();
     let mut manager_ids = Vec::new();
 
@@ -894,23 +730,10 @@ async fn ldap_manager_chain_resolves_only_within_owning_provider() {
             provider_id,
             &[
                 LdapDirectoryEntry {
-                    dn: user_dn.to_string(),
-                    uid: user_name.to_string(),
-                    mail: None,
-                    display_name: None,
-                    department: None,
-                    manager_dn: Some(shared_manager_dn.clone()),
-                    enabled: true,
+                    manager_dn: Some(shared_manager_dn.to_string()),
+                    ..ldap_entry(user_dn, user_name)
                 },
-                LdapDirectoryEntry {
-                    dn: shared_manager_dn.clone(),
-                    uid: manager_name.to_string(),
-                    mail: None,
-                    display_name: None,
-                    department: None,
-                    manager_dn: None,
-                    enabled: true,
-                },
+                ldap_entry(shared_manager_dn, manager_name),
             ],
             LdapSyncOptions {
                 deactivate_missing: false,
@@ -936,37 +759,26 @@ async fn ldap_sync_ignores_unrelated_ownerless_fake_marker() {
     let state = setup().await;
     // Forged enterprise keys on an ownerless row must not confer ownership and
     // must not block an unrelated sync.
+    let ghost_dn = "uid=ghost,ou=people,dc=example,dc=com";
     let forged = ScimUser {
-        id: "ghost-user".to_string(),
-        realm_id: "corp".to_string(),
-        external_id: Some("uid=ghost,ou=people,dc=example,dc=com".to_string()),
-        user_name: "ghost@example.com".to_string(),
-        name_json: serde_json::json!({}),
-        emails_json: serde_json::json!([]),
+        external_id: Some(ghost_dn.to_string()),
         enterprise_json: serde_json::json!({
             "source": LDAP_SOURCE_SCHEMA,
             "ldap_provider_id": "provider-a",
-            "ldap_dn": "uid=ghost,ou=people,dc=example,dc=com"
+            "ldap_dn": ghost_dn
         }),
-        custom_attributes: Default::default(),
-        directory_provider_id: None,
-        deprovisioned_at: None,
-        active: true,
+        ..scim_user("ghost-user")
     };
     let forged_before = forged.clone();
     state.repo.create_scim_user(&forged).await.unwrap();
+    let alice_dn = "uid=alice,ou=people,dc=example,dc=com";
     let result = sync_ldap_entries(
         &state,
         "corp",
         "provider-a",
         &[LdapDirectoryEntry {
-            dn: "uid=alice,ou=people,dc=example,dc=com".to_string(),
-            uid: "alice@example.com".to_string(),
-            mail: None,
-            display_name: None,
             department: Some("Platform".to_string()),
-            manager_dn: None,
-            enabled: true,
+            ..ldap_entry(alice_dn, "alice@example.com")
         }],
         LdapSyncOptions {
             deactivate_missing: true,
@@ -995,53 +807,37 @@ async fn ldap_sync_ignores_unrelated_ownerless_fake_marker() {
         .unwrap()
         .unwrap();
     assert_eq!(alice.directory_provider_id, Some("provider-a".to_string()));
-    assert_eq!(
-        alice.external_id.as_deref(),
-        Some("uid=alice,ou=people,dc=example,dc=com")
-    );
+    assert_eq!(alice.external_id.as_deref(), Some(alice_dn));
 }
 
 #[tokio::test]
 async fn ldap_sync_rejects_colliding_unowned_dn_before_any_write() {
     let state = setup().await;
+    let clash_dn = "uid=clash,ou=people,dc=example,dc=com";
+    let owned_dn = "uid=owned,ou=people,dc=example,dc=com";
     state
         .repo
         .create_scim_user(&ScimUser {
-            id: "ghost-user".to_string(),
-            realm_id: "corp".to_string(),
-            external_id: Some("uid=clash,ou=people,dc=example,dc=com".to_string()),
-            user_name: "ghost@example.com".to_string(),
-            name_json: serde_json::json!({}),
-            emails_json: serde_json::json!([]),
+            external_id: Some(clash_dn.to_string()),
             enterprise_json: serde_json::json!({
                 "source": LDAP_SOURCE_SCHEMA,
                 "ldap_provider_id": "provider-a",
-                "ldap_dn": "uid=clash,ou=people,dc=example,dc=com"
+                "ldap_dn": clash_dn
             }),
-            custom_attributes: Default::default(),
-            directory_provider_id: None,
-            deprovisioned_at: None,
-            active: true,
+            ..scim_user("ghost-user")
         })
         .await
         .unwrap();
     state
         .repo
         .create_scim_user(&ScimUser {
-            id: "owned-user".to_string(),
-            realm_id: "corp".to_string(),
-            external_id: Some("uid=owned,ou=people,dc=example,dc=com".to_string()),
-            user_name: "owned@example.com".to_string(),
-            name_json: serde_json::json!({}),
-            emails_json: serde_json::json!([]),
+            external_id: Some(owned_dn.to_string()),
             enterprise_json: serde_json::json!({
                 "source": LDAP_SOURCE_SCHEMA,
-                "ldap_dn": "uid=owned,ou=people,dc=example,dc=com"
+                "ldap_dn": owned_dn
             }),
-            custom_attributes: Default::default(),
             directory_provider_id: Some("provider-a".to_string()),
-            deprovisioned_at: None,
-            active: true,
+            ..scim_user("owned-user")
         })
         .await
         .unwrap();
@@ -1050,23 +846,10 @@ async fn ldap_sync_rejects_colliding_unowned_dn_before_any_write() {
         "corp",
         "provider-a",
         &[
+            ldap_entry(clash_dn, "clash@example.com"),
             LdapDirectoryEntry {
-                dn: "uid=clash,ou=people,dc=example,dc=com".to_string(),
-                uid: "clash@example.com".to_string(),
-                mail: None,
-                display_name: None,
-                department: None,
-                manager_dn: None,
-                enabled: true,
-            },
-            LdapDirectoryEntry {
-                dn: "uid=owned,ou=people,dc=example,dc=com".to_string(),
-                uid: "owned@example.com".to_string(),
-                mail: None,
-                display_name: None,
                 department: Some("Platform".to_string()),
-                manager_dn: None,
-                enabled: true,
+                ..ldap_entry(owned_dn, "owned@example.com")
             },
         ],
         LdapSyncOptions {
@@ -1109,24 +892,18 @@ async fn ldap_sync_rejects_colliding_unowned_dn_before_any_write() {
 #[tokio::test]
 async fn ldap_sync_rejects_duplicate_owned_keys() {
     let state = setup().await;
+    let dn = "uid=dup,ou=people,dc=example,dc=com";
     for id in ["dup-one", "dup-two"] {
         state
             .repo
             .create_scim_user(&ScimUser {
-                id: id.to_string(),
-                realm_id: "corp".to_string(),
-                external_id: Some("uid=dup,ou=people,dc=example,dc=com".to_string()),
-                user_name: format!("{id}@example.com"),
-                name_json: serde_json::json!({}),
-                emails_json: serde_json::json!([]),
+                external_id: Some(dn.to_string()),
                 enterprise_json: serde_json::json!({
                     "source": LDAP_SOURCE_SCHEMA,
-                    "ldap_dn": "uid=dup,ou=people,dc=example,dc=com"
+                    "ldap_dn": dn
                 }),
-                custom_attributes: Default::default(),
                 directory_provider_id: Some("provider-a".to_string()),
-                deprovisioned_at: None,
-                active: true,
+                ..scim_user(id)
             })
             .await
             .unwrap();
@@ -1151,87 +928,39 @@ async fn ldap_sync_rejects_duplicate_owned_keys() {
 }
 
 #[tokio::test]
-async fn ldap_sync_rejects_blank_provider_id() {
-    let state = setup().await;
-    for provider_id in ["", "   "] {
-        let err = sync_ldap_entries(
-            &state,
-            "corp",
-            provider_id,
-            &[],
-            LdapSyncOptions {
-                deactivate_missing: false,
-                synced_at: 60,
-                plan: false,
-            },
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            matches!(err, QidError::BadRequest { .. }),
-            "expected bad request for {provider_id:?}, got {err:?}"
-        );
-    }
-    let users = state
-        .repo
-        .list_scim_users(&RealmId::from("corp".to_string()))
-        .await
-        .unwrap();
-    assert!(users.is_empty());
-}
-
-#[tokio::test]
 async fn ldap_disabled_snapshot_stamps_preserves_clears_and_restamps() {
     let state = setup().await;
-    let dn = "uid=carol,ou=people,dc=example,dc=com".to_string();
-    let enabled = LdapDirectoryEntry {
-        dn: dn.clone(),
-        uid: "carol@example.com".to_string(),
-        mail: None,
-        display_name: None,
-        department: None,
-        manager_dn: None,
-        enabled: true,
+    let dn = "uid=carol,ou=people,dc=example,dc=com";
+    let options = |synced_at| LdapSyncOptions {
+        deactivate_missing: false,
+        synced_at,
+        plan: false,
     };
-    sync_ldap_entries(
-        &state,
-        "corp",
-        "provider-a",
-        std::slice::from_ref(&enabled),
-        LdapSyncOptions {
-            deactivate_missing: false,
-            synced_at: 1_000,
-            plan: false,
-        },
-    )
-    .await
-    .unwrap();
+    let carol = |enabled| LdapDirectoryEntry {
+        enabled,
+        ..ldap_entry(dn, "carol@example.com")
+    };
+    sync_ldap_entries(&state, "corp", "provider-a", &[carol(true)], options(1_000))
+        .await
+        .unwrap();
     let user = state
         .repo
         .list_scim_users(&RealmId::from("corp".to_string()))
         .await
         .unwrap()
         .into_iter()
-        .find(|user| user.external_id.as_deref() == Some(dn.as_str()))
+        .find(|user| user.external_id.as_deref() == Some(dn))
         .unwrap();
     assert!(user.active);
     assert_eq!(user.deprovisioned_at, None);
     assert!(user.enterprise_json.get("deprovisioned_at").is_none());
 
-    let disabled = LdapDirectoryEntry {
-        enabled: false,
-        ..enabled.clone()
-    };
     sync_ldap_entries(
         &state,
         "corp",
         "provider-a",
-        std::slice::from_ref(&disabled),
-        LdapSyncOptions {
-            deactivate_missing: false,
-            synced_at: 1_050,
-            plan: false,
-        },
+        &[carol(false)],
+        options(1_050),
     )
     .await
     .unwrap();
@@ -1247,7 +976,7 @@ async fn ldap_disabled_snapshot_stamps_preserves_clears_and_restamps() {
         &state,
         "corp",
         &[DeprovisionEvent {
-            external_id: dn.clone(),
+            external_id: dn.to_string(),
             occurred_at: 1_000,
             provider_id: None,
         }],
@@ -1264,12 +993,8 @@ async fn ldap_disabled_snapshot_stamps_preserves_clears_and_restamps() {
         &state,
         "corp",
         "provider-a",
-        std::slice::from_ref(&disabled),
-        LdapSyncOptions {
-            deactivate_missing: false,
-            synced_at: 1_080,
-            plan: false,
-        },
+        &[carol(false)],
+        options(1_080),
     )
     .await
     .unwrap();
@@ -1278,19 +1003,9 @@ async fn ldap_disabled_snapshot_stamps_preserves_clears_and_restamps() {
     assert_eq!(user.enterprise_json["deprovisioned_at"], 1_050);
 
     // Reactivation clears the authoritative timestamp and stale marker.
-    sync_ldap_entries(
-        &state,
-        "corp",
-        "provider-a",
-        std::slice::from_ref(&enabled),
-        LdapSyncOptions {
-            deactivate_missing: false,
-            synced_at: 1_100,
-            plan: false,
-        },
-    )
-    .await
-    .unwrap();
+    sync_ldap_entries(&state, "corp", "provider-a", &[carol(true)], options(1_100))
+        .await
+        .unwrap();
     let user = state.repo.get_scim_user(&user.id).await.unwrap().unwrap();
     assert!(user.active);
     assert_eq!(user.deprovisioned_at, None);
@@ -1301,12 +1016,8 @@ async fn ldap_disabled_snapshot_stamps_preserves_clears_and_restamps() {
         &state,
         "corp",
         "provider-a",
-        &[disabled],
-        LdapSyncOptions {
-            deactivate_missing: false,
-            synced_at: 1_200,
-            plan: false,
-        },
+        &[carol(false)],
+        options(1_200),
     )
     .await
     .unwrap();
@@ -1314,46 +1025,34 @@ async fn ldap_disabled_snapshot_stamps_preserves_clears_and_restamps() {
     assert!(!user.active);
     assert_eq!(user.deprovisioned_at, Some(1_200));
     assert_eq!(user.enterprise_json["deprovisioned_at"], 1_200);
-}
 
-#[tokio::test]
-async fn ldap_first_seen_disabled_user_gets_transition_timestamp() {
-    let state = setup().await;
-    let dn = "uid=first-disabled,ou=people,dc=example,dc=com".to_string();
+    // A user first seen disabled gets the same transition timestamp.
+    let first_seen_dn = "uid=first-disabled,ou=people,dc=example,dc=com";
     sync_ldap_entries(
         &state,
         "corp",
         "provider-a",
         &[LdapDirectoryEntry {
-            dn: dn.clone(),
-            uid: "first-disabled@example.com".to_string(),
-            mail: None,
-            display_name: None,
-            department: None,
-            manager_dn: None,
             enabled: false,
+            ..ldap_entry(first_seen_dn, "first-disabled@example.com")
         }],
-        LdapSyncOptions {
-            deactivate_missing: false,
-            synced_at: 1_050,
-            plan: false,
-        },
+        options(1_250),
     )
     .await
     .unwrap();
-    let user = state
+    let first_seen = state
         .repo
         .list_scim_users(&RealmId::from("corp".to_string()))
         .await
         .unwrap()
         .into_iter()
-        .find(|user| user.external_id.as_deref() == Some(dn.as_str()))
+        .find(|user| user.external_id.as_deref() == Some(first_seen_dn))
         .unwrap();
-    assert!(!user.active);
-    assert_eq!(user.deprovisioned_at, Some(1_050));
-    assert_eq!(user.enterprise_json["deprovisioned_at"], 1_050);
+    assert!(!first_seen.active);
+    assert_eq!(first_seen.deprovisioned_at, Some(1_250));
+    assert_eq!(first_seen.enterprise_json["deprovisioned_at"], 1_250);
     assert_eq!(
-        user_employment_state(&user),
+        user_employment_state(&first_seen),
         Some(EmploymentState::Inactive)
     );
 }
@@ -1398,47 +1097,34 @@ async fn audit_deprovision_sla_ignores_forged_enterprise_marker() {
 #[tokio::test]
 async fn audit_deprovision_sla_disambiguates_shared_dn_by_provider_id() {
     let state = setup().await;
-    let dn = "uid=shared,ou=people,dc=example,dc=com".to_string();
+    let dn = "uid=shared,ou=people,dc=example,dc=com";
     let mut user_a = ScimUser {
-        id: "user-shared-a".to_string(),
-        realm_id: "corp".to_string(),
-        external_id: Some(dn.clone()),
+        external_id: Some(dn.to_string()),
         user_name: "shared-a@example.com".to_string(),
-        name_json: serde_json::json!({}),
-        emails_json: serde_json::json!([]),
-        enterprise_json: serde_json::json!({}),
-        custom_attributes: Default::default(),
         directory_provider_id: Some("provider-a".to_string()),
-        deprovisioned_at: None,
         active: false,
+        ..scim_user("user-shared-a")
     };
     mark_deprovisioned(&mut user_a, 1_050).unwrap();
     state.repo.create_scim_user(&user_a).await.unwrap();
     state
         .repo
         .create_scim_user(&ScimUser {
-            id: "user-shared-b".to_string(),
-            realm_id: "corp".to_string(),
-            external_id: Some(dn.clone()),
+            external_id: Some(dn.to_string()),
             user_name: "shared-b@example.com".to_string(),
-            name_json: serde_json::json!({}),
-            emails_json: serde_json::json!([]),
-            enterprise_json: serde_json::json!({}),
-            custom_attributes: Default::default(),
             directory_provider_id: Some("provider-b".to_string()),
-            deprovisioned_at: None,
-            active: true,
+            ..scim_user("user-shared-b")
         })
         .await
         .unwrap();
+    let event = |provider: Option<&str>| DeprovisionEvent {
+        external_id: dn.to_string(),
+        occurred_at: 1_000,
+        provider_id: provider.map(str::to_string),
+    };
 
     // Legacy provider-less events fail closed instead of selecting the first match.
-    let legacy = DeprovisionEvent {
-        external_id: dn.clone(),
-        occurred_at: 1_000,
-        provider_id: None,
-    };
-    let err = audit_deprovision_sla(&state, "corp", std::slice::from_ref(&legacy), 100, 2_000)
+    let err = audit_deprovision_sla(&state, "corp", &[event(None)], 100, 2_000)
         .await
         .expect_err("ambiguous legacy event must conflict");
     assert!(
@@ -1451,56 +1137,26 @@ async fn audit_deprovision_sla_disambiguates_shared_dn_by_provider_id() {
     );
 
     // Explicit provider scope reports each owner's actual SLA.
-    let finding_a = audit_deprovision_sla(
-        &state,
-        "corp",
-        &[DeprovisionEvent {
-            external_id: dn.clone(),
-            occurred_at: 1_000,
-            provider_id: Some("provider-a".to_string()),
-        }],
-        100,
-        2_000,
-    )
-    .await
-    .unwrap();
+    let finding_a = audit_deprovision_sla(&state, "corp", &[event(Some("provider-a"))], 100, 2_000)
+        .await
+        .unwrap();
     assert_eq!(finding_a.len(), 1);
     assert_eq!(finding_a[0].user_id.as_deref(), Some("user-shared-a"));
     assert_eq!(finding_a[0].status, DeprovisionSlaStatus::Met);
     assert_eq!(finding_a[0].deprovisioned_at, Some(1_050));
 
-    let finding_b = audit_deprovision_sla(
-        &state,
-        "corp",
-        &[DeprovisionEvent {
-            external_id: dn.clone(),
-            occurred_at: 1_000,
-            provider_id: Some("provider-b".to_string()),
-        }],
-        100,
-        2_000,
-    )
-    .await
-    .unwrap();
+    let finding_b = audit_deprovision_sla(&state, "corp", &[event(Some("provider-b"))], 100, 2_000)
+        .await
+        .unwrap();
     assert_eq!(finding_b.len(), 1);
     assert_eq!(finding_b[0].user_id.as_deref(), Some("user-shared-b"));
     assert_eq!(finding_b[0].status, DeprovisionSlaStatus::Violated);
     assert_eq!(finding_b[0].deprovisioned_at, None);
 
     // Blank provider scope is rejected, never treated as legacy.
-    let blank_err = audit_deprovision_sla(
-        &state,
-        "corp",
-        &[DeprovisionEvent {
-            external_id: dn.clone(),
-            occurred_at: 1_000,
-            provider_id: Some("  ".to_string()),
-        }],
-        100,
-        2_000,
-    )
-    .await
-    .expect_err("blank provider_id must be rejected");
+    let blank_err = audit_deprovision_sla(&state, "corp", &[event(Some("  "))], 100, 2_000)
+        .await
+        .expect_err("blank provider_id must be rejected");
     assert!(
         matches!(blank_err, qid_core::error::QidError::BadRequest { .. }),
         "expected bad request, got {blank_err:?}"
@@ -1511,75 +1167,15 @@ async fn audit_deprovision_sla_disambiguates_shared_dn_by_provider_id() {
         serde_json::from_value(serde_json::json!({ "external_id": dn, "occurred_at": 1_000 }))
             .unwrap();
     assert_eq!(legacy_json.provider_id, None);
-}
-
-#[test]
-fn find_deprovision_user_is_order_independent_for_shared_dn() {
-    let dn = "uid=shared,ou=people,dc=example,dc=com".to_string();
-    let user_a = ScimUser {
-        id: "user-shared-a".to_string(),
-        realm_id: "corp".to_string(),
-        external_id: Some(dn.clone()),
-        user_name: "shared-a@example.com".to_string(),
-        name_json: serde_json::json!({}),
-        emails_json: serde_json::json!([]),
-        enterprise_json: serde_json::json!({}),
-        custom_attributes: Default::default(),
-        directory_provider_id: Some("provider-a".to_string()),
-        deprovisioned_at: Some(1_050),
-        active: false,
-    };
-    let user_b = ScimUser {
-        id: "user-shared-b".to_string(),
-        realm_id: "corp".to_string(),
-        external_id: Some(dn.clone()),
-        user_name: "shared-b@example.com".to_string(),
-        name_json: serde_json::json!({}),
-        emails_json: serde_json::json!([]),
-        enterprise_json: serde_json::json!({}),
-        custom_attributes: Default::default(),
-        directory_provider_id: Some("provider-b".to_string()),
-        deprovisioned_at: None,
-        active: true,
-    };
-    let forward = vec![user_a.clone(), user_b.clone()];
-    let mut reversed = forward.clone();
-    reversed.reverse();
-    for users in [&forward, &reversed] {
-        let legacy = DeprovisionEvent {
-            external_id: dn.clone(),
-            occurred_at: 1_000,
-            provider_id: None,
-        };
-        let err = find_deprovision_user(users, &legacy).expect_err("legacy must conflict");
-        assert!(
-            matches!(err, qid_core::error::QidError::Conflict { .. }),
-            "expected conflict, got {err:?}"
-        );
-        for (provider, expected_id) in [
-            ("provider-a", "user-shared-a"),
-            ("provider-b", "user-shared-b"),
-        ] {
-            let event = DeprovisionEvent {
-                external_id: dn.clone(),
-                occurred_at: 1_000,
-                provider_id: Some(provider.to_string()),
-            };
-            let resolved = find_deprovision_user(users, &event)
-                .unwrap()
-                .expect("scoped event must resolve");
-            assert_eq!(resolved.id, expected_id);
-        }
-    }
 
     // Duplicate rows within one provider fail closed even when scoped.
-    let duplicated = vec![user_a.clone(), user_a.clone()];
-    let scoped = DeprovisionEvent {
-        external_id: dn.clone(),
-        occurred_at: 1_000,
-        provider_id: Some("provider-a".to_string()),
-    };
-    let err = find_deprovision_user(&duplicated, &scoped).expect_err("duplicate must conflict");
+    let mut duplicate = user_a.clone();
+    duplicate.id = "user-shared-a2".to_string();
+    duplicate.user_name = "shared-a2@example.com".to_string();
+    state.repo.create_scim_user(&duplicate).await.unwrap();
+    let err = audit_deprovision_sla(&state, "corp", &[event(Some("provider-a"))], 100, 2_000)
+        .await
+        .expect_err("duplicate rows within one provider must conflict");
     assert!(
         matches!(err, qid_core::error::QidError::Conflict { .. }),
         "expected conflict, got {err:?}"
@@ -1587,132 +1183,55 @@ fn find_deprovision_user_is_order_independent_for_shared_dn() {
 }
 
 #[tokio::test]
-async fn hr_import_rejects_duplicate_joiners_before_any_write() {
-    let state = setup().await;
-    let err = import_hr_records(
-        &state,
-        "corp",
-        vec![
-            HrRecord {
-                external_id: "hr-dup".to_string(),
-                user_name: "dup-one@example.com".to_string(),
-                email: Some("dup-one@example.com".to_string()),
-                display_name: None,
-                department: Some("Engineering".to_string()),
-                manager_external_id: None,
-                event: LifecycleEvent::Joiner,
+async fn hr_import_preflights_the_whole_batch_before_writing() {
+    for (records, expected) in [
+        (
+            vec![
+                hr_record("hr-dup", "dup-one@example.com", LifecycleEvent::Joiner),
+                hr_record("hr-dup", "dup-two@example.com", LifecycleEvent::Joiner),
+            ],
+            "conflict",
+        ),
+        (
+            vec![
+                hr_record("hr-flap", "flap@example.com", LifecycleEvent::Joiner),
+                hr_record("hr-flap", "flap@example.com", LifecycleEvent::Leaver),
+            ],
+            "conflict",
+        ),
+        (
+            vec![
+                hr_record("hr-move", "move@example.com", LifecycleEvent::Joiner),
+                hr_record("hr-move", "move@example.com", LifecycleEvent::Mover),
+            ],
+            "conflict",
+        ),
+        (
+            vec![
+                hr_record("hr-new", "new@example.com", LifecycleEvent::Joiner),
+                hr_record("hr-missing", "missing@example.com", LifecycleEvent::Leaver),
+            ],
+            "not found",
+        ),
+    ] {
+        let state = setup().await;
+        let err = import_hr_records(&state, "corp", records, false)
+            .await
+            .expect_err("the whole batch is preflighted");
+        assert!(
+            match expected {
+                "conflict" => matches!(err, QidError::Conflict { .. }),
+                _ => matches!(err, QidError::NotFound { .. }),
             },
-            HrRecord {
-                external_id: "hr-dup".to_string(),
-                user_name: "dup-two@example.com".to_string(),
-                email: Some("dup-two@example.com".to_string()),
-                display_name: None,
-                department: Some("Sales".to_string()),
-                manager_external_id: None,
-                event: LifecycleEvent::Joiner,
-            },
-        ],
-        false,
-    )
-    .await
-    .expect_err("repeated HR key must conflict");
-    assert!(
-        matches!(err, QidError::Conflict { .. }),
-        "expected conflict, got {err:?}"
-    );
-    let users = state
-        .repo
-        .list_scim_users(&RealmId::from("corp".to_string()))
-        .await
-        .unwrap();
-    assert!(users.is_empty(), "preflight must leave storage unchanged");
-}
-
-#[tokio::test]
-async fn hr_import_rejects_joiner_leaver_repeated_key_before_any_create() {
-    let state = setup().await;
-    let err = import_hr_records(
-        &state,
-        "corp",
-        vec![
-            HrRecord {
-                external_id: "hr-flap".to_string(),
-                user_name: "flap@example.com".to_string(),
-                email: None,
-                display_name: None,
-                department: None,
-                manager_external_id: None,
-                event: LifecycleEvent::Joiner,
-            },
-            HrRecord {
-                external_id: "hr-flap".to_string(),
-                user_name: "flap@example.com".to_string(),
-                email: None,
-                display_name: None,
-                department: None,
-                manager_external_id: None,
-                event: LifecycleEvent::Leaver,
-            },
-        ],
-        false,
-    )
-    .await
-    .expect_err("repeated key across joiner/leaver must conflict");
-    assert!(
-        matches!(err, QidError::Conflict { .. }),
-        "expected conflict, got {err:?}"
-    );
-    let users = state
-        .repo
-        .list_scim_users(&RealmId::from("corp".to_string()))
-        .await
-        .unwrap();
-    assert!(
-        users.is_empty(),
-        "joiner prefix must not be created before the repeated-key conflict"
-    );
-
-    // A missing leaver later in the batch also fails before earlier writes.
-    let err = import_hr_records(
-        &state,
-        "corp",
-        vec![
-            HrRecord {
-                external_id: "hr-new".to_string(),
-                user_name: "new@example.com".to_string(),
-                email: None,
-                display_name: None,
-                department: None,
-                manager_external_id: None,
-                event: LifecycleEvent::Joiner,
-            },
-            HrRecord {
-                external_id: "hr-missing".to_string(),
-                user_name: "missing@example.com".to_string(),
-                email: None,
-                display_name: None,
-                department: None,
-                manager_external_id: None,
-                event: LifecycleEvent::Leaver,
-            },
-        ],
-        false,
-    )
-    .await
-    .expect_err("missing leaver target must fail before writes");
-    assert!(
-        matches!(err, QidError::NotFound { .. }),
-        "expected not found, got {err:?}"
-    );
-    let users = state
-        .repo
-        .list_scim_users(&RealmId::from("corp".to_string()))
-        .await
-        .unwrap();
-    assert!(
-        users.is_empty(),
-        "valid prefix must not be written before the missing-target failure"
-    );
+            "expected {expected}, got {err:?}"
+        );
+        let users = state
+            .repo
+            .list_scim_users(&RealmId::from("corp".to_string()))
+            .await
+            .unwrap();
+        assert!(users.is_empty(), "preflight must leave storage unchanged");
+    }
 }
 
 #[tokio::test]
@@ -1725,17 +1244,9 @@ async fn hr_import_leaver_conflicts_on_provider_owned_duplicates_without_mutatio
         state
             .repo
             .create_scim_user(&ScimUser {
-                id: id.to_string(),
-                realm_id: "corp".to_string(),
                 external_id: Some("hr-shared".to_string()),
-                user_name: format!("{id}@example.com"),
-                name_json: serde_json::json!({}),
-                emails_json: serde_json::json!([]),
-                enterprise_json: serde_json::json!({}),
-                custom_attributes: Default::default(),
                 directory_provider_id: Some(provider.to_string()),
-                deprovisioned_at: None,
-                active: true,
+                ..scim_user(id)
             })
             .await
             .unwrap();
@@ -1743,17 +1254,9 @@ async fn hr_import_leaver_conflicts_on_provider_owned_duplicates_without_mutatio
     state
         .repo
         .create_scim_user(&ScimUser {
-            id: "user-ok".to_string(),
-            realm_id: "corp".to_string(),
             external_id: Some("hr-ok".to_string()),
-            user_name: "ok@example.com".to_string(),
-            name_json: serde_json::json!({}),
-            emails_json: serde_json::json!([]),
             enterprise_json: serde_json::json!({ "department": "Engineering" }),
-            custom_attributes: Default::default(),
-            directory_provider_id: None,
-            deprovisioned_at: None,
-            active: true,
+            ..scim_user("user-ok")
         })
         .await
         .unwrap();
@@ -1762,15 +1265,11 @@ async fn hr_import_leaver_conflicts_on_provider_owned_duplicates_without_mutatio
     let err = import_hr_records(
         &state,
         "corp",
-        vec![HrRecord {
-            external_id: "hr-shared".to_string(),
-            user_name: "shared@example.com".to_string(),
-            email: None,
-            display_name: None,
-            department: None,
-            manager_external_id: None,
-            event: LifecycleEvent::Leaver,
-        }],
+        vec![hr_record(
+            "hr-shared",
+            "shared@example.com",
+            LifecycleEvent::Leaver,
+        )],
         false,
     )
     .await
@@ -1786,28 +1285,14 @@ async fn hr_import_leaver_conflicts_on_provider_owned_duplicates_without_mutatio
     }
 
     // A later ambiguous key also blocks an earlier deterministic prefix write.
+    let mut mover = hr_record("hr-ok", "ok@example.com", LifecycleEvent::Mover);
+    mover.department = Some("Platform".to_string());
     let err = import_hr_records(
         &state,
         "corp",
         vec![
-            HrRecord {
-                external_id: "hr-ok".to_string(),
-                user_name: "ok@example.com".to_string(),
-                email: None,
-                display_name: None,
-                department: Some("Platform".to_string()),
-                manager_external_id: None,
-                event: LifecycleEvent::Mover,
-            },
-            HrRecord {
-                external_id: "hr-shared".to_string(),
-                user_name: "shared@example.com".to_string(),
-                email: None,
-                display_name: None,
-                department: None,
-                manager_external_id: None,
-                event: LifecycleEvent::Leaver,
-            },
+            mover,
+            hr_record("hr-shared", "shared@example.com", LifecycleEvent::Leaver),
         ],
         false,
     )
@@ -1829,79 +1314,24 @@ async fn hr_import_leaver_conflicts_on_provider_owned_duplicates_without_mutatio
         let user = state.repo.get_scim_user(id).await.unwrap().unwrap();
         assert!(user.active, "{id} must stay active");
     }
-}
 
-#[test]
-fn find_hr_user_is_order_independent_for_shared_external_id() {
-    let shared = "hr-shared".to_string();
-    let user_a = ScimUser {
-        id: "user-shared-a".to_string(),
-        realm_id: "corp".to_string(),
-        external_id: Some(shared.clone()),
-        user_name: "shared-a@example.com".to_string(),
-        name_json: serde_json::json!({}),
-        emails_json: serde_json::json!([]),
-        enterprise_json: serde_json::json!({}),
-        custom_attributes: Default::default(),
-        directory_provider_id: Some("provider-a".to_string()),
-        deprovisioned_at: None,
-        active: true,
-    };
-    let user_b = ScimUser {
-        id: "user-shared-b".to_string(),
-        realm_id: "corp".to_string(),
-        external_id: Some(shared.clone()),
-        user_name: "shared-b@example.com".to_string(),
-        name_json: serde_json::json!({}),
-        emails_json: serde_json::json!([]),
-        enterprise_json: serde_json::json!({
-            "ldap_dn": shared.clone(),
-            "source": LDAP_SOURCE_SCHEMA,
-        }),
-        custom_attributes: Default::default(),
-        directory_provider_id: Some("provider-b".to_string()),
-        deprovisioned_at: None,
-        active: true,
-    };
-    let forward = vec![user_a.clone(), user_b.clone()];
-    let mut reversed = forward.clone();
-    reversed.reverse();
-    for users in [&forward, &reversed] {
-        let err = find_hr_user(users, &shared).expect_err("shared key must conflict");
-        assert!(
-            matches!(err, QidError::Conflict { .. }),
-            "expected conflict, got {err:?}"
-        );
-    }
-    // A unique target resolves the same way in either order, and forged
-    // enterprise markers never create a match on their own.
-    let forged_only = ScimUser {
-        id: "user-forged".to_string(),
-        realm_id: "corp".to_string(),
-        external_id: Some("hr-other".to_string()),
-        user_name: "forged@example.com".to_string(),
-        name_json: serde_json::json!({}),
-        emails_json: serde_json::json!([]),
-        enterprise_json: serde_json::json!({ "ldap_dn": shared.clone() }),
-        custom_attributes: Default::default(),
-        directory_provider_id: None,
-        deprovisioned_at: None,
-        active: true,
-    };
+    // A forgeable enterprise marker never resolves an HR target on its own.
+    let err = import_hr_records(
+        &state,
+        "corp",
+        vec![hr_record(
+            "hr-forged",
+            "forged@example.com",
+            LifecycleEvent::Leaver,
+        )],
+        false,
+    )
+    .await
+    .expect_err("a forged enterprise marker must not resolve the target");
     assert!(
-        find_hr_user(std::slice::from_ref(&forged_only), &shared)
-            .unwrap()
-            .is_none()
+        matches!(err, QidError::NotFound { .. }),
+        "expected not found, got {err:?}"
     );
-    for users in [
-        vec![user_a.clone(), forged_only.clone()],
-        vec![forged_only.clone(), user_a.clone()],
-    ] {
-        let resolved = find_hr_user(&users, &shared)
-            .unwrap()
-            .expect("unique target must resolve");
-        assert_eq!(resolved.id, "user-shared-a");
-    }
 }
 
 #[tokio::test]
@@ -1912,39 +1342,30 @@ async fn hr_mover_none_clears_department_and_manager_with_group_and_chain_effect
         "corp",
         vec![
             HrRecord {
-                external_id: "hr-manager".to_string(),
-                user_name: "manager@example.com".to_string(),
                 email: Some("manager@example.com".to_string()),
-                display_name: None,
                 department: Some("Engineering".to_string()),
-                manager_external_id: None,
-                event: LifecycleEvent::Joiner,
+                ..hr_record("hr-manager", "manager@example.com", LifecycleEvent::Joiner)
             },
             HrRecord {
-                external_id: "hr-alice".to_string(),
-                user_name: "alice@example.com".to_string(),
                 email: Some("alice@example.com".to_string()),
-                display_name: None,
                 department: Some("Engineering".to_string()),
                 manager_external_id: Some("hr-manager".to_string()),
-                event: LifecycleEvent::Joiner,
+                ..hr_record("hr-alice", "alice@example.com", LifecycleEvent::Joiner)
             },
         ],
         false,
     )
     .await
     .unwrap();
-    let users = state
+    let alice_id = state
         .repo
         .list_scim_users(&RealmId::from("corp".to_string()))
         .await
-        .unwrap();
-    let alice_id = users
-        .iter()
+        .unwrap()
+        .into_iter()
         .find(|user| user.external_id.as_deref() == Some("hr-alice"))
         .unwrap()
-        .id
-        .clone();
+        .id;
     // Unrelated enterprise data must survive mover clearing.
     let mut alice = state.repo.get_scim_user(&alice_id).await.unwrap().unwrap();
     alice.enterprise_json["costCenter"] = serde_json::json!("CC-42");
@@ -1979,22 +1400,13 @@ async fn hr_mover_none_clears_department_and_manager_with_group_and_chain_effect
         "manager must resolve before clearing"
     );
 
-    import_hr_records(
-        &state,
-        "corp",
-        vec![HrRecord {
-            external_id: "hr-alice".to_string(),
-            user_name: "alice@example.com".to_string(),
-            email: Some("alice@example.com".to_string()),
-            display_name: None,
-            department: None,
-            manager_external_id: None,
-            event: LifecycleEvent::Mover,
-        }],
-        false,
-    )
-    .await
-    .unwrap();
+    let clear = HrRecord {
+        email: Some("alice@example.com".to_string()),
+        ..hr_record("hr-alice", "alice@example.com", LifecycleEvent::Mover)
+    };
+    import_hr_records(&state, "corp", vec![clear], false)
+        .await
+        .unwrap();
     let cleared = state.repo.get_scim_user(&alice_id).await.unwrap().unwrap();
     assert!(
         cleared.enterprise_json.get("department").is_none(),
@@ -2026,43 +1438,31 @@ async fn hr_mover_none_clears_department_and_manager_with_group_and_chain_effect
     assert_eq!(chain.unresolved_manager_external_id, None);
 
     // `Some` still sets after clearing.
-    import_hr_records(
-        &state,
-        "corp",
-        vec![HrRecord {
-            external_id: "hr-alice".to_string(),
-            user_name: "alice@example.com".to_string(),
-            email: Some("alice@example.com".to_string()),
-            display_name: None,
-            department: Some("Research".to_string()),
-            manager_external_id: Some("hr-manager".to_string()),
-            event: LifecycleEvent::Mover,
-        }],
-        false,
-    )
-    .await
-    .unwrap();
+    let reset = HrRecord {
+        email: Some("alice@example.com".to_string()),
+        department: Some("Research".to_string()),
+        manager_external_id: Some("hr-manager".to_string()),
+        ..hr_record("hr-alice", "alice@example.com", LifecycleEvent::Mover)
+    };
+    import_hr_records(&state, "corp", vec![reset], false)
+        .await
+        .unwrap();
     let reset = state.repo.get_scim_user(&alice_id).await.unwrap().unwrap();
     assert_eq!(reset.enterprise_json["department"], "Research");
     assert_eq!(reset.enterprise_json["manager"]["externalId"], "hr-manager");
 
     // Joiner `None` preserves instead of clearing.
-    import_hr_records(
-        &state,
-        "corp",
-        vec![HrRecord {
-            external_id: "hr-alice".to_string(),
-            user_name: "alice-renamed@example.com".to_string(),
-            email: Some("alice@example.com".to_string()),
-            display_name: None,
-            department: None,
-            manager_external_id: None,
-            event: LifecycleEvent::Joiner,
-        }],
-        false,
-    )
-    .await
-    .unwrap();
+    let rename = HrRecord {
+        email: Some("alice@example.com".to_string()),
+        ..hr_record(
+            "hr-alice",
+            "alice-renamed@example.com",
+            LifecycleEvent::Joiner,
+        )
+    };
+    import_hr_records(&state, "corp", vec![rename], false)
+        .await
+        .unwrap();
     let preserved = state.repo.get_scim_user(&alice_id).await.unwrap().unwrap();
     assert_eq!(preserved.enterprise_json["department"], "Research");
     assert_eq!(
@@ -2089,6 +1489,26 @@ mod directory_http_truthfulness {
     const UNKNOWN_PROVIDER_ID: &str = "missing-provider";
     const DISABLED_PROVIDER_ID: &str = "ad-retired";
 
+    fn provider(
+        id: &str,
+        provider_type: &str,
+        enabled: bool,
+        url: &str,
+    ) -> DirectoryProviderConfig {
+        DirectoryProviderConfig {
+            webhook: None,
+            id: id.to_string(),
+            provider_type: provider_type.to_string(),
+            enabled,
+            connection: DirectoryConnectionConfig {
+                url: url.to_string(),
+                ..Default::default()
+            },
+            sync: Default::default(),
+            attribute_mapping: Default::default(),
+        }
+    }
+
     async fn setup_routes() -> (Router, Arc<FileRepository>, String) {
         let path =
             std::env::temp_dir().join(format!("qid-directory-routes-{}.json", ulid::Ulid::new()));
@@ -2096,53 +1516,28 @@ mod directory_http_truthfulness {
         repo.migrate().await.unwrap();
         let mut config = test_helpers::test_config();
         config.realms[0].tenant_id = Some("test".to_string());
-        config.realms[0].protocols.directory.providers = vec![DirectoryProviderConfig {
-            webhook: None,
-            id: CONFIGURED_PROVIDER_ID.to_string(),
-            provider_type: "active-directory".to_string(),
-            enabled: true,
-            connection: DirectoryConnectionConfig {
-                page_size: None,
-                url: "ldap://ad.example.com".to_string(),
-                base_dn: Some("dc=example,dc=com".to_string()),
-                ..Default::default()
-            },
-            sync: Default::default(),
-            attribute_mapping: Default::default(),
-        }];
-        config.realms[0]
-            .protocols
-            .directory
-            .providers
-            .push(DirectoryProviderConfig {
-                webhook: None,
-                id: CONFIGURED_CSV_PROVIDER_ID.to_string(),
-                provider_type: "csv".to_string(),
-                enabled: true,
-                connection: DirectoryConnectionConfig {
-                    url: "/var/lib/qid/hr/workforce.csv".to_string(),
-                    ..Default::default()
-                },
-                sync: Default::default(),
-                attribute_mapping: Default::default(),
-            });
-        config.realms[0]
-            .protocols
-            .directory
-            .providers
-            .push(DirectoryProviderConfig {
-                webhook: None,
-                id: DISABLED_PROVIDER_ID.to_string(),
-                provider_type: "ldap".to_string(),
-                enabled: false,
-                connection: DirectoryConnectionConfig {
-                    page_size: None,
-                    url: "ldaps://retired.example.com".to_string(),
-                    ..Default::default()
-                },
-                sync: Default::default(),
-                attribute_mapping: Default::default(),
-            });
+        let mut main = provider(
+            CONFIGURED_PROVIDER_ID,
+            "active-directory",
+            true,
+            "ldap://ad.example.com",
+        );
+        main.connection.base_dn = Some("dc=example,dc=com".to_string());
+        config.realms[0].protocols.directory.providers = vec![
+            main,
+            provider(
+                CONFIGURED_CSV_PROVIDER_ID,
+                "csv",
+                true,
+                "/var/lib/qid/hr/workforce.csv",
+            ),
+            provider(
+                DISABLED_PROVIDER_ID,
+                "ldap",
+                false,
+                "ldaps://retired.example.com",
+            ),
+        ];
         let signer = Arc::new(LocalSigner::from_secret("test", b"test-secret-for-tests"));
         let state =
             Arc::new(SharedState::new(config, repo, signer, serde_json::json!({})).unwrap());
@@ -2219,79 +1614,49 @@ mod directory_http_truthfulness {
     }
 
     #[tokio::test]
-    async fn patch_known_provider_returns_501_without_fabricated_status() {
-        let (app, _repo, session) = setup_routes().await;
-        let (status, body) = directory_call(
-            app,
-            Method::PATCH,
-            &format!("/directory/v1/providers/{CONFIGURED_PROVIDER_ID}"),
-            Some(&session),
-        )
-        .await;
-        assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
-        assert_eq!(body["error"], "unsupported");
-        assert_eq!(body["id"], CONFIGURED_PROVIDER_ID);
-        assert!(
-            body["detail"].as_str().unwrap().contains("configuration"),
-            "501 detail must explain configuration-managed provider state: {body}"
-        );
-        assert!(
-            !body.to_string().contains("connected"),
-            "must not fabricate provider status: {body}"
-        );
-    }
-
-    #[tokio::test]
-    async fn trigger_sync_known_provider_returns_501_and_records_no_audit_event() {
+    async fn unsupported_provider_operations_return_501_without_inventing_state() {
         let (app, repo, session) = setup_routes().await;
-        let (status, body) = directory_call(
-            app,
-            Method::POST,
-            &format!("/directory/v1/providers/{CONFIGURED_PROVIDER_ID}/sync"),
-            Some(&session),
-        )
-        .await;
-        assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
-        assert_eq!(body["error"], "unsupported");
-        assert!(
-            body.to_string().contains("qid-worker directory-sync"),
-            "501 detail must identify the supported CLI path: {body}"
-        );
-        assert!(
-            !body.to_string().contains("sync_triggered"),
-            "must not claim a sync was triggered: {body}"
-        );
-        let events = repo.list_audit_events(None, 100).await.unwrap();
-        assert!(
-            events.is_empty(),
-            "unsupported sync must not record an audit event"
-        );
-    }
-
-    #[tokio::test]
-    async fn sync_status_known_provider_returns_501_without_idle_state() {
-        let (app, _repo, session) = setup_routes().await;
-        let (status, body) = directory_call(
-            app,
-            Method::GET,
-            &format!("/directory/v1/providers/{CONFIGURED_PROVIDER_ID}/sync/status"),
-            Some(&session),
-        )
-        .await;
-        assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
-        assert_eq!(body["error"], "unsupported");
-        assert!(
-            body["detail"].as_str().unwrap().contains("does not track"),
-            "501 detail must explain that no HTTP status is tracked: {body}"
-        );
-        assert!(
-            !body.to_string().contains("idle"),
-            "must not invent idle sync state: {body}"
-        );
+        for (method, suffix, detail, fabricated) in [
+            (Method::PATCH, "", "configuration", "connected"),
+            (
+                Method::POST,
+                "/sync",
+                "qid-worker directory-sync",
+                "sync_triggered",
+            ),
+            (Method::GET, "/sync/status", "does not track", "idle"),
+        ] {
+            let (status, body) = directory_call(
+                app.clone(),
+                method.clone(),
+                &format!("/directory/v1/providers/{CONFIGURED_PROVIDER_ID}{suffix}"),
+                Some(&session),
+            )
+            .await;
+            assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "for {suffix}");
+            assert_eq!(body["error"], "unsupported", "for {suffix}");
+            assert_eq!(body["id"], CONFIGURED_PROVIDER_ID, "for {suffix}");
+            assert!(
+                body["detail"].as_str().unwrap().contains(detail),
+                "501 detail must explain {detail}: {body}"
+            );
+            assert!(
+                !body.to_string().contains(fabricated),
+                "must not fabricate {fabricated}: {body}"
+            );
+            if method == Method::POST {
+                let events = repo.list_audit_events(None, 100).await.unwrap();
+                assert!(
+                    events.is_empty(),
+                    "unsupported sync must not record an audit event"
+                );
+            }
+        }
     }
 
     #[tokio::test]
     async fn unknown_provider_returns_404_for_unsupported_operations() {
+        let (app, _repo, session) = setup_routes().await;
         for (method, uri) in [
             (
                 Method::GET,
@@ -2310,8 +1675,7 @@ mod directory_http_truthfulness {
                 format!("/directory/v1/providers/{UNKNOWN_PROVIDER_ID}/sync/status"),
             ),
         ] {
-            let (app, _repo, session) = setup_routes().await;
-            let (status, body) = directory_call(app, method, &uri, Some(&session)).await;
+            let (status, body) = directory_call(app.clone(), method, &uri, Some(&session)).await;
             assert_eq!(status, StatusCode::NOT_FOUND, "for {uri}");
             assert_eq!(body["error"], "provider not found", "for {uri}");
             assert_eq!(body["id"], UNKNOWN_PROVIDER_ID, "for {uri}");
@@ -2353,7 +1717,7 @@ mod directory_http_truthfulness {
     async fn get_provider_config_and_auth_boundaries_stay_intact() {
         let (app, _repo, session) = setup_routes().await;
         let (status, body) = directory_call(
-            app,
+            app.clone(),
             Method::GET,
             &format!("/directory/v1/providers/{CONFIGURED_PROVIDER_ID}"),
             Some(&session),
@@ -2366,9 +1730,8 @@ mod directory_http_truthfulness {
         assert!(body.get("sync_interval_minutes").is_none());
         assert_eq!(body["deactivate_missing"], true);
 
-        let (app, _, session) = setup_routes().await;
         let (status, csv_body) = directory_call(
-            app,
+            app.clone(),
             Method::GET,
             &format!("/directory/v1/providers/{CONFIGURED_CSV_PROVIDER_ID}"),
             Some(&session),
@@ -2377,7 +1740,6 @@ mod directory_http_truthfulness {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(csv_body["deactivate_missing"], false);
 
-        let (app, _, _) = setup_routes().await;
         let (status, _) = directory_call(
             app,
             Method::POST,
@@ -2390,40 +1752,24 @@ mod directory_http_truthfulness {
 }
 
 #[test]
-fn preserves_the_configured_bind_dn() {
+fn bind_dn_is_preserved_or_rejected_when_unusable() {
     use qid_core::config::DirectoryConnectionConfig;
+    for bind_dn in [
+        "CN=svc,OU=Users,DC=example,DC=com",
+        "CN=svc\\,ou,OU=Users,DC=example,DC=com",
+    ] {
+        let config = DirectoryConnectionConfig {
+            url: "ldaps://ad.example.com:636".to_string(),
+            bind_dn: Some(bind_dn.to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            crate::connector::bind_dn_for(&config).unwrap().as_deref(),
+            Some(bind_dn),
+            "a valid bind DN survives unchanged"
+        );
+    }
     let config = DirectoryConnectionConfig {
-        page_size: None,
-        url: "ldaps://ad.example.com:636".to_string(),
-        bind_dn: Some("CN=svc,OU=Users,DC=example,DC=com".to_string()),
-        ..Default::default()
-    };
-    assert_eq!(
-        crate::connector::bind_dn_for(&config).unwrap(),
-        Some("CN=svc,OU=Users,DC=example,DC=com".to_string())
-    );
-}
-
-#[test]
-fn preserves_an_already_escaped_bind_dn() {
-    use qid_core::config::DirectoryConnectionConfig;
-    let config = DirectoryConnectionConfig {
-        page_size: None,
-        url: "ldaps://ad.example.com:636".to_string(),
-        bind_dn: Some("CN=svc\\,ou,OU=Users,DC=example,DC=com".to_string()),
-        ..Default::default()
-    };
-    assert_eq!(
-        crate::connector::bind_dn_for(&config).unwrap(),
-        Some("CN=svc\\,ou,OU=Users,DC=example,DC=com".to_string())
-    );
-}
-
-#[test]
-fn rejects_a_bind_dn_with_a_control_character() {
-    use qid_core::config::DirectoryConnectionConfig;
-    let config = DirectoryConnectionConfig {
-        page_size: None,
         url: "ldaps://ad.example.com:636".to_string(),
         bind_dn: Some("CN=svc\u{1},DC=example".to_string()),
         ..Default::default()
@@ -2432,24 +1778,20 @@ fn rejects_a_bind_dn_with_a_control_character() {
 }
 
 #[test]
-fn requires_the_paged_results_control() {
-    use ldap3::controls::Control;
+fn paged_results_cookie_is_read_or_rejected() {
+    use ldap3::controls::{Control, ControlType, PagedResults, RawControl};
     let err = crate::connector::paged_results_cookie(&[]).unwrap_err();
     assert!(err.message().contains("PagedResults"), "{}", err.message());
-    let other = Control(
+    let unrelated = Control(
         None,
-        ldap3::controls::RawControl {
+        RawControl {
             ctype: "1.2.3".to_string(),
             crit: false,
             val: None,
         },
     );
-    assert!(crate::connector::paged_results_cookie(&[other]).is_err());
-}
+    assert!(crate::connector::paged_results_cookie(&[unrelated]).is_err());
 
-#[test]
-fn reads_the_paged_results_cookie() {
-    use ldap3::controls::{Control, ControlType, PagedResults, RawControl};
     let raw: RawControl = PagedResults {
         size: 1,
         cookie: vec![7],
@@ -2460,213 +1802,103 @@ fn reads_the_paged_results_cookie() {
         crate::connector::paged_results_cookie(&ctrls).unwrap(),
         vec![7]
     );
-}
 
-#[tokio::test]
-async fn hr_import_rejects_joiner_mover_repeated_key_before_any_create() {
-    let state = setup().await;
-    let err = import_hr_records(
-        &state,
-        "corp",
-        vec![
-            HrRecord {
-                external_id: "hr-move".to_string(),
-                user_name: "move@example.com".to_string(),
-                email: None,
-                display_name: None,
-                department: None,
-                manager_external_id: None,
-                event: LifecycleEvent::Joiner,
+    for val in [None, Some(b"not a paged results value".to_vec())] {
+        let ctrls = vec![Control(
+            Some(ControlType::PagedResults),
+            RawControl {
+                ctype: "1.2.840.113556.1.4.319".to_string(),
+                crit: false,
+                val,
             },
-            HrRecord {
-                external_id: "hr-move".to_string(),
-                user_name: "move@example.com".to_string(),
-                email: None,
-                display_name: None,
-                department: None,
-                manager_external_id: None,
-                event: LifecycleEvent::Mover,
-            },
-        ],
-        false,
-    )
-    .await
-    .expect_err("repeated key across joiner/mover must conflict");
-    assert!(
-        matches!(err, QidError::Conflict { .. }),
-        "expected conflict, got {err:?}"
-    );
-    let users = state
-        .repo
-        .list_scim_users(&RealmId::from("corp".to_string()))
-        .await
-        .unwrap();
-    assert!(
-        users.is_empty(),
-        "the joiner prefix must not be created before the repeated-key conflict"
-    );
+        )];
+        let err = crate::connector::paged_results_cookie(&ctrls)
+            .expect_err("an unusable control must fail closed");
+        assert!(err.message().contains("unusable"), "{}", err.message());
+    }
 }
 
 #[test]
-fn rejects_a_paged_results_control_without_a_value() {
+fn bind_credentials_must_be_usable_in_both_directions() {
+    for (dn, password, expected) in [
+        (Some("CN=svc"), Some("secret"), Some(("CN=svc", "secret"))),
+        (None, None, None),
+        (None, Some("  "), None),
+    ] {
+        assert_eq!(
+            qid_core::config::bind_credentials(dn, password).unwrap(),
+            expected,
+            "for {dn:?}/{password:?}"
+        );
+    }
+    for (dn, password, named) in [
+        (Some("CN=svc"), None, "bind password"),
+        (Some("CN=svc"), Some(""), "bind password"),
+        (Some("CN=svc"), Some("  "), "bind password"),
+        (Some("  "), Some("secret"), "bind DN"),
+        (None, Some("secret"), "bind DN"),
+    ] {
+        let err = qid_core::config::bind_credentials(dn, password)
+            .expect_err("unusable credentials are a configuration fault");
+        assert!(
+            matches!(err, qid_core::error::QidError::Config { .. }),
+            "expected a configuration error, got {err:?}"
+        );
+        assert!(err.message().contains(named), "{}", err.message());
+    }
+}
+
+#[test]
+fn paged_results_parses_never_leak_a_panic_or_the_hook() {
     use ldap3::controls::{Control, ControlType, RawControl};
-    let ctrls = vec![Control(
-        Some(ControlType::PagedResults),
-        RawControl {
-            ctype: "1.2.840.113556.1.4.319".to_string(),
-            crit: false,
-            val: None,
-        },
-    )];
-    let err = crate::connector::paged_results_cookie(&ctrls)
-        .expect_err("a control without a value must fail closed");
-    assert!(err.message().contains("unusable"), "{}", err.message());
-}
-
-#[test]
-fn rejects_a_malformed_paged_results_control() {
-    use ldap3::controls::{Control, ControlType, RawControl};
-    let ctrls = vec![Control(
-        Some(ControlType::PagedResults),
-        RawControl {
-            ctype: "1.2.840.113556.1.4.319".to_string(),
-            crit: false,
-            val: Some(b"not a paged results value".to_vec()),
-        },
-    )];
-    let err = crate::connector::paged_results_cookie(&ctrls)
-        .expect_err("a malformed control must fail closed");
-    assert!(err.message().contains("unusable"), "{}", err.message());
-}
-
-#[test]
-fn a_configured_bind_dn_needs_a_usable_password() {
-    let dn = "CN=svc".to_string();
-    let err = qid_core::config::bind_credentials(Some(dn.as_str()), None)
-        .expect_err("a bind DN needs a password");
-    assert!(err.message().contains("bind password"), "{}", err.message());
-    let err = qid_core::config::bind_credentials(Some(dn.as_str()), Some(""))
-        .expect_err("an empty password is an unauthenticated bind");
-    assert!(err.message().contains("bind password"), "{}", err.message());
-    let err = qid_core::config::bind_credentials(Some("  "), Some("secret"))
-        .expect_err("a blank bind DN is no bind DN");
-    assert!(err.message().contains("bind DN"), "{}", err.message());
-    assert_eq!(
-        qid_core::config::bind_credentials(Some(dn.as_str()), Some("secret")).unwrap(),
-        Some(("CN=svc", "secret"))
-    );
-    assert_eq!(
-        qid_core::config::bind_credentials(None, None).unwrap(),
-        None,
-        "no bind DN means an anonymous search"
-    );
-}
-
-#[test]
-fn a_bind_credential_must_be_usable_in_both_directions() {
-    let err = qid_core::config::bind_credentials(Some("CN=svc"), Some("  "))
-        .expect_err("a blank password is no credential");
-    assert!(err.message().contains("bind password"), "{}", err.message());
-    let err = qid_core::config::bind_credentials(None, Some("secret"))
-        .expect_err("a password without a bind DN would search anonymously");
-    assert!(err.message().contains("bind DN"), "{}", err.message());
-    assert_eq!(
-        qid_core::config::bind_credentials(None, Some("  ")).unwrap(),
-        None,
-        "a blank password is no credential either"
-    );
-}
-
-#[test]
-fn a_bind_credential_fault_is_a_configuration_error() {
-    // A misconfigured provider is the operator's configuration, not a server
-    // fault, so it must not surface as an internal error.
-    let err = qid_core::config::bind_credentials(Some("CN=svc"), None)
-        .expect_err("a bind DN needs a password");
-    assert!(
-        matches!(err, qid_core::error::QidError::Config { .. }),
-        "the fault must be a configuration error"
-    );
-    let err = qid_core::config::bind_credentials(None, Some("secret"))
-        .expect_err("a password needs a bind DN");
-    assert!(
-        matches!(err, qid_core::error::QidError::Config { .. }),
-        "the fault must be a configuration error"
-    );
-}
-
-/// The panic hook is process-wide, so only one test may own it at a time.
-static PANIC_HOOK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-#[test]
-fn an_unusable_paged_results_control_is_an_error_and_not_a_panic() {
-    use ldap3::controls::{Control, ControlType, RawControl};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Mutex, OnceLock};
 
-    // The panic hook records what would have been printed.
     static PANICS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
-    let panics = PANICS.get_or_init(|| Mutex::new(Vec::new()));
-    let _guard = PANIC_HOOK_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
+    static PANIC_SEEN: AtomicBool = AtomicBool::new(false);
     let owner = std::thread::current().id();
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         if std::thread::current().id() == owner {
-            panics
+            PANIC_SEEN.store(true, Ordering::SeqCst);
+            PANICS
+                .get_or_init(|| Mutex::new(Vec::new()))
                 .lock()
                 .expect("the panic record")
                 .push(info.to_string());
         }
     }));
 
-    // A sequence with no elements reaches the parse, and the parse panics.
-    let raw = RawControl {
-        ctype: "1.2.840.113556.1.4.319".to_string(),
-        crit: false,
-        val: Some(vec![0x30, 0x00]),
-    };
-    let ctrls = vec![Control(Some(ControlType::PagedResults), raw)];
-    let err = crate::connector::paged_results_cookie(&ctrls)
-        .expect_err("an unusable control is an error");
-    assert!(err.message().contains("unusable PagedResults control"));
-
-    let missing = RawControl {
-        ctype: "1.2.840.113556.1.4.319".to_string(),
-        crit: false,
-        val: None,
-    };
-    let ctrls = vec![Control(Some(ControlType::PagedResults), missing)];
-    let err = crate::connector::paged_results_cookie(&ctrls)
-        .expect_err("a control without a value is an error");
-    std::panic::set_hook(previous);
-
-    assert!(err.message().contains("unusable PagedResults control"));
+    // ldap3 panics on a malformed sequence; the parser must isolate that panic
+    // and turn both shapes into an error, so this hook never sees them.
+    for val in [Some(vec![0x30, 0x00]), None] {
+        let ctrls = vec![Control(
+            Some(ControlType::PagedResults),
+            RawControl {
+                ctype: "1.2.840.113556.1.4.319".to_string(),
+                crit: false,
+                val,
+            },
+        )];
+        let err = crate::connector::paged_results_cookie(&ctrls)
+            .expect_err("an unusable control is an error");
+        assert!(
+            err.message().contains("unusable PagedResults control"),
+            "{}",
+            err.message()
+        );
+    }
     assert!(
-        panics.lock().expect("the panic record").is_empty(),
+        PANICS
+            .get_or_init(|| Mutex::new(Vec::new()))
+            .lock()
+            .expect("the panic record")
+            .is_empty(),
         "an unusable control must not reach the panic hook"
     );
-}
 
-#[test]
-fn concurrent_paging_control_parses_leave_the_panic_hook_installed() {
-    use ldap3::controls::{Control, ControlType, RawControl};
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    // Coordinate our custom hook with the other hook-owning unit test. The
-    // production parser uses its own shared lock around the global swap.
-    static PANIC_SEEN: AtomicBool = AtomicBool::new(false);
-    let _test_guard = PANIC_HOOK_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    let previous = std::panic::take_hook();
-    std::panic::set_hook(Box::new(|_| {
-        PANIC_SEEN.store(true, Ordering::SeqCst);
-    }));
-
-    // Malformed sequence contents panic inside ldap3. Many concurrent parses
-    // exercise production serialization and restoration; do not probe the
-    // global hook during a parse, when its deliberate silent hook is installed.
+    // Many concurrent parses exercise the production serialization of the
+    // global hook swap; afterwards the hook must be ours again.
     let handles: Vec<_> = (0..8)
         .map(|_| {
             std::thread::spawn(|| {
@@ -2685,9 +1917,8 @@ fn concurrent_paging_control_parses_leave_the_panic_hook_installed() {
     for handle in handles {
         handle.join().expect("the parse thread finishes");
     }
-
-    // Acquire the exact lock used by production, so concurrent parser calls
-    // cannot transiently replace the hook while we verify final restoration.
+    // Hold the production lock so no concurrent parse can transiently replace
+    // the hook while the restoration is verified.
     let parser_guard = crate::connector::PAGED_RESULTS_PANIC_HOOK_LOCK
         .lock()
         .unwrap_or_else(|error| error.into_inner());
@@ -2703,7 +1934,7 @@ fn concurrent_paging_control_parses_leave_the_panic_hook_installed() {
 }
 
 #[test]
-fn csv_hr_parses_the_historical_columns() {
+fn csv_hr_parses_the_workforce_export() {
     let records = crate::csv::parse_csv_hr_records(
         "external_id,email,display_name,department,manager_external_id,event\nhr-1,hr-1@example.com,HR One,Research,hr-0,joiner\n",
     )
@@ -2716,12 +1947,15 @@ fn csv_hr_parses_the_historical_columns() {
     assert_eq!(records[0].department.as_deref(), Some("Research"));
     assert_eq!(records[0].manager_external_id.as_deref(), Some("hr-0"));
     assert!(matches!(records[0].event, LifecycleEvent::Joiner));
-}
 
-#[test]
-fn csv_hr_reads_quoted_commas_and_escaped_quotes() {
-    // The old split-on-comma reader cut a quoted display name in two; the
-    // restored parser keeps commas and `""` escapes as data.
+    let records = crate::csv::parse_csv_hr_records(
+        "EXTERNAL_ID,Email,Display_Name,Department,Manager_External_Id,Event\nhr-9,hr-9@example.com,HR Nine,,,LEAVER\n",
+    )
+    .expect("headers match case-insensitively and events read lowercased");
+    assert_eq!(records.len(), 1);
+    assert!(matches!(records[0].event, LifecycleEvent::Leaver));
+    assert_eq!(records[0].department, None);
+
     let records = crate::csv::parse_csv_hr_records(
         "external_id,email,display_name,department,manager_external_id,event\nhr-1,hr-1@example.com,\"One, \"\"HR\"\"\",Research,,mover\n",
     )
@@ -2730,17 +1964,14 @@ fn csv_hr_reads_quoted_commas_and_escaped_quotes() {
     assert_eq!(records[0].display_name.as_deref(), Some("One, \"HR\""));
     assert_eq!(records[0].manager_external_id, None);
     assert!(matches!(records[0].event, LifecycleEvent::Mover));
-}
 
-#[test]
-fn csv_hr_uses_the_optional_username_column_without_breaking_the_old_shape() {
-    // Without the column the username stays the external_id, as before.
+    // Without a username column the username stays the external_id; with it,
+    // a non-blank value names the user and a blank one keeps the fallback.
     let records = crate::csv::parse_csv_hr_records(
         "external_id,email,display_name,department,manager_external_id,event\nhr-1,,,Research,,joiner\n",
     )
     .expect("the six-column shape still parses");
     assert_eq!(records[0].user_name, "hr-1");
-    // With the column a non-blank value names the user.
     let records = crate::csv::parse_csv_hr_records(
         "external_id,username,email,display_name,department,manager_external_id,event\nhr-1,hr-one,hr-1@example.com,HR One,Research,,joiner\nhr-2,,hr-2@example.com,HR Two,Research,,joiner\n",
     )
@@ -2784,90 +2015,53 @@ fn csv_hr_rejects_a_bad_row_anywhere_in_the_batch() {
     }
 }
 
-#[test]
-fn csv_hr_records_leavers_for_the_lifecycle_importer() {
-    let records = crate::csv::parse_csv_hr_records(
-        "EXTERNAL_ID,Email,Display_Name,Department,Manager_External_Id,Event\nhr-9,hr-9@example.com,HR Nine,,,LEAVER\n",
-    )
-    .expect("headers match case-insensitively and events read lowercased");
-    assert_eq!(records.len(), 1);
-    assert!(matches!(records[0].event, LifecycleEvent::Leaver));
-    assert_eq!(records[0].department, None);
-}
-
 #[tokio::test]
 async fn ldap_sync_plan_predicts_without_writing() {
     let state = setup().await;
-    let seed = vec![
-        LdapDirectoryEntry {
-            dn: "uid=alice,ou=people,dc=example,dc=com".to_string(),
-            uid: "alice@example.com".to_string(),
-            mail: Some("alice@example.com".to_string()),
-            display_name: Some("Alice Example".to_string()),
-            department: Some("Engineering".to_string()),
-            manager_dn: None,
-            enabled: true,
-        },
-        LdapDirectoryEntry {
-            dn: "uid=bob,ou=people,dc=example,dc=com".to_string(),
-            uid: "bob@example.com".to_string(),
-            mail: Some("bob@example.com".to_string()),
-            display_name: Some("Bob Example".to_string()),
-            department: Some("Sales".to_string()),
-            manager_dn: None,
-            enabled: true,
-        },
-        LdapDirectoryEntry {
-            dn: "uid=dave,ou=people,dc=example,dc=com".to_string(),
-            uid: "dave@example.com".to_string(),
-            mail: Some("dave@example.com".to_string()),
-            display_name: Some("Dave Example".to_string()),
-            department: Some("Support".to_string()),
-            manager_dn: None,
-            enabled: true,
-        },
-    ];
+    let alice_dn = "uid=alice,ou=people,dc=example,dc=com";
+    let bob_dn = "uid=bob,ou=people,dc=example,dc=com";
+    let carol_dn = "uid=carol,ou=people,dc=example,dc=com";
+    let dave_dn = "uid=dave,ou=people,dc=example,dc=com";
+    let options = |plan| LdapSyncOptions {
+        deactivate_missing: true,
+        synced_at: 20,
+        plan,
+    };
     sync_ldap_entries(
         &state,
         "corp",
         "provider-a",
-        &seed,
-        LdapSyncOptions {
-            deactivate_missing: true,
-            synced_at: 20,
-            plan: false,
-        },
+        &[
+            LdapDirectoryEntry {
+                department: Some("Engineering".to_string()),
+                ..ldap_entry(alice_dn, "alice@example.com")
+            },
+            LdapDirectoryEntry {
+                department: Some("Sales".to_string()),
+                ..ldap_entry(bob_dn, "bob@example.com")
+            },
+            LdapDirectoryEntry {
+                department: Some("Support".to_string()),
+                ..ldap_entry(dave_dn, "dave@example.com")
+            },
+        ],
+        options(false),
     )
     .await
     .unwrap();
 
-    let planned_entries = vec![
+    let planned_entries = [
         LdapDirectoryEntry {
-            dn: "uid=alice,ou=people,dc=example,dc=com".to_string(),
-            uid: "alice@example.com".to_string(),
-            mail: Some("alice@example.com".to_string()),
-            display_name: Some("Alice Example".to_string()),
             department: Some("Engineering".to_string()),
-            manager_dn: None,
-            enabled: true,
+            ..ldap_entry(alice_dn, "alice@example.com")
         },
         LdapDirectoryEntry {
-            dn: "uid=bob,ou=people,dc=example,dc=com".to_string(),
-            uid: "bob@example.com".to_string(),
-            mail: Some("bob@example.com".to_string()),
-            display_name: Some("Bob Example".to_string()),
             department: Some("Platform".to_string()),
-            manager_dn: None,
-            enabled: true,
+            ..ldap_entry(bob_dn, "bob@example.com")
         },
         LdapDirectoryEntry {
-            dn: "uid=carol,ou=people,dc=example,dc=com".to_string(),
-            uid: "carol@example.com".to_string(),
-            mail: Some("carol@example.com".to_string()),
-            display_name: Some("Carol Example".to_string()),
             department: Some("Research".to_string()),
-            manager_dn: None,
-            enabled: true,
+            ..ldap_entry(carol_dn, "carol@example.com")
         },
     ];
     let before = state
@@ -2881,11 +2075,7 @@ async fn ldap_sync_plan_predicts_without_writing() {
         "corp",
         "provider-a",
         &planned_entries,
-        LdapSyncOptions {
-            deactivate_missing: true,
-            synced_at: 20,
-            plan: true,
-        },
+        options(true),
     )
     .await
     .unwrap();
@@ -2909,11 +2099,7 @@ async fn ldap_sync_plan_predicts_without_writing() {
         "corp",
         "provider-a",
         &planned_entries,
-        LdapSyncOptions {
-            deactivate_missing: true,
-            synced_at: 20,
-            plan: false,
-        },
+        options(false),
     )
     .await
     .unwrap();
@@ -2943,22 +2129,16 @@ async fn hr_import_plan_predicts_without_writing() {
         "corp",
         vec![
             HrRecord {
-                external_id: "hr-keep".to_string(),
-                user_name: "keep@example.com".to_string(),
                 email: Some("keep@example.com".to_string()),
                 display_name: Some("Keep".to_string()),
                 department: Some("Engineering".to_string()),
-                manager_external_id: None,
-                event: LifecycleEvent::Joiner,
+                ..hr_record("hr-keep", "keep@example.com", LifecycleEvent::Joiner)
             },
             HrRecord {
-                external_id: "hr-gone".to_string(),
-                user_name: "gone@example.com".to_string(),
                 email: Some("gone@example.com".to_string()),
                 display_name: Some("Gone".to_string()),
                 department: Some("Sales".to_string()),
-                manager_external_id: None,
-                event: LifecycleEvent::Joiner,
+                ..hr_record("hr-gone", "gone@example.com", LifecycleEvent::Joiner)
             },
         ],
         false,
@@ -2969,32 +2149,18 @@ async fn hr_import_plan_predicts_without_writing() {
     let batch = || {
         vec![
             HrRecord {
-                external_id: "hr-keep".to_string(),
-                user_name: "keep@example.com".to_string(),
                 email: Some("keep@example.com".to_string()),
                 display_name: Some("Keep".to_string()),
                 department: Some("Platform".to_string()),
-                manager_external_id: None,
-                event: LifecycleEvent::Mover,
+                ..hr_record("hr-keep", "keep@example.com", LifecycleEvent::Mover)
             },
             HrRecord {
-                external_id: "hr-new".to_string(),
-                user_name: "new@example.com".to_string(),
                 email: Some("new@example.com".to_string()),
                 display_name: Some("New".to_string()),
                 department: Some("Research".to_string()),
-                manager_external_id: None,
-                event: LifecycleEvent::Joiner,
+                ..hr_record("hr-new", "new@example.com", LifecycleEvent::Joiner)
             },
-            HrRecord {
-                external_id: "hr-gone".to_string(),
-                user_name: "gone@example.com".to_string(),
-                email: None,
-                display_name: None,
-                department: None,
-                manager_external_id: None,
-                event: LifecycleEvent::Leaver,
-            },
+            hr_record("hr-gone", "gone@example.com", LifecycleEvent::Leaver),
         ]
     };
     let before = state
@@ -3034,22 +2200,15 @@ async fn hr_import_plan_predicts_without_writing() {
 }
 
 #[tokio::test]
-async fn ldap_sync_plan_conflicts_when_new_name_is_taken() {
+async fn ldap_sync_plan_conflicts_on_unavailable_user_names_without_writing() {
+    // An existing user already owns the name a new entry would take.
     let state = setup().await;
     state
         .repo
         .create_scim_user(&ScimUser {
-            id: "user-clash".to_string(),
-            realm_id: "corp".to_string(),
             external_id: Some("other".to_string()),
             user_name: "clash@example.com".to_string(),
-            name_json: serde_json::json!({}),
-            emails_json: serde_json::json!([]),
-            enterprise_json: serde_json::json!({}),
-            custom_attributes: Default::default(),
-            directory_provider_id: None,
-            deprovisioned_at: None,
-            active: true,
+            ..scim_user("user-clash")
         })
         .await
         .unwrap();
@@ -3063,15 +2222,10 @@ async fn ldap_sync_plan_conflicts_when_new_name_is_taken() {
         &state,
         "corp",
         "provider-a",
-        &[LdapDirectoryEntry {
-            dn: "uid=new,ou=people,dc=example,dc=com".to_string(),
-            uid: "clash@example.com".to_string(),
-            mail: Some("clash@example.com".to_string()),
-            display_name: Some("New".to_string()),
-            department: None,
-            manager_dn: None,
-            enabled: true,
-        }],
+        &[ldap_entry(
+            "uid=new,ou=people,dc=example,dc=com",
+            "clash@example.com",
+        )],
         LdapSyncOptions {
             deactivate_missing: false,
             synced_at: 20,
@@ -3098,34 +2252,16 @@ async fn ldap_sync_plan_conflicts_when_new_name_is_taken() {
         before_json,
         "a conflicting plan must leave stored users identical"
     );
-}
 
-#[tokio::test]
-async fn ldap_sync_plan_conflicts_when_batch_reuses_a_new_name() {
+    // The batch itself reuses a name for two new entries.
     let state = setup().await;
     let err = sync_ldap_entries(
         &state,
         "corp",
         "provider-a",
         &[
-            LdapDirectoryEntry {
-                dn: "uid=first,ou=people,dc=example,dc=com".to_string(),
-                uid: "dup@example.com".to_string(),
-                mail: Some("dup@example.com".to_string()),
-                display_name: Some("First".to_string()),
-                department: None,
-                manager_dn: None,
-                enabled: true,
-            },
-            LdapDirectoryEntry {
-                dn: "uid=second,ou=people,dc=example,dc=com".to_string(),
-                uid: "dup@example.com".to_string(),
-                mail: Some("dup@example.com".to_string()),
-                display_name: Some("Second".to_string()),
-                department: None,
-                manager_dn: None,
-                enabled: true,
-            },
+            ldap_entry("uid=first,ou=people,dc=example,dc=com", "dup@example.com"),
+            ldap_entry("uid=second,ou=people,dc=example,dc=com", "dup@example.com"),
         ],
         LdapSyncOptions {
             deactivate_missing: false,

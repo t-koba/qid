@@ -266,34 +266,97 @@ async fn handle_token<R: Repository>(
     mtls_x5t_s256: Option<String>,
     basic_client_auth: Option<BasicClientAuth>,
 ) -> Result<TokenResponse, TokenEndpointError> {
-    let assertion_client_id = client_assertion_client_id(
+    let assertion_client_id = client_id_from_assertion(req)?;
+    let credentials = presented_client_credentials(
+        req,
+        basic_client_auth.as_ref(),
+        mtls_x5t_s256.as_deref(),
+        assertion_client_id.as_deref(),
+    );
+    let presented_client_id = credentials.routed_client_id(req.client_id.as_deref());
+    let inferred_client_id = infer_client_id(state, req, presented_client_id).await?;
+    let effective_client_id =
+        require_effective_client_id(presented_client_id, inferred_client_id.as_deref())?;
+    ensure_supported_grant_type(&req.grant_type)?;
+    let (client, cimd) = resolve_client(state, req, effective_client_id).await?;
+    let realm_config = oauth_realm_config(state, &client.realm_id)?;
+    let dpop_jkt = dpop_confirmation_jkt(state, dpop_header.as_deref(), realm_config)?;
+    let cnf = confirmation_claims(dpop_jkt.as_deref(), mtls_x5t_s256.as_deref());
+    let exchange_proof = ExchangeProof {
+        dpop_jkt: dpop_jkt.as_deref(),
+        mtls_x5t_s256: mtls_x5t_s256.as_deref(),
+    };
+
+    validate_client_auth_method(state, req, &client, &credentials)?;
+    reject_untrusted_client_id(req, &client)?;
+
+    issue_grant(state, req, &client, cnf.as_ref(), exchange_proof, cimd).await
+}
+
+/// Parse the client identity carried by a private_key_jwt assertion, if any.
+fn client_id_from_assertion(req: &TokenRequest) -> Result<Option<String>, TokenEndpointError> {
+    client_assertion_client_id(
         req.client_assertion.as_deref(),
         req.client_assertion_type.as_deref(),
     )
-    .map_err(TokenEndpointError::InvalidClient)?;
-    let credentials = ClientCredentials {
+    .map_err(TokenEndpointError::InvalidClient)
+}
+
+/// Gather every client credential the request presents, without interpreting it.
+fn presented_client_credentials<'a>(
+    req: &'a TokenRequest,
+    basic: Option<&'a BasicClientAuth>,
+    mtls_x5t_s256: Option<&'a str>,
+    asserted_client_id: Option<&'a str>,
+) -> ClientCredentials<'a> {
+    ClientCredentials {
         client_assertion: req.client_assertion.as_deref(),
-        asserted_client_id: assertion_client_id.as_deref(),
-        basic: basic_client_auth.as_ref(),
+        asserted_client_id,
+        basic,
         form_client_secret: req.client_secret.as_deref(),
-        mtls_x5t_s256: mtls_x5t_s256.as_deref(),
-    };
-    let presented_client_id = credentials.routed_client_id(req.client_id.as_deref());
-    let inferred_client_id =
-        if presented_client_id.unwrap_or("").is_empty() && req.grant_type == "authorization_code" {
-            infer_authorization_code_client_id(state, req).await?
-        } else {
-            None
-        };
-    let effective_client_id = presented_client_id
-        .or(inferred_client_id.as_deref())
-        .unwrap_or("");
+        mtls_x5t_s256,
+    }
+}
+
+/// An authorization-code request may omit client_id; recover it from the code.
+async fn infer_client_id<R: Repository>(
+    state: &SharedState<R>,
+    req: &TokenRequest,
+    presented_client_id: Option<&str>,
+) -> Result<Option<String>, TokenEndpointError> {
+    if presented_client_id.unwrap_or("").is_empty() && req.grant_type == "authorization_code" {
+        Ok(infer_authorization_code_client_id(state, req).await?)
+    } else {
+        Ok(None)
+    }
+}
+
+fn require_effective_client_id<'a>(
+    presented_client_id: Option<&'a str>,
+    inferred_client_id: Option<&'a str>,
+) -> Result<&'a str, TokenEndpointError> {
+    let effective_client_id = presented_client_id.or(inferred_client_id).unwrap_or("");
     if effective_client_id.is_empty() {
         return Err(TokenEndpointError::malformed("client_id required"));
     }
-    if !is_supported_grant_type(&req.grant_type) {
+    Ok(effective_client_id)
+}
+
+fn ensure_supported_grant_type(grant_type: &str) -> Result<(), TokenEndpointError> {
+    if !is_supported_grant_type(grant_type) {
         return Err(TokenEndpointError::unsupported_grant_type());
     }
+    Ok(())
+}
+
+/// Resolve the client, preferring dynamic metadata for authorization-code
+/// requests and otherwise searching across realms. The flag reports whether
+/// the client came from metadata (CIMD).
+async fn resolve_client<R: Repository>(
+    state: &SharedState<R>,
+    req: &TokenRequest,
+    effective_client_id: &str,
+) -> Result<(Client, bool), TokenEndpointError> {
     use crate::client_metadata::{self, MetadataError, ResolutionError};
     let discovered = if req.grant_type == "authorization_code" {
         client_metadata::resolve(state, effective_client_id)
@@ -322,115 +385,143 @@ async fn handle_token<R: Repository>(
                 other => TokenEndpointError::Other(other),
             })?,
     };
-    let realm_config = oauth_realm_config(state, &client.realm_id)?;
-    let dpop_jkt = if let Some(ref dpop) = dpop_header {
-        if !realm_config.protocols.oauth.dpop.enabled {
-            return Err(QidError::BadRequest {
-                message: "DPoP is disabled for client realm".to_string(),
-            }
-            .into());
-        }
-        let token = crate::dpop::extract_dpop_jkt(dpop)?;
-        let htu = state.plan.public_base_url.trim_end_matches('/').to_string();
-        let htu = format!("{htu}{}", state.paths.token);
-        crate::dpop::validate_dpop_proof(
-            &state.dpop_state,
-            &token,
-            "POST",
-            &htu,
-            required_dpop_nonce_for_realm(realm_config, &token)?.as_deref(),
-            state.signer.as_ref(),
-        )?;
-        Some(crate::dpop::dpop_jkt_from_proof(&token)?)
-    } else {
-        None
+    Ok((client, cimd))
+}
+
+/// Validate a presented DPoP proof against the client realm and return its
+/// key thumbprint.
+fn dpop_confirmation_jkt<R: Repository>(
+    state: &SharedState<R>,
+    dpop_header: Option<&str>,
+    realm_config: &qid_core::config::RealmConfig,
+) -> Result<Option<String>, TokenEndpointError> {
+    let Some(dpop) = dpop_header else {
+        return Ok(None);
     };
-    let mut cnf_claims = Map::new();
-    if let Some(jkt) = &dpop_jkt {
-        cnf_claims.insert("jkt".to_string(), serde_json::Value::String(jkt.clone()));
+    if !realm_config.protocols.oauth.dpop.enabled {
+        return Err(QidError::BadRequest {
+            message: "DPoP is disabled for client realm".to_string(),
+        }
+        .into());
     }
-    if let Some(x5t) = &mtls_x5t_s256 {
+    let token = crate::dpop::extract_dpop_jkt(dpop)?;
+    let htu = state.plan.public_base_url.trim_end_matches('/').to_string();
+    let htu = format!("{htu}{}", state.paths.token);
+    crate::dpop::validate_dpop_proof(
+        &state.dpop_state,
+        &token,
+        "POST",
+        &htu,
+        required_dpop_nonce_for_realm(realm_config, &token)?.as_deref(),
+        state.signer.as_ref(),
+    )?;
+    Ok(Some(crate::dpop::dpop_jkt_from_proof(&token)?))
+}
+
+/// Sender-constraint members bound into the issued token.
+fn confirmation_claims(
+    dpop_jkt: Option<&str>,
+    mtls_x5t_s256: Option<&str>,
+) -> Option<serde_json::Value> {
+    let mut cnf_claims = Map::new();
+    if let Some(jkt) = dpop_jkt {
         cnf_claims.insert(
-            "x5t#S256".to_string(),
-            serde_json::Value::String(x5t.clone()),
+            "jkt".to_string(),
+            serde_json::Value::String(jkt.to_string()),
         );
     }
-    let cnf = (!cnf_claims.is_empty()).then_some(serde_json::Value::Object(cnf_claims));
-    let exchange_proof = ExchangeProof {
-        dpop_jkt: dpop_jkt.as_deref(),
-        mtls_x5t_s256: mtls_x5t_s256.as_deref(),
-    };
+    if let Some(x5t) = mtls_x5t_s256 {
+        cnf_claims.insert(
+            "x5t#S256".to_string(),
+            serde_json::Value::String(x5t.to_string()),
+        );
+    }
+    (!cnf_claims.is_empty()).then_some(serde_json::Value::Object(cnf_claims))
+}
 
-    validate_client_auth_method(state, req, &client, &credentials)?;
-
-    // A supplied form client_id is untrusted routing: when it disagrees with
-    // the authenticated client (Basic or private_key_jwt take precedence
-    // over the form), fail before any device/CIBA grant is consumed, so one
-    // confidential client cannot redeem another client's grant by naming it.
+/// A supplied form client_id is untrusted routing: when it disagrees with
+/// the authenticated client (Basic or private_key_jwt take precedence
+/// over the form), fail before any device/CIBA grant is consumed, so one
+/// confidential client cannot redeem another client's grant by naming it.
+fn reject_untrusted_client_id(
+    req: &TokenRequest,
+    client: &Client,
+) -> Result<(), TokenEndpointError> {
     if matches!(
         req.grant_type.as_str(),
         "urn:ietf:params:oauth:grant-type:device_code" | "urn:openid:params:grant-type:ciba"
     ) {
         reject_client_id_mismatch(&client.client_id, req.client_id.as_deref())?;
     }
+    Ok(())
+}
 
+/// Run the grant and record its duration and, on success, its issuance count.
+async fn issue_grant<R: Repository>(
+    state: &SharedState<R>,
+    req: &TokenRequest,
+    client: &Client,
+    cnf: Option<&serde_json::Value>,
+    exchange_proof: ExchangeProof<'_>,
+    cimd: bool,
+) -> Result<TokenResponse, TokenEndpointError> {
     let metric_start = std::time::Instant::now();
     let metric_grant_type = metric_grant_type_label(&req.grant_type);
     let metric_realm = client.realm_id.clone();
-    let result = match req.grant_type.as_str() {
+    let result = dispatch_grant(state, req, client, cnf, exchange_proof, cimd).await;
+    record_token_metrics(
+        metric_start,
+        metric_grant_type,
+        metric_realm,
+        result.is_ok(),
+    );
+    result.map_err(categorize_grant_error)
+}
+
+async fn dispatch_grant<R: Repository>(
+    state: &SharedState<R>,
+    req: &TokenRequest,
+    client: &Client,
+    cnf: Option<&serde_json::Value>,
+    exchange_proof: ExchangeProof<'_>,
+    cimd: bool,
+) -> Result<TokenResponse, QidError> {
+    match req.grant_type.as_str() {
         "authorization_code" => {
-            super::token_grant::redeem_code(state, req, &client, cnf.as_ref(), cimd).await
+            super::token_grant::redeem_code(state, req, client, cnf, cimd).await
         }
-        "client_credentials" => client_credentials_grant(state, req, &client, cnf.as_ref()).await,
-        "refresh_token" => refresh_token_grant(state, req, &client, cnf.as_ref()).await,
+        "client_credentials" => client_credentials_grant(state, req, client, cnf).await,
+        "refresh_token" => refresh_token_grant(state, req, client, cnf).await,
         "urn:ietf:params:oauth:grant-type:token-exchange" => {
-            advanced_subject_grant(
-                state,
-                req,
-                &client,
-                "token-exchange",
-                cnf.as_ref(),
-                exchange_proof,
-            )
-            .await
+            advanced_subject_grant(state, req, client, "token-exchange", cnf, exchange_proof).await
         }
         "urn:ietf:params:oauth:grant-type:jwt-bearer" => {
-            advanced_subject_grant(
-                state,
-                req,
-                &client,
-                "jwt-bearer",
-                cnf.as_ref(),
-                exchange_proof,
-            )
-            .await
+            advanced_subject_grant(state, req, client, "jwt-bearer", cnf, exchange_proof).await
         }
         "urn:ietf:params:oauth:grant-type:saml2-bearer" => {
-            advanced_subject_grant(
-                state,
-                req,
-                &client,
-                "saml2-bearer",
-                cnf.as_ref(),
-                exchange_proof,
-            )
-            .await
+            advanced_subject_grant(state, req, client, "saml2-bearer", cnf, exchange_proof).await
         }
-        "urn:ietf:params:oauth:grant-type:device_code" => {
-            device_code_grant(state, req, cnf.as_ref()).await
-        }
-        "urn:openid:params:grant-type:ciba" => ciba_grant(state, req, cnf.as_ref()).await,
+        "urn:ietf:params:oauth:grant-type:device_code" => device_code_grant(state, req, cnf).await,
+        "urn:openid:params:grant-type:ciba" => ciba_grant(state, req, cnf).await,
         _ => Err(QidError::BadRequest {
             message: "unsupported grant_type".to_string(),
         }),
-    };
+    }
+}
+
+fn record_token_metrics(
+    metric_start: std::time::Instant,
+    metric_grant_type: &'static str,
+    metric_realm: String,
+    issued: bool,
+) {
     metrics::histogram!(
         "qid_token_issue_duration_seconds",
         "grant_type" => metric_grant_type,
         "realm" => metric_realm.clone()
     )
     .record(metric_start.elapsed().as_secs_f64());
-    if result.is_ok() {
+    if issued {
         metrics::counter!(
             "qid_token_issued_total",
             "grant_type" => metric_grant_type,
@@ -438,7 +529,6 @@ async fn handle_token<R: Repository>(
         )
         .increment(1);
     }
-    result.map_err(categorize_grant_error)
 }
 
 const INVALID_SAML_ASSERTION: &str = "invalid SAML assertion credential";

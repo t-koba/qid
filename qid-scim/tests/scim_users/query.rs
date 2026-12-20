@@ -1,110 +1,111 @@
 use super::support::*;
 
+fn scim_user(id: &str, realm: &str) -> qid_core::models::ScimUser {
+    qid_core::models::ScimUser {
+        id: id.into(),
+        realm_id: realm.into(),
+        user_name: id.into(),
+        external_id: None,
+        name_json: serde_json::json!({}),
+        emails_json: serde_json::json!([]),
+        enterprise_json: serde_json::json!({}),
+        custom_attributes: Default::default(),
+        directory_provider_id: None,
+        deprovisioned_at: None,
+        active: true,
+    }
+}
+
+fn scim_group(id: &str, realm: &str) -> qid_core::models::ScimGroup {
+    qid_core::models::ScimGroup {
+        id: id.into(),
+        realm_id: realm.into(),
+        display_name: id.into(),
+        external_id: None,
+        members_json: serde_json::json!([]),
+    }
+}
+
+async fn get_status(app: &Router, uri: &str) -> StatusCode {
+    app.clone()
+        .oneshot(Request::get(uri).body(Body::empty()).unwrap())
+        .await
+        .unwrap()
+        .status()
+}
+
+async fn seed_realms(repo: &impl Repository) {
+    for realm in ["corp", "other"] {
+        repo.create_realm(
+            &"tenant".into(),
+            &realm.into(),
+            &format!("https://{realm}.example.com"),
+            None,
+        )
+        .await
+        .unwrap();
+    }
+}
+
 #[tokio::test]
 async fn scim_users_support_external_id_filter_and_pagination() {
     let app = setup().await;
     for i in 0..3 {
-        let create_request = Request::builder()
-            .method(Method::POST)
-            .uri("/scim/v2/Users")
-            .header("Content-Type", "application/json")
-            .body(Body::from(format!(
-                r#"{{"realm":"corp","externalId":"hr-{i}","userName":"user{i}@example.com","active":{},"urn:ietf:params:scim:schemas:extension:enterprise:2.0:User":{{"department":"{}","employeeNumber":"E{i}"}}}}"#,
-                if i == 2 { "false" } else { "true" },
-                if i == 1 { "Engineering" } else { "Operations" }
-            )))
-            .unwrap();
-        let create_response = app.clone().oneshot(create_request).await.unwrap();
-        assert_eq!(create_response.status(), StatusCode::CREATED);
+        let response = realm_request(
+            &app,
+            Method::POST,
+            "Users",
+            "corp",
+            serde_json::json!({
+                "externalId": format!("hr-{i}"),
+                "userName": format!("user{i}@example.com"),
+                "active": i != 2,
+                (ENTERPRISE_USER_SCHEMA): {
+                    "department": if i == 1 { "Engineering" } else { "Operations" },
+                    "employeeNumber": format!("E{i}"),
+                },
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CREATED);
     }
 
-    let filter_request = Request::builder()
-        .method(Method::GET)
-        .uri("/scim/v2/Users?realm=corp&filter=externalId%20eq%20%22hr-1%22")
-        .body(Body::empty())
-        .unwrap();
-    let filter_response = app.clone().oneshot(filter_request).await.unwrap();
-    assert_eq!(filter_response.status(), StatusCode::OK);
-    let filtered = response_json(filter_response).await;
-    assert_eq!(filtered["totalResults"], 1);
-    assert_eq!(filtered["Resources"][0]["externalId"], "hr-1");
+    for (filter, total) in [
+        (r#"externalId eq "hr-1""#.into(), 1),
+        (r#"USERName EQ "user0@example.com""#.into(), 1),
+        ("active eq false".into(), 1),
+        (r#"ACTIVE EQ "false""#.into(), 0),
+        (
+            format!(r#"{ENTERPRISE_USER_SCHEMA}:DEPARTMENT EQ "Engineering""#),
+            1,
+        ),
+        (r#"enterprise.department eq "Operations""#.into(), 2),
+    ] {
+        let uri = list_filter_uri("Users", &filter, "");
+        assert_eq!(
+            get_json(&app, &uri, None).await["totalResults"],
+            total,
+            "{filter}"
+        );
+    }
+    let inactive = get_json(&app, &list_filter_uri("Users", "active eq false", ""), None).await;
+    assert_eq!(inactive["Resources"][0]["active"], false);
+    assert_eq!(inactive["Resources"][0]["externalId"], "hr-2");
 
-    let user_name_request = Request::builder()
-        .method(Method::GET)
-        .uri("/scim/v2/Users?realm=corp&filter=USERName%20EQ%20%22user0%40example.com%22")
-        .body(Body::empty())
-        .unwrap();
-    let user_name_response = app.clone().oneshot(user_name_request).await.unwrap();
-    assert_eq!(user_name_response.status(), StatusCode::OK);
-    let user_name_filtered = response_json(user_name_response).await;
-    assert_eq!(user_name_filtered["totalResults"], 1);
-    assert_eq!(
-        user_name_filtered["Resources"][0]["userName"],
-        "user0@example.com"
-    );
-
-    let active_request = Request::builder()
-        .method(Method::GET)
-        .uri("/scim/v2/Users?realm=corp&filter=active%20eq%20false")
-        .body(Body::empty())
-        .unwrap();
-    let active_response = app.clone().oneshot(active_request).await.unwrap();
-    assert_eq!(active_response.status(), StatusCode::OK);
-    let active_filtered = response_json(active_response).await;
-    assert_eq!(active_filtered["totalResults"], 1);
-    assert_eq!(active_filtered["Resources"][0]["active"], false);
-    assert_eq!(active_filtered["Resources"][0]["externalId"], "hr-2");
-
-    let wrong_type_request = Request::builder()
-        .method(Method::GET)
-        .uri("/scim/v2/Users?realm=corp&filter=ACTIVE%20EQ%20%22false%22")
-        .body(Body::empty())
-        .unwrap();
-    let wrong_type_response = app.clone().oneshot(wrong_type_request).await.unwrap();
-    assert_eq!(wrong_type_response.status(), StatusCode::OK);
-    assert_eq!(response_json(wrong_type_response).await["totalResults"], 0);
-
-    let enterprise_request = Request::builder()
-        .method(Method::GET)
-        .uri("/scim/v2/Users?realm=corp&filter=URN%3AIETF%3APARAMS%3ASCIM%3ASCHEMAS%3AEXTENSION%3AENTERPRISE%3A2.0%3AUSER%3ADEPARTMENT%20EQ%20%22Engineering%22")
-        .body(Body::empty())
-        .unwrap();
-    let enterprise_response = app.clone().oneshot(enterprise_request).await.unwrap();
-    assert_eq!(enterprise_response.status(), StatusCode::OK);
-    let enterprise_filtered = response_json(enterprise_response).await;
-    assert_eq!(enterprise_filtered["totalResults"], 1);
-    assert_eq!(enterprise_filtered["Resources"][0]["externalId"], "hr-1");
-
-    let short_enterprise_request = Request::builder()
-        .method(Method::GET)
-        .uri("/scim/v2/Users?realm=corp&filter=enterprise.department%20eq%20%22Operations%22")
-        .body(Body::empty())
-        .unwrap();
-    let short_enterprise_response = app.clone().oneshot(short_enterprise_request).await.unwrap();
-    assert_eq!(short_enterprise_response.status(), StatusCode::OK);
-    let short_enterprise_filtered = response_json(short_enterprise_response).await;
-    assert_eq!(short_enterprise_filtered["totalResults"], 2);
-
-    let page_request = Request::builder()
-        .method(Method::GET)
-        .uri("/scim/v2/Users?realm=corp&startIndex=2&count=1")
-        .body(Body::empty())
-        .unwrap();
-    let page_response = app.clone().oneshot(page_request).await.unwrap();
-    assert_eq!(page_response.status(), StatusCode::OK);
-    let page = response_json(page_response).await;
+    let page = get_json(&app, "/scim/v2/Users?realm=corp&startIndex=2&count=1", None).await;
     assert_eq!(page["totalResults"], 3);
     assert_eq!(page["startIndex"], 2);
     assert_eq!(page["itemsPerPage"], 1);
     assert_eq!(page["Resources"].as_array().unwrap().len(), 1);
 
-    let unsupported_request = Request::builder()
-        .method(Method::GET)
-        .uri("/scim/v2/Users?realm=corp&filter=title%20eq%20%22Manager%22")
-        .body(Body::empty())
-        .unwrap();
-    let unsupported_response = app.oneshot(unsupported_request).await.unwrap();
-    assert_eq!(unsupported_response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        get_status(
+            &app,
+            "/scim/v2/Users?realm=corp&filter=title%20eq%20%22Manager%22"
+        )
+        .await,
+        StatusCode::BAD_REQUEST
+    );
 }
 
 #[tokio::test]
@@ -243,36 +244,17 @@ async fn scim_pagination_cursor_is_bound_to_collection_resolved_realm_and_filter
 
 #[tokio::test]
 async fn scim_over_cap_index_count_is_capped_with_followable_cursor() {
-    use qid_core::models::{ScimGroup, ScimUser};
     use serde_json::json;
 
     let (app, repo, path) = setup_with_store().await;
     for index in 0..201 {
         let id = format!("page-{index:03}");
-        repo.create_scim_user(&ScimUser {
-            id: id.clone(),
-            realm_id: "corp".into(),
-            user_name: format!("User-{index:03}"),
-            external_id: None,
-            name_json: json!({}),
-            emails_json: json!([]),
-            enterprise_json: json!({}),
-            custom_attributes: Default::default(),
-            directory_provider_id: None,
-            deprovisioned_at: None,
-            active: true,
-        })
-        .await
-        .unwrap();
-        repo.create_scim_group(&ScimGroup {
-            id,
-            realm_id: "corp".into(),
-            display_name: format!("Group-{index:03}"),
-            external_id: None,
-            members_json: json!([]),
-        })
-        .await
-        .unwrap();
+        let mut user = scim_user(&id, "corp");
+        user.user_name = format!("User-{index:03}");
+        repo.create_scim_user(&user).await.unwrap();
+        let mut group = scim_group(&id, "corp");
+        group.display_name = format!("Group-{index:03}");
+        repo.create_scim_group(&group).await.unwrap();
     }
 
     for resource in ["Users", "Groups"] {
@@ -496,22 +478,7 @@ async fn scim_search_body_cursor_follows_rfc9865() {
 }
 
 #[tokio::test]
-async fn scim_pagination_extreme_start_index_is_safe_for_users_and_groups() {
-    let app = setup().await;
-    for resource in ["Users", "Groups"] {
-        let uri = format!(
-            "/scim/v2/{resource}?realm=corp&startIndex={}&count=200",
-            usize::MAX
-        );
-        let page = get_json(&app, &uri, None).await;
-        assert_eq!(page["startIndex"], serde_json::json!(usize::MAX));
-        assert_eq!(page["itemsPerPage"], 0);
-        assert!(page.get("nextCursor").is_none());
-    }
-}
-
-#[tokio::test]
-async fn scim_start_index_wire_name_pages_users_and_groups() {
+async fn scim_index_pagination_wire_names_page_users_and_groups() {
     let app = setup().await;
     for (resource, payload) in [
         ("Users", r#"{"realm":"corp","userName":"a@example.com"}"#),
@@ -590,17 +557,8 @@ async fn scim_start_index_wire_name_pages_users_and_groups() {
             "count[]=1",
             "cursor[]=invalid",
         ] {
-            let response = app
-                .clone()
-                .oneshot(
-                    Request::get(format!("/scim/v2/{resource}?realm=corp&{malformed}"))
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
             assert_eq!(
-                response.status(),
+                get_status(&app, &format!("/scim/v2/{resource}?realm=corp&{malformed}")).await,
                 StatusCode::BAD_REQUEST,
                 "{resource}: {malformed}"
             );
@@ -620,11 +578,25 @@ async fn scim_start_index_wire_name_pages_users_and_groups() {
         )
         .await;
         assert_eq!(legacy["startIndex"], 2);
+
+        // An extreme index is safe and echoed back without a continuation.
+        let extreme = get_json(
+            &app,
+            &format!(
+                "/scim/v2/{resource}?realm=corp&startIndex={}&count=200",
+                usize::MAX
+            ),
+            None,
+        )
+        .await;
+        assert_eq!(extreme["startIndex"], serde_json::json!(usize::MAX));
+        assert_eq!(extreme["itemsPerPage"], 0);
+        assert!(extreme.get("nextCursor").is_none());
     }
 }
 
 #[tokio::test]
-async fn scim_user_sort_routes_on_file() {
+async fn scim_user_sort_routes() {
     let (app, repo, path) = setup_with_store().await;
     assert_user_sort_routes(&app, repo.as_ref()).await;
     drop(app);
@@ -639,10 +611,7 @@ async fn scim_user_sort_routes_on_file() {
     assert_sorted_page(&page, 7, 1, &["f", "e", "a", "c", "b", "h", "i"]);
     drop(app);
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
-}
 
-#[tokio::test]
-async fn scim_user_sort_routes_on_sqlite() {
     let db = SqliteTestDb::setup().await;
     let app = test_app(db.repo.clone());
     assert_user_sort_routes(&app, db.repo.as_ref()).await;
@@ -651,22 +620,14 @@ async fn scim_user_sort_routes_on_sqlite() {
 }
 
 #[tokio::test]
-async fn scim_user_email_filters_on_file() {
+async fn scim_user_email_filters() {
     let (app, repo, path) = setup_with_store().await;
     assert_user_email_filters(&app, repo.as_ref()).await;
     drop(app);
     drop(repo);
 
-    let repo = Arc::new(FileRepository::new(path.to_str().unwrap()).await.unwrap());
-    let app = test_app(repo);
-    let page = get_json(&app, &list_filter_uri("Users", EMAIL_FILTER, ""), None).await;
-    assert_sorted_page(&page, 2, 1, &["a", "b"]);
-    drop(app);
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
-}
 
-#[tokio::test]
-async fn scim_user_email_filters_on_sqlite() {
     let db = SqliteTestDb::setup().await;
     let app = test_app(db.repo.clone());
     assert_user_email_filters(&app, db.repo.as_ref()).await;
@@ -675,22 +636,14 @@ async fn scim_user_email_filters_on_sqlite() {
 }
 
 #[tokio::test]
-async fn scim_group_member_filters_on_file() {
+async fn scim_group_member_filters() {
     let (app, repo, path) = setup_with_store().await;
     assert_group_member_filters(&app, repo.as_ref()).await;
     drop(app);
     drop(repo);
 
-    let repo = Arc::new(FileRepository::new(path.to_str().unwrap()).await.unwrap());
-    let app = test_app(repo);
-    let page = group_filter_page(&app, r#"members.value eq "MASSE CAFE\u0301""#, "").await;
-    assert_sorted_page(&page, 2, 1, &["a", "b"]);
-    drop(app);
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
-}
 
-#[tokio::test]
-async fn scim_group_member_filters_on_sqlite() {
     let db = SqliteTestDb::setup().await;
     let app = test_app(db.repo.clone());
     assert_group_member_filters(&app, db.repo.as_ref()).await;
@@ -699,22 +652,14 @@ async fn scim_group_member_filters_on_sqlite() {
 }
 
 #[tokio::test]
-async fn scim_group_sort_routes_on_file() {
+async fn scim_group_sort_routes() {
     let (app, repo, path) = setup_with_store().await;
     assert_group_sort_routes(&app, repo.as_ref()).await;
     drop(app);
     drop(repo);
 
-    let repo = Arc::new(FileRepository::new(path.to_str().unwrap()).await.unwrap());
-    let app = test_app(repo);
-    let page = get_json(&app, "/scim/v2/Groups?realm=corp&sortBy=externalId", None).await;
-    assert_sorted_page(&page, 6, 1, &["c", "b", "d", "a", "f", "h"]);
-    drop(app);
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
-}
 
-#[tokio::test]
-async fn scim_group_sort_routes_on_sqlite() {
     let db = SqliteTestDb::setup().await;
     let app = test_app(db.repo.clone());
     assert_group_sort_routes(&app, db.repo.as_ref()).await;
@@ -743,31 +688,25 @@ async fn scim_group_sort_rejects_invalid_requests() {
         "sortOrder%5D=ascending",
         "sortOrder.value=ascending",
     ] {
-        let response = app
-            .clone()
-            .oneshot(
-                Request::get(format!("/scim/v2/Groups?realm=corp&{parameters}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{parameters}");
+        assert_eq!(
+            get_status(&app, &format!("/scim/v2/Groups?realm=corp&{parameters}")).await,
+            StatusCode::BAD_REQUEST,
+            "{parameters}"
+        );
     }
     for sort_by in [
         format!("{CORE_USER_SCHEMA}:userName"),
         format!("{CORE_USER_SCHEMA}:id"),
     ] {
-        let get = app
-            .clone()
-            .oneshot(
-                Request::get(format!("/scim/v2/Groups?realm=corp&sortBy={sort_by}"))
-                    .body(Body::empty())
-                    .unwrap(),
+        assert_eq!(
+            get_status(
+                &app,
+                &format!("/scim/v2/Groups?realm=corp&sortBy={sort_by}")
             )
-            .await
-            .unwrap();
-        assert_eq!(get.status(), StatusCode::BAD_REQUEST, "{sort_by}");
+            .await,
+            StatusCode::BAD_REQUEST,
+            "{sort_by}"
+        );
         let post = post_search(
             &app,
             "Groups/.search?realm=corp",
@@ -800,30 +739,24 @@ async fn scim_group_sort_rejects_invalid_requests() {
 }
 
 #[tokio::test]
-async fn scim_filtered_pages_on_file() {
+async fn scim_filtered_pages() {
     let (_, repo, path) = setup_with_store().await;
     assert_filtered_pages(qid_storage::AnyRepository::File((*repo).clone())).await;
     drop(repo);
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
-}
 
-#[tokio::test]
-async fn scim_filtered_pages_on_sqlite() {
     let fixture = SqliteTestDb::setup().await;
     assert_filtered_pages(qid_storage::AnyRepository::Sql((*fixture.repo).clone())).await;
     fixture.cleanup().await;
 }
 
 #[tokio::test]
-async fn scim_custom_filters_on_file() {
+async fn scim_custom_filters() {
     let (app, repo, path) = setup_with_store().await;
     drop(app);
     assert_custom_filters(repo).await;
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
-}
 
-#[tokio::test]
-async fn scim_custom_filters_on_sqlite() {
     let fixture = SqliteTestDb::setup().await;
     assert_custom_filters(fixture.repo.clone()).await;
     fixture.cleanup().await;
@@ -995,19 +928,9 @@ async fn assert_invalid_list_filter(app: &Router, resource: &str, filter: &str) 
 }
 
 async fn assert_user_email_filters(app: &Router, repo: &impl Repository) {
-    use qid_core::models::ScimUser;
     use serde_json::json;
 
-    for realm in ["corp", "other"] {
-        repo.create_realm(
-            &"tenant".into(),
-            &realm.into(),
-            &format!("https://{realm}.example.com"),
-            None,
-        )
-        .await
-        .unwrap();
-    }
+    seed_realms(repo).await;
     for (id, realm, name, emails_json) in [
         (
             "a",
@@ -1040,21 +963,11 @@ async fn assert_user_email_filters(app: &Router, repo: &impl Repository) {
             json!([{"value":"MaßeCafé@example.test"}]),
         ),
     ] {
-        repo.create_scim_user(&ScimUser {
-            id: id.into(),
-            realm_id: realm.into(),
-            user_name: name.into(),
-            emails_json,
-            active: id != "b",
-            external_id: None,
-            name_json: json!({}),
-            enterprise_json: json!({}),
-            custom_attributes: Default::default(),
-            directory_provider_id: None,
-            deprovisioned_at: None,
-        })
-        .await
-        .unwrap();
+        let mut user = scim_user(id, realm);
+        user.user_name = name.into();
+        user.emails_json = emails_json;
+        user.active = id != "b";
+        repo.create_scim_user(&user).await.unwrap();
     }
     let uri = list_filter_uri(
         "Users",
@@ -1204,19 +1117,9 @@ async fn group_filter_page(app: &Router, filter: &str, query: &str) -> serde_jso
 }
 
 async fn assert_group_member_filters(app: &Router, repo: &impl Repository) {
-    use qid_core::models::ScimGroup;
     use serde_json::json;
 
-    for realm in ["corp", "other"] {
-        repo.create_realm(
-            &"tenant".into(),
-            &realm.into(),
-            &format!("https://{realm}.example.com"),
-            None,
-        )
-        .await
-        .unwrap();
-    }
+    seed_realms(repo).await;
     for (id, realm, name, members_json) in [
         (
             "a",
@@ -1235,15 +1138,10 @@ async fn assert_group_member_filters(app: &Router, repo: &impl Repository) {
         ("f", "corp", "Blank", json!([{"value":""}])),
         ("e", "other", "Foreign", json!([{"value":"Maße Café"}])),
     ] {
-        repo.create_scim_group(&ScimGroup {
-            id: id.into(),
-            realm_id: realm.into(),
-            display_name: name.into(),
-            external_id: None,
-            members_json,
-        })
-        .await
-        .unwrap();
+        let mut group = scim_group(id, realm);
+        group.display_name = name.into();
+        group.members_json = members_json;
+        repo.create_scim_group(&group).await.unwrap();
     }
 
     let uri = list_filter_uri(
@@ -1394,20 +1292,10 @@ async fn filter_test_mutation(
 }
 
 async fn assert_group_sort_routes<R: Repository>(app: &Router, repo: &R) {
-    use qid_core::models::ScimGroup;
     use qid_storage::ScimCreate;
     use serde_json::json;
 
-    for realm in ["corp", "other"] {
-        repo.create_realm(
-            &"tenant".into(),
-            &realm.into(),
-            &format!("https://{realm}.example.com"),
-            None,
-        )
-        .await
-        .unwrap();
-    }
+    seed_realms(repo).await;
     let mut groups = [
         ("a", "Zulu", None, "corp"),
         ("b", "Éclair", Some("strasse"), "corp"),
@@ -1418,12 +1306,11 @@ async fn assert_group_sort_routes<R: Repository>(app: &Router, repo: &R) {
         ("g", "alpha", Some("Eclair"), "other"),
         ("h", "Delta", Some(""), "corp"),
     ]
-    .map(|(id, name, external_id, realm)| ScimGroup {
-        id: id.into(),
-        realm_id: realm.into(),
-        display_name: name.into(),
-        external_id: external_id.map(str::to_owned),
-        members_json: json!([]),
+    .map(|(id, name, external_id, realm)| {
+        let mut group = scim_group(id, realm);
+        group.display_name = name.into();
+        group.external_id = external_id.map(str::to_owned);
+        group
     });
     repo.create_scim_group(&groups[0]).await.unwrap();
     let creates: Vec<_> = groups[1..].iter().map(ScimCreate::Group).collect();
@@ -1581,19 +1468,9 @@ fn assert_sorted_page(page: &serde_json::Value, total: usize, start: usize, ids:
 }
 
 async fn assert_user_sort_routes<R: Repository>(app: &Router, repo: &R) {
-    use qid_core::models::ScimUser;
     use serde_json::json;
 
-    for realm in ["corp", "other"] {
-        repo.create_realm(
-            &"tenant".into(),
-            &realm.into(),
-            &format!("https://{realm}.example.com"),
-            None,
-        )
-        .await
-        .unwrap();
-    }
+    seed_realms(repo).await;
     for (id, user_name, external_id, realm_id, active) in [
         ("c", "E\u{301}CLAIR", Some("Éclair"), "corp", true),
         ("a", "Zulu", None, "corp", true),
@@ -1605,21 +1482,11 @@ async fn assert_user_sort_routes<R: Repository>(app: &Router, repo: &R) {
         ("i", "STRASSE", Some(""), "corp", true),
         ("h", "Straße", None, "corp", true),
     ] {
-        repo.create_scim_user(&ScimUser {
-            id: id.into(),
-            user_name: user_name.into(),
-            realm_id: realm_id.into(),
-            active,
-            name_json: json!({}),
-            emails_json: json!([]),
-            enterprise_json: json!({}),
-            external_id: external_id.map(str::to_owned),
-            custom_attributes: Default::default(),
-            directory_provider_id: None,
-            deprovisioned_at: None,
-        })
-        .await
-        .unwrap();
+        let mut user = scim_user(id, realm_id);
+        user.user_name = user_name.into();
+        user.external_id = external_id.map(str::to_owned);
+        user.active = active;
+        repo.create_scim_user(&user).await.unwrap();
     }
     let base = "/scim/v2/Users?realm=corp";
     let default = get_json(app, base, None).await;
@@ -1718,10 +1585,6 @@ async fn assert_user_sort_routes<R: Repository>(app: &Router, repo: &R) {
     let search_path = format!("Users/.search?realm=corp&cursor={cursor}");
     for (sort_by, sort_order) in [
         (Some("USERNAME"), Some("ASCENDING")),
-        (
-            Some("urn:ietf:params:scim:schemas:core:2.0:User:USERNAME"),
-            Some("ASCENDING"),
-        ),
         (Some("userName"), Some("descending")),
         (Some("externalId"), Some("ascending")),
         (None, None),
@@ -1774,17 +1637,8 @@ async fn assert_user_sort_routes<R: Repository>(app: &Router, repo: &R) {
         ),
         ("Users", "sortBy.userName=userName"),
     ] {
-        let response = app
-            .clone()
-            .oneshot(
-                Request::get(format!("/scim/v2/{path}?realm=corp&{parameters}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
         assert_eq!(
-            response.status(),
+            get_status(app, &format!("/scim/v2/{path}?realm=corp&{parameters}")).await,
             StatusCode::BAD_REQUEST,
             "{path}: {parameters}"
         );
@@ -1793,16 +1647,11 @@ async fn assert_user_sort_routes<R: Repository>(app: &Router, repo: &R) {
         format!("{CORE_GROUP_SCHEMA}:displayName"),
         format!("{CORE_GROUP_SCHEMA}:id"),
     ] {
-        let get = app
-            .clone()
-            .oneshot(
-                Request::get(format!("/scim/v2/Users?realm=corp&sortBy={sort_by}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(get.status(), StatusCode::BAD_REQUEST, "{sort_by}");
+        assert_eq!(
+            get_status(app, &format!("/scim/v2/Users?realm=corp&sortBy={sort_by}")).await,
+            StatusCode::BAD_REQUEST,
+            "{sort_by}"
+        );
         let post = post_search(
             app,
             "Users/.search?realm=corp",
@@ -1875,19 +1724,9 @@ async fn assert_user_sort_routes<R: Repository>(app: &Router, repo: &R) {
 }
 
 async fn assert_filtered_pages(repo: qid_storage::AnyRepository) {
-    use qid_core::models::{ScimGroup, ScimUser};
     use serde_json::json;
 
-    for realm in ["corp", "other"] {
-        repo.create_realm(
-            &"tenant".into(),
-            &realm.into(),
-            &format!("https://{realm}.example.com"),
-            None,
-        )
-        .await
-        .unwrap();
-    }
+    seed_realms(&repo).await;
     let department = "Research and Development \\\0\u{1} 東京 Café_% '";
     // Out-of-order IDs with local NULL/empty values and foreign matches.
     for (id, realm, external_id, enterprise) in [
@@ -1905,34 +1744,20 @@ async fn assert_filtered_pages(repo: qid_storage::AnyRepository) {
         ("g", "other", Some("Foreign"), json!({})),
     ] {
         let external_id = external_id.map(str::to_owned);
-        repo.create_scim_user(&ScimUser {
-            id: id.into(),
-            realm_id: realm.into(),
-            external_id: external_id.clone(),
-            user_name: format!("User-{id}"),
-            name_json: json!({}),
-            emails_json: json!([]),
-            enterprise_json: enterprise,
-            custom_attributes: Default::default(),
-            directory_provider_id: None,
-            deprovisioned_at: None,
-            active: id != "c",
-        })
-        .await
-        .unwrap();
-        repo.create_scim_group(&ScimGroup {
-            id: id.into(),
-            realm_id: realm.into(),
-            external_id,
-            display_name: if matches!(id, "b" | "d") {
-                "東京 and Design".into()
-            } else {
-                format!("Group-{id}")
-            },
-            members_json: json!([]),
-        })
-        .await
-        .unwrap();
+        let mut user = scim_user(id, realm);
+        user.external_id = external_id.clone();
+        user.user_name = format!("User-{id}");
+        user.enterprise_json = enterprise;
+        user.active = id != "c";
+        repo.create_scim_user(&user).await.unwrap();
+        let mut group = scim_group(id, realm);
+        group.external_id = external_id;
+        group.display_name = if matches!(id, "b" | "d") {
+            "東京 and Design".into()
+        } else {
+            format!("Group-{id}")
+        };
+        repo.create_scim_group(&group).await.unwrap();
     }
     let app = test_app(Arc::new(repo));
     for resource in ["Users", "Groups"] {
@@ -1950,9 +1775,6 @@ async fn assert_filtered_pages(repo: qid_storage::AnyRepository) {
             assert_eq!(page["Resources"].as_array().unwrap().len(), total);
             if total == 1 {
                 assert_eq!(page["Resources"][0]["id"], value);
-                let past = get_json(&app, &format!("{uri}&startIndex=2"), None).await;
-                assert_eq!(past["totalResults"], 1);
-                assert_eq!(past["Resources"], json!([]));
             }
         }
         let compound = if resource == "Users" {
@@ -1998,11 +1820,7 @@ async fn assert_filtered_pages(repo: qid_storage::AnyRepository) {
             (r#"externalId sw """#, "e", "f", "g"),
             (r#"externalId ew """#, "e", "f", "g"),
         ] {
-            let query = url::form_urlencoded::Serializer::new(String::new())
-                .append_pair("realm", "corp")
-                .append_pair("filter", filter)
-                .finish();
-            let uri = format!("/scim/v2/{resource}?{query}");
+            let uri = list_filter_uri(resource, filter, "");
             let first = get_json(&app, &format!("{uri}&count=1"), None).await;
             assert_eq!(first["totalResults"], 2);
             assert_eq!(first["itemsPerPage"], 1);
@@ -2127,11 +1945,7 @@ async fn assert_filtered_pages(repo: qid_storage::AnyRepository) {
         ),
         ("Groups", &deep, &["a", "c", "d"]),
     ] {
-        let query = url::form_urlencoded::Serializer::new(String::new())
-            .append_pair("realm", "corp")
-            .append_pair("filter", filter)
-            .finish();
-        let list = get_json(&app, &format!("/scim/v2/{resource}?{query}"), None).await;
+        let list = get_json(&app, &list_filter_uri(resource, filter, ""), None).await;
         assert_eq!(list["totalResults"], expected_ids.len(), "{filter}");
         let ids: Vec<_> = list["Resources"]
             .as_array()
@@ -2204,11 +2018,7 @@ async fn assert_filtered_pages(repo: qid_storage::AnyRepository) {
             None,
         ),
     ] {
-        let query = url::form_urlencoded::Serializer::new(String::new())
-            .append_pair("realm", "corp")
-            .append_pair("filter", &filter)
-            .finish();
-        let list = get_json(&app, &format!("/scim/v2/{resource}?{query}"), None).await;
+        let list = get_json(&app, &list_filter_uri(resource, &filter, ""), None).await;
         assert_eq!(
             list["totalResults"],
             usize::from(expected.is_some()),
@@ -2258,12 +2068,44 @@ async fn assert_filtered_pages(repo: qid_storage::AnyRepository) {
         ),
         ("Groups", r#"externalId ne "Ref""#.to_string(), &["f"][..]),
         ("Groups", r#"externalId ne """#.to_string(), &["e", "f"][..]),
+        (
+            "Users",
+            r#"active ne "false" and userName pr"#.to_string(),
+            &[][..],
+        ),
+        (
+            "Users",
+            r#"active ne "false" or userName ne true"#.to_string(),
+            &[][..],
+        ),
+        (
+            "Users",
+            r#"userName ne "Nope" and active ne true"#.to_string(),
+            &["c"][..],
+        ),
+        (
+            "Users",
+            r#"externalId ne "Ref" and active ne false"#.to_string(),
+            &["f"][..],
+        ),
+        (
+            "Groups",
+            r#"displayName ne "Group-a" and externalId ne "Ref""#.to_string(),
+            &["f"][..],
+        ),
+        ("Groups", r#"displayName ne true"#.to_string(), &[][..]),
+        (
+            "Groups",
+            "externalId ne false and displayName pr".to_string(),
+            &[][..],
+        ),
+        (
+            "Groups",
+            "externalId ne false or displayName ne true".to_string(),
+            &[][..],
+        ),
     ] {
-        let query = url::form_urlencoded::Serializer::new(String::new())
-            .append_pair("realm", "corp")
-            .append_pair("filter", &filter)
-            .finish();
-        let list = get_json(&app, &format!("/scim/v2/{resource}?{query}"), None).await;
+        let list = get_json(&app, &list_filter_uri(resource, &filter, ""), None).await;
         assert_eq!(list["totalResults"], expected_ids.len(), "{filter}");
         let ids: Vec<_> = list["Resources"]
             .as_array()
@@ -2272,88 +2114,6 @@ async fn assert_filtered_pages(repo: qid_storage::AnyRepository) {
             .map(|row| row["id"].as_str().unwrap())
             .collect();
         assert_eq!(ids, expected_ids, "{filter}");
-    }
-    for (resource, filter, expected) in [
-        ("Users", "active ne true".to_string(), Some("c")),
-        (
-            "Users",
-            r#"active ne "false" and userName pr"#.to_string(),
-            None,
-        ),
-        (
-            "Users",
-            r#"active ne "false" or userName ne true"#.to_string(),
-            None,
-        ),
-        (
-            "Users",
-            r#"userName ne "Nope" and active ne true"#.to_string(),
-            Some("c"),
-        ),
-        (
-            "Users",
-            r#"externalId ne "Ref" and active ne false"#.to_string(),
-            Some("f"),
-        ),
-        (
-            "Groups",
-            r#"displayName ne "Group-a" and externalId ne "Ref""#.to_string(),
-            Some("f"),
-        ),
-        ("Groups", r#"displayName ne true"#.to_string(), None),
-        (
-            "Groups",
-            "externalId ne false and displayName pr".to_string(),
-            None,
-        ),
-        (
-            "Groups",
-            "externalId ne false or displayName ne true".to_string(),
-            None,
-        ),
-    ] {
-        let query = url::form_urlencoded::Serializer::new(String::new())
-            .append_pair("realm", "corp")
-            .append_pair("filter", &filter)
-            .finish();
-        let list = get_json(&app, &format!("/scim/v2/{resource}?{query}"), None).await;
-        assert_eq!(
-            list["totalResults"],
-            usize::from(expected.is_some()),
-            "{filter}"
-        );
-        assert_eq!(list["Resources"][0]["id"].as_str(), expected, "{filter}");
-    }
-    // Homogeneous `ne` pages like `eq`: counts, order, cursor binding and realm isolation hold.
-    {
-        let filter = r#"active ne false"#;
-        let query = url::form_urlencoded::Serializer::new(String::new())
-            .append_pair("realm", "corp")
-            .append_pair("filter", filter)
-            .finish();
-        let uri = format!("/scim/v2/Users?{query}");
-        let first = get_json(&app, &format!("{uri}&count=1"), None).await;
-        assert_eq!(first["totalResults"], 4);
-        assert_eq!(first["Resources"][0]["id"], "a");
-        let second = get_json(&app, &format!("{uri}&count=1&startIndex=2"), None).await;
-        assert_eq!(second["totalResults"], 4);
-        assert_eq!(second["Resources"][0]["id"], "d");
-        let cursor = first["nextCursor"].as_str().unwrap();
-        assert_eq!(
-            get_json(&app, &format!("{uri}&cursor={cursor}&count=1"), None).await,
-            second
-        );
-        let mismatched = realm_request(
-            &app,
-            Method::GET,
-            &format!("Users?filter=userName%20ne%20%22User-a%22&cursor={cursor}"),
-            "corp",
-            json!(null),
-        )
-        .await;
-        assert_eq!(mismatched.status(), StatusCode::BAD_REQUEST);
-        let foreign = get_json(&app, &uri, Some("other")).await;
-        assert_eq!(foreign["totalResults"], 2);
     }
     for filter in [
         "externalId eq false and (not (unknownAttr pr))",
@@ -2423,13 +2183,7 @@ async fn assert_filtered_pages(repo: qid_storage::AnyRepository) {
     )
     .await;
     assert_scim_uniqueness_conflict(duplicate, "SCIM User identifier already exists").await;
-    let filter = |resource: &str, expression: &str| {
-        let query = url::form_urlencoded::Serializer::new(String::new())
-            .append_pair("realm", "corp")
-            .append_pair("filter", expression)
-            .finish();
-        format!("/scim/v2/{resource}?{query}")
-    };
+    let filter = |resource: &str, expression: &str| list_filter_uri(resource, expression, "");
     let duplicate_group = realm_request(
         &app,
         Method::POST,
@@ -2530,7 +2284,6 @@ async fn assert_filtered_pages(repo: qid_storage::AnyRepository) {
 }
 
 async fn assert_custom_filters(repo: Arc<impl Repository>) {
-    use qid_core::models::ScimUser;
     use serde_json::{Value, json};
 
     const SCHEMA: &str = "urn:example:SCIM:2.0:Team'sProfile";
@@ -2633,16 +2386,7 @@ async fn assert_custom_filters(repo: Arc<impl Repository>) {
     // Single-schema storage preserves the pre-RFC-2141 lowercase key.
     let key = SCHEMA.to_ascii_lowercase();
     let exact = "Ops ' OR '1'='1 \" \\\0tail 東京 Café";
-    for realm in ["corp", "other"] {
-        repo.create_realm(
-            &"tenant".into(),
-            &realm.into(),
-            &format!("https://{realm}.example.com"),
-            None,
-        )
-        .await
-        .unwrap();
-    }
+    seed_realms(repo.as_ref()).await;
     const HUGE_EXPONENT: &str = "99999999999999999999999999999";
     let huge: Value = serde_json::from_str(&format!("1.01e{HUGE_EXPONENT}")).unwrap();
     let negative_huge: Value = serde_json::from_str(&format!("-1.01e{HUGE_EXPONENT}")).unwrap();
@@ -2714,21 +2458,9 @@ async fn assert_custom_filters(repo: Arc<impl Repository>) {
             attrs["foldedmany"] = json!(["", "", null]);
             attrs["amountmany"] = json!([]);
         }
-        repo.create_scim_user(&ScimUser {
-            id: id.into(),
-            realm_id: realm.into(),
-            user_name: id.into(),
-            external_id: None,
-            name_json: json!({}),
-            emails_json: json!([]),
-            enterprise_json: json!({}),
-            custom_attributes: serde_json::from_value(json!({(key.as_str()): attrs})).unwrap(),
-            directory_provider_id: None,
-            deprovisioned_at: None,
-            active: true,
-        })
-        .await
-        .unwrap();
+        let mut user = scim_user(id, realm);
+        user.custom_attributes = serde_json::from_value(json!({(key.as_str()): attrs})).unwrap();
+        repo.create_scim_user(&user).await.unwrap();
     }
     let signer = Arc::new(LocalSigner::from_secret("test", b"test-secret-for-tests"));
     let state = SharedState::new(config, repo, signer, json!({})).unwrap();

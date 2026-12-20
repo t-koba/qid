@@ -960,6 +960,32 @@ impl RealmConfig {
     }
 
     fn validate(&self) -> QidResult<()> {
+        self.validate_oidc_logout()?;
+        self.client_callback_destinations.validate(&self.id)?;
+        self.protocols.workload.validate(&self.id)?;
+        self.protocols.aauth.validate(&self.id)?;
+        self.protocols.ciam.attestation.validate(&self.id)?;
+        self.validate_network_aaa()?;
+        self.validate_realm_identity()?;
+        self.validate_pairwise_subjects()?;
+        self.validate_policy_bundles()?;
+        self.validate_oidc_flows()?;
+        self.validate_iga_access_request()?;
+        self.validate_oauth()?;
+        self.validate_clients()?;
+        self.validate_directory()?;
+        self.validate_saml()?;
+        self.validate_federation()?;
+        self.validate_inbound_providers()?;
+        self.validate_scim()?;
+        self.validate_pep_registrations()?;
+        self.validate_sessions()?;
+        self.validate_authentication()?;
+        self.validate_vc()?;
+        Ok(())
+    }
+
+    fn validate_oidc_logout(&self) -> QidResult<()> {
         if self.protocols.oidc.logout.max_pending_deliveries == 0 {
             return Err(QidError::Config {
                 message: format!(
@@ -968,10 +994,10 @@ impl RealmConfig {
                 ),
             });
         }
-        self.client_callback_destinations.validate(&self.id)?;
-        self.protocols.workload.validate(&self.id)?;
-        self.protocols.aauth.validate(&self.id)?;
-        self.protocols.ciam.attestation.validate(&self.id)?;
+        Ok(())
+    }
+
+    fn validate_network_aaa(&self) -> QidResult<()> {
         let network_aaa = &self.protocols.network_aaa;
         if network_aaa.radius {
             network_aaa
@@ -1003,6 +1029,10 @@ impl RealmConfig {
         network_aaa.validate_accounting_sink_record_timeout_seconds(&self.id)?;
         network_aaa.validate_coa_tls(&self.id)?;
         network_aaa.eap_tls_users_by_fingerprint(&self.id)?;
+        Ok(())
+    }
+
+    fn validate_realm_identity(&self) -> QidResult<()> {
         if self.id.trim().is_empty() {
             return Err(QidError::Config {
                 message: "realm id must not be empty".to_string(),
@@ -1026,6 +1056,10 @@ impl RealmConfig {
                 message: format!("realm {} issuer is not a valid URL: {e}", self.id),
             });
         }
+        Ok(())
+    }
+
+    fn validate_pairwise_subjects(&self) -> QidResult<()> {
         if let Some(secret) = &self.pairwise_subject_secret
             && secret.as_bytes().len() < PAIRWISE_SUBJECT_SECRET_MIN_BYTES
         {
@@ -1059,6 +1093,10 @@ impl RealmConfig {
                 });
             }
         }
+        Ok(())
+    }
+
+    fn validate_policy_bundles(&self) -> QidResult<()> {
         if self
             .policy
             .bundles
@@ -1074,6 +1112,10 @@ impl RealmConfig {
                 ),
             });
         }
+        Ok(())
+    }
+
+    fn validate_oidc_flows(&self) -> QidResult<()> {
         if self.protocols.oidc.implicit.enabled {
             return Err(QidError::Config {
                 message: format!("realm {} enables forbidden implicit flow", self.id),
@@ -1094,7 +1136,10 @@ impl RealmConfig {
                 ),
             });
         }
-        self.validate_iga_access_request()?;
+        Ok(())
+    }
+
+    fn validate_oauth(&self) -> QidResult<()> {
         self.protocols.oauth.validate(&self.id)?;
         // Audiences and resource indicators share one identifier space:
         // discovery resolves a bare identifier against both, so an
@@ -1122,6 +1167,10 @@ impl RealmConfig {
                 }
             }
         }
+        Ok(())
+    }
+
+    fn validate_clients(&self) -> QidResult<()> {
         let mut seen_client_ids = std::collections::HashSet::new();
         let mut seen_registration_ids = std::collections::HashSet::new();
         for client in &self.clients {
@@ -1144,6 +1193,10 @@ impl RealmConfig {
                 });
             }
         }
+        Ok(())
+    }
+
+    fn validate_directory(&self) -> QidResult<()> {
         if self.protocols.directory.enabled {
             let mut seen_provider_ids = std::collections::HashSet::new();
             for p in &self.protocols.directory.providers {
@@ -1181,7 +1234,10 @@ impl RealmConfig {
                 }
             }
         }
+        Ok(())
+    }
 
+    fn validate_saml(&self) -> QidResult<()> {
         let mut seen_saml_sp_entity_ids = std::collections::HashSet::new();
         if self.protocols.saml.sign_metadata
             && self
@@ -1322,6 +1378,10 @@ impl RealmConfig {
                 ),
             });
         }
+        Ok(())
+    }
+
+    fn validate_federation(&self) -> QidResult<()> {
         if self.protocols.federation.transaction_ttl_seconds == 0 {
             return Err(QidError::Config {
                 message: format!(
@@ -1366,6 +1426,10 @@ impl RealmConfig {
                 ),
             });
         }
+        Ok(())
+    }
+
+    fn validate_inbound_providers(&self) -> QidResult<()> {
         for provider in &self.protocols.federation.inbound_providers {
             if !is_stable_provider_id(&provider.id) {
                 return Err(QidError::Config {
@@ -1523,6 +1587,10 @@ impl RealmConfig {
             &self.id,
             &self.protocols.federation.inbound_providers,
         )?;
+        Ok(())
+    }
+
+    fn validate_scim(&self) -> QidResult<()> {
         let scim = &self.protocols.scim;
         for (key, limit) in [
             ("max_bulk_operations", scim.max_bulk_operations),
@@ -1559,6 +1627,10 @@ impl RealmConfig {
                 validate_scim_event_callback_allowed_host(host, &self.id)?;
             }
         }
+        Ok(())
+    }
+
+    fn validate_pep_registrations(&self) -> QidResult<()> {
         let mut seen_registration_names = std::collections::HashSet::new();
         for registration in &self.pep_registrations.registrations {
             if !seen_registration_names.insert(&registration.name) {
@@ -1609,8 +1681,16 @@ impl RealmConfig {
                 }
             }
         }
+        Ok(())
+    }
+
+    fn validate_sessions(&self) -> QidResult<()> {
         self.sessions.browser.validate(&self.id)?;
         self.sessions.refresh_tokens.validate(&self.id)?;
+        Ok(())
+    }
+
+    fn validate_authentication(&self) -> QidResult<()> {
         self.authentication.password.validate(&self.id)?;
         self.authentication.mfa.totp.validate(&self.id)?;
         self.authentication.mfa.push.validate()?;
@@ -1646,6 +1726,10 @@ impl RealmConfig {
                 ),
             });
         }
+        Ok(())
+    }
+
+    fn validate_vc(&self) -> QidResult<()> {
         if self.protocols.vc.max_credential_lifetime_seconds == 0 {
             return Err(QidError::Config {
                 message: format!(

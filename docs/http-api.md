@@ -334,9 +334,10 @@ challenges are unchanged. This is scoped §5.2 behavior only, not a broader RFC
 6749 conformance claim.
 
 An explicit `audience` or `resource` at the token endpoint must match a
-registered `protocols.oauth.resource_servers` target. A realm without resource
-servers has no registered targets: untargeted grants keep the client-id
-audience fallback, while explicit targets are rejected. A resource server that
+registered `protocols.oauth.resource_servers` target. An untargeted grant keeps
+the client-id audience fallback, whether or not the realm configures resource
+servers, while an explicit target that matches no registered server is
+rejected. A resource server that
 verifies tokens locally should not accept an audience qid did not validate
 against its configuration. Re-resolution applies when a refresh token mints a
 new access token; it does not revoke access tokens already issued, which an

@@ -440,6 +440,9 @@ pub fn resolve_token_audience(
 
 /// Resolve an authorization target and its scope ceiling, without asserting
 /// sender proof. Proof is checked by `resolve_token_audience` at issuance.
+/// A request that names no target resolves to no audience at all; issuance
+/// then falls back to the client audience, exactly as in a realm without
+/// resource servers.
 pub fn resolve_authorization_audience(
     realm: &RealmConfig,
     requested_audiences: &[String],
@@ -487,12 +490,6 @@ pub fn resolve_authorization_audience(
         }
         selected_servers.push(server);
         audiences.insert(server.audience.clone());
-    }
-    if audiences.is_empty() {
-        return Err(QidError::BadRequest {
-            message: "audience or resource is required when OAuth resource servers are configured"
-                .to_string(),
-        });
     }
     validate_scopes_per_target(scopes, &selected_servers)?;
     Ok(audiences.into_iter().collect())
@@ -872,6 +869,22 @@ mod tests {
             require_sender_constraint: false,
             high_risk: false,
         }
+    }
+
+    #[test]
+    fn untargeted_grants_need_no_resource_in_realms_with_servers() {
+        let realm = realm_with_resource_servers(vec![server("api://reader", vec!["read"])]);
+        // A plain OIDC login names no target: it must resolve to no audience
+        // instead of being refused for lacking one.
+        assert_eq!(
+            super::resolve_token_audience(&realm, &[], &[], &["openid".to_string()], None).unwrap(),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            super::resolve_authorization_audience(&realm, &[], &[], &["openid".to_string()])
+                .unwrap(),
+            Vec::<String>::new()
+        );
     }
 
     #[test]

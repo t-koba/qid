@@ -500,9 +500,13 @@ mod agent_verify_tests {
     }
 
     #[tokio::test]
-    async fn tampered_components_rejected() {
+    async fn signature_rejections() {
+        use AauthVerifyError::{InvalidSignature, UnknownKey};
+
         let fixture = fixture().await;
         let (public_jwk, private) = ed_keys();
+        let (_, other_private) = ed_keys();
+        let (stranger_jwk, stranger_private) = ed_keys();
         enroll(
             &fixture,
             "aauth:alice@example.com",
@@ -511,86 +515,59 @@ mod agent_verify_tests {
             NOW + 3600,
         )
         .await;
-        let base_request = signed_request(
-            "GET",
-            "ps.example.com",
-            "/resource",
-            &public_jwk,
-            |base| ed_sign(&private, base),
-            "sig1",
-            &components(),
-            NOW,
-            Some("EdDSA"),
-        );
-        for (component, tamper) in [
-            (
-                "path",
-                (|request: &mut AauthSignedRequest| request.path = "/other".into())
-                    as fn(&mut AauthSignedRequest),
-            ),
-            ("method", |request| request.method = "POST".into()),
-            ("authority", |request| {
-                request.authority = "evil.example.com".into();
-            }),
-        ] {
+        let signed = |key: &serde_json::Value, private: &str| {
+            signed_request(
+                "GET",
+                "ps.example.com",
+                "/resource",
+                key,
+                |base| ed_sign(private, base),
+                "sig1",
+                &components(),
+                NOW,
+                Some("EdDSA"),
+            )
+        };
+        let base_request = signed(&public_jwk, &private);
+        let tampered = |tamper: fn(&mut AauthSignedRequest)| {
             let mut request = base_request.clone();
             tamper(&mut request);
+            request
+        };
+        let cases = [
+            (
+                "tampered path",
+                tampered(|request| request.path = "/other".into()),
+                InvalidSignature,
+            ),
+            (
+                "tampered method",
+                tampered(|request| request.method = "POST".into()),
+                InvalidSignature,
+            ),
+            (
+                "tampered authority",
+                tampered(|request| request.authority = "evil.example.com".into()),
+                InvalidSignature,
+            ),
+            (
+                "wrong private key",
+                signed(&public_jwk, &other_private),
+                InvalidSignature,
+            ),
+            (
+                "unknown key",
+                signed(&stranger_jwk, &stranger_private),
+                UnknownKey,
+            ),
+        ];
+        for (name, request, expected) in cases {
             assert_eq!(
                 verify(&fixture, &request, NOW).await,
-                Err(AauthVerifyError::InvalidSignature),
-                "{component}"
+                Err(expected),
+                "{name}"
             );
         }
-        fixture.close().await;
-    }
-
-    #[tokio::test]
-    async fn wrong_private_key_and_unknown_key() {
-        let fixture = fixture().await;
-        let (public_jwk, _) = ed_keys();
-        let (_, other_private) = ed_keys();
-        enroll(
-            &fixture,
-            "aauth:alice@example.com",
-            public_jwk.clone(),
-            NOW - 100,
-            NOW + 3600,
-        )
-        .await;
-        // Presented key is enrolled, but the signature comes from another key.
-        let request = signed_request(
-            "GET",
-            "ps.example.com",
-            "/resource",
-            &public_jwk,
-            |base| ed_sign(&other_private, base),
-            "sig1",
-            &components(),
-            NOW,
-            Some("EdDSA"),
-        );
-        assert_eq!(
-            verify(&fixture, &request, NOW).await,
-            Err(AauthVerifyError::InvalidSignature)
-        );
-        // A valid signature from an unenrolled key is unknown_key, not a
-        // signature failure.
-        let (stranger_jwk, stranger_private) = ed_keys();
-        let stranger = signed_request(
-            "GET",
-            "ps.example.com",
-            "/resource",
-            &stranger_jwk,
-            |base| ed_sign(&stranger_private, base),
-            "sig1",
-            &components(),
-            NOW,
-            Some("EdDSA"),
-        );
-        assert_eq!(
-            verify(&fixture, &stranger, NOW).await,
-            Err(AauthVerifyError::UnknownKey)
-        );
         fixture.close().await;
     }
 

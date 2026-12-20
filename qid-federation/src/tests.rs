@@ -582,16 +582,20 @@ fn trust_chain_depth_counts_leaf_and_anchor_before_decoding() {
     let (signer, jwks) = es256_issuer("chain-key");
     let anchors = vec![TrustAnchor {
         jwks: Some(jwks.clone()),
-        required_trust_marks: vec![],
-        trusted_trust_mark_issuers: vec![],
-        trust_mark_issuer_keys: vec![],
         allowed_redirect_hosts: vec!["rp.example".to_string()],
         ..trust_anchor()
     }];
     let subject = "https://rp.example";
-    let err = validate_trust_chain(subject, &chain, &anchors, 200, 5).unwrap_err();
-    assert_eq!(federation_error_code(&err), "trust_chain_too_deep");
-    validate_trust_chain(subject, &chain, &anchors, 200, 6).unwrap();
+    for (max_depth, expected) in [(5, Some("trust_chain_too_deep")), (6, None)] {
+        match validate_trust_chain(subject, &chain, &anchors, 200, max_depth) {
+            Ok(_) => assert_eq!(expected, None, "max depth {max_depth}"),
+            Err(err) => assert_eq!(
+                Some(federation_error_code(&err)),
+                expected,
+                "max depth {max_depth}"
+            ),
+        }
+    }
     let mut signed = chain
         .iter_mut()
         .map(|statement| {
@@ -606,223 +610,158 @@ fn trust_chain_depth_counts_leaf_and_anchor_before_decoding() {
 }
 
 #[test]
-fn trust_chain_validates_to_anchor_and_enables_client_trust() {
-    let chain = full_chain();
-    let anchors = vec![TrustAnchor {
-        required_trust_marks: vec!["https://trust.example/marks/verified".to_string()],
-        allowed_redirect_hosts: vec!["rp.example".to_string()],
-        ..trust_anchor()
-    }];
+fn trust_chain_validation_cases() {
+    const VERIFIED: &str = "https://trust.example/marks/verified";
 
-    let validation = validate_trust_chain("https://rp.example", &chain, &anchors, 200, 5).unwrap();
+    fn policy_anchor() -> Vec<TrustAnchor> {
+        vec![TrustAnchor {
+            required_trust_marks: vec![VERIFIED.to_string()],
+            allowed_redirect_hosts: vec!["rp.example".to_string()],
+            ..trust_anchor()
+        }]
+    }
+    fn leaf_relying_party(chain: &mut [EntityStatement]) -> &mut OpenIdRelyingPartyMetadata {
+        chain[0]
+            .metadata
+            .as_mut()
+            .unwrap()
+            .openid_relying_party
+            .as_mut()
+            .unwrap()
+    }
+    type Mutation = fn(&mut Vec<EntityStatement>);
+    type Check = fn(&TrustChainValidation);
 
-    assert_eq!(validation.trust_anchor, "https://anchor.example");
-    assert!(validation.automatic_client_trust);
-    assert_eq!(
-        validation
-            .effective_openid_relying_party
-            .as_ref()
-            .unwrap()
-            .redirect_uris
-            .as_ref()
-            .unwrap()
-            .as_slice(),
-        vec!["https://rp.example/callback"]
-    );
-    assert!(
-        validation
-            .trust_marks
-            .contains(&"https://trust.example/marks/verified".to_string())
-    );
-}
-#[test]
-fn trust_chain_rejects_malformed_structure() {
-    let anchors = vec![TrustAnchor {
-        required_trust_marks: vec!["https://trust.example/marks/verified".to_string()],
-        allowed_redirect_hosts: vec!["rp.example".to_string()],
-        ..trust_anchor()
-    }];
-    type ChainMutation = fn(&mut Vec<EntityStatement>);
-    let cases: [(&str, ChainMutation, &str); 3] = [
-        (
-            "subordinate statement naming another entity",
-            |chain| chain[1].sub = "https://other.example".to_string(),
-            "broken_issuer_link",
-        ),
-        (
-            "leaf EC not self-issued",
-            |chain| chain[0].iss = "https://anchor.example".to_string(),
-            "leaf_ec_not_self_issued",
-        ),
-        (
-            "leaf authority hint naming another superior",
-            |chain| chain[0].authority_hints = vec!["https://other.example".to_string()],
-            "missing_authority_hint",
-        ),
+    #[rustfmt::skip]
+    let rejects: [(&str, Mutation, &str); 4] = [
+        ("subordinate statement naming another entity", |chain| chain[1].sub = "https://other.example".to_string(), "broken_issuer_link"),
+        ("leaf EC not self-issued", |chain| chain[0].iss = "https://anchor.example".to_string(), "leaf_ec_not_self_issued"),
+        ("leaf authority hint naming another superior", |chain| chain[0].authority_hints = vec!["https://other.example".to_string()], "missing_authority_hint"),
+        // The anchor's redirect-host allowlist applies to the leaf metadata.
+        ("redirect host outside anchor policy", |chain| {
+            let rp = leaf_relying_party(chain);
+            rp.redirect_uris
+                .as_mut()
+                .unwrap()
+                .push("https://evil.example/callback".to_string());
+            rp.grant_types.as_mut().unwrap().push("implicit".to_string());
+        }, "redirect_host_not_allowed"),
     ];
-    for (name, mutate, expected) in cases {
+    for (name, mutate, expected) in rejects {
         let mut chain = full_chain();
         mutate(&mut chain);
-        let err = validate_trust_chain("https://rp.example", &chain, &anchors, 200, 5).unwrap_err();
+        let err = validate_trust_chain("https://rp.example", &chain, &policy_anchor(), 200, 5)
+            .unwrap_err();
         assert_eq!(federation_error_code(&err), expected, "{name}");
     }
 
-    // Hints on statements other than the leaf EC are ignored: subordinate
-    // statements carried in a fetched chain name no authorities of their own.
-    let mut chain = full_chain();
-    chain[1].authority_hints = vec!["https://other.example".to_string()];
-    chain[2].authority_hints = vec!["https://other.example".to_string()];
-    validate_trust_chain("https://rp.example", &chain, &anchors, 200, 5)
-        .expect("non-leaf authority hints are ignored");
-}
+    fn assert_trusted_relying_party(validation: &TrustChainValidation) {
+        assert_eq!(validation.trust_anchor, "https://anchor.example");
+        assert!(validation.automatic_client_trust);
+        let rp = validation.effective_openid_relying_party.as_ref().unwrap();
+        assert_eq!(
+            rp.redirect_uris.as_ref().unwrap().as_slice(),
+            vec!["https://rp.example/callback"]
+        );
+        assert_eq!(
+            rp.grant_types.as_ref().unwrap().as_slice(),
+            vec!["authorization_code"]
+        );
+        assert_eq!(validation.trust_marks, vec![VERIFIED.to_string()]);
+    }
 
-#[test]
-fn trust_chain_accepts_single_token_anchor_ec() {
+    #[rustfmt::skip]
+    let accepts: [(&str, Mutation, Check); 2] = [
+        // A valid chain aggregates its anchor, trust marks and effective metadata,
+        // with weak grant types filtered out.
+        ("valid chain enables client trust", |chain| {
+            leaf_relying_party(chain).grant_types.as_mut().unwrap().push("implicit".to_string());
+        }, assert_trusted_relying_party),
+        // Hints on statements other than the leaf EC are ignored.
+        ("non-leaf authority hints are ignored", |chain| {
+            chain[1].authority_hints = vec!["https://other.example".to_string()];
+            chain[2].authority_hints = vec!["https://other.example".to_string()];
+        }, assert_trusted_relying_party),
+    ];
+    for (name, mutate, check) in accepts {
+        let mut chain = full_chain();
+        mutate(&mut chain);
+        let validation =
+            validate_trust_chain("https://rp.example", &chain, &policy_anchor(), 200, 5)
+                .unwrap_or_else(|err| panic!("{name}: {err:?}"));
+        check(&validation);
+    }
+
     // A single-token chain where the leaf is the trust-anchor EC itself
-    // validates: the leaf is trivially self-issued and there is no superior
-    // to name in authority hints.
-    let chain = vec![anchor_ec()];
-    let anchors = vec![trust_anchor()];
-
-    let validation = match validate_trust_chain("https://anchor.example", &chain, &anchors, 200, 5)
-    {
-        Ok(validation) => validation,
-        Err(err) => panic!("single-token anchor EC chain must validate: {err:?}"),
-    };
+    // validates: the leaf is trivially self-issued, has no superior to name in
+    // authority hints, and yields no relying-party metadata.
+    let validation = validate_trust_chain(
+        "https://anchor.example",
+        &[anchor_ec()],
+        &[trust_anchor()],
+        200,
+        5,
+    )
+    .expect("single-token anchor EC chain must validate");
     assert_eq!(validation.trust_anchor, "https://anchor.example");
     assert!(!validation.automatic_client_trust);
+    assert!(validation.effective_openid_relying_party.is_none());
+    assert!(validation.trust_marks.is_empty());
 }
 
 #[test]
 fn metadata_policy_validates_redirect_uris_and_allowed_hosts() {
-    let metadata = |uris: &[&str]| OpenIdRelyingPartyMetadata {
-        scope: None,
-        redirect_uris: Some(uris.iter().map(|uri| uri.to_string()).collect()),
-        grant_types: Some(vec!["authorization_code".to_string()]),
-    };
-
-    // Parsed hosts (port, query, scheme case) match the allowlist and the
-    // original URIs are preserved.
-    let uris = [
-        "https://rp.example?return=home",
-        "https://rp.example:8443/cb",
-        "https://RP.EXAMPLE/cb",
-    ];
-    for allow_host in ["rp.example", "RP.EXAMPLE"] {
-        let filtered = apply_metadata_policy(&metadata(&uris), &[allow_host.to_string()])
-            .unwrap_or_else(|err| {
-                panic!("allowlist entry {allow_host} should accept the URIs: {err:?}")
-            });
-        assert_eq!(filtered.redirect_uris, metadata(&uris).redirect_uris);
+    #[derive(Clone, Copy)]
+    enum Expected {
+        Accepted,
+        Rejected(Option<&'static str>),
     }
-
-    // Userinfo in the authority is rejected through the shared validator.
-    for uri in [
-        "https://user@rp.example/cb",
-        "https://@rp.example/cb",
-        "https://user:pass@rp.example/cb",
-    ] {
-        let err =
-            apply_metadata_policy(&metadata(&[uri]), &["rp.example".to_string()]).unwrap_err();
-        assert_eq!(federation_error_code(&err), "invalid_redirect_uri", "{uri}");
+    fn metadata(uris: &[&str]) -> OpenIdRelyingPartyMetadata {
+        OpenIdRelyingPartyMetadata {
+            scope: None,
+            redirect_uris: Some(uris.iter().map(|uri| uri.to_string()).collect()),
+            grant_types: Some(vec!["authorization_code".to_string()]),
+        }
     }
-
-    // Spoofed loopback, wildcard and fragment URIs are rejected.
-    for uri in [
-        "http://localhost.evil.example/cb",
-        "http://127.evil.example/cb",
-        "https://*.rp.example/cb",
-        "https://rp.example/cb#fragment",
-    ] {
-        assert!(
-            apply_metadata_policy(&metadata(&[uri]), &[]).is_err(),
-            "{uri}"
-        );
+    #[rustfmt::skip]
+    let cases: [(&str, &[&str], &[&str], Expected); 6] = [
+        // Parsed hosts (port, query, scheme case) match the allowlist; URIs are preserved.
+        ("allowlisted hosts", &["rp.example"], &["https://rp.example?return=home", "https://rp.example:8443/cb", "https://RP.EXAMPLE/cb"], Expected::Accepted),
+        ("allowlist matching is case-insensitive", &["RP.EXAMPLE"], &["https://rp.example?return=home", "https://rp.example:8443/cb", "https://RP.EXAMPLE/cb"], Expected::Accepted),
+        // Userinfo in the authority is rejected through the shared validator.
+        ("userinfo in authority", &["rp.example"], &["https://user@rp.example/cb", "https://@rp.example/cb", "https://user:pass@rp.example/cb"], Expected::Rejected(Some("invalid_redirect_uri"))),
+        // Spoofed loopback, wildcard and fragment URIs are rejected.
+        ("spoofed or malformed URIs", &[], &["http://localhost.evil.example/cb", "http://127.evil.example/cb", "https://*.rp.example/cb", "https://rp.example/cb#fragment"], Expected::Rejected(None)),
+        // Genuine loopback and an uppercase scheme are accepted.
+        ("genuine loopback and uppercase scheme", &[], &["http://localhost:3000/cb", "http://127.0.0.1:8080/cb", "http://[::1]/cb", "HTTPS://rp.example/cb"], Expected::Accepted),
+        // Userinfo cannot be smuggled in behind an allowlisted host.
+        ("userinfo behind allowlisted host", &["rp.example"], &["https://rp.example@evil.example/cb"], Expected::Rejected(None)),
+    ];
+    for (name, hosts, uris, expected) in cases {
+        let allowed = hosts
+            .iter()
+            .map(|host| host.to_string())
+            .collect::<Vec<_>>();
+        match expected {
+            Expected::Accepted => {
+                let metadata = metadata(uris);
+                let filtered = apply_metadata_policy(&metadata, &allowed)
+                    .unwrap_or_else(|err| panic!("{name}: {err:?}"));
+                assert_eq!(filtered.redirect_uris, metadata.redirect_uris, "{name}");
+            }
+            Expected::Rejected(code) => {
+                for uri in uris {
+                    let metadata = metadata(&[uri]);
+                    let err = apply_metadata_policy(&metadata, &allowed)
+                        .err()
+                        .unwrap_or_else(|| panic!("{name}: {uri} was accepted"));
+                    if let Some(code) = code {
+                        assert_eq!(federation_error_code(&err), code, "{name}: {uri}");
+                    }
+                }
+            }
+        }
     }
-
-    // Genuine loopback and an uppercase scheme are accepted.
-    let allowed = [
-        "http://localhost:3000/cb",
-        "http://127.0.0.1:8080/cb",
-        "http://[::1]/cb",
-        "HTTPS://rp.example/cb",
-    ];
-    let filtered = apply_metadata_policy(&metadata(&allowed), &[]).unwrap();
-    assert_eq!(filtered.redirect_uris, metadata(&allowed).redirect_uris);
-
-    // Userinfo cannot be smuggled in behind an allowlisted host.
-    assert!(
-        apply_metadata_policy(
-            &metadata(&["https://rp.example@evil.example/cb"]),
-            &["rp.example".to_string()]
-        )
-        .is_err()
-    );
-}
-
-#[test]
-fn trust_chain_applies_anchor_redirect_host_policy() {
-    let mut rp = leaf_ec();
-    let relying_party = rp
-        .metadata
-        .as_mut()
-        .and_then(|metadata| metadata.openid_relying_party.as_mut())
-        .unwrap();
-    relying_party
-        .redirect_uris
-        .as_mut()
-        .unwrap()
-        .push("https://evil.example/callback".to_string());
-    relying_party
-        .grant_types
-        .as_mut()
-        .unwrap()
-        .push("implicit".to_string());
-    let chain = vec![
-        rp,
-        intermediate_statement_about_leaf(),
-        anchor_statement_about_intermediate(),
-        anchor_ec(),
-    ];
-    let anchors = vec![TrustAnchor {
-        required_trust_marks: vec!["https://trust.example/marks/verified".to_string()],
-        allowed_redirect_hosts: vec!["rp.example".to_string()],
-        ..trust_anchor()
-    }];
-
-    let err = validate_trust_chain("https://rp.example", &chain, &anchors, 200, 5).unwrap_err();
-
-    assert_eq!(federation_error_code(&err), "redirect_host_not_allowed");
-
-    let mut rp = leaf_ec();
-    let relying_party = rp
-        .metadata
-        .as_mut()
-        .and_then(|metadata| metadata.openid_relying_party.as_mut())
-        .unwrap();
-    relying_party
-        .grant_types
-        .as_mut()
-        .unwrap()
-        .push("implicit".to_string());
-    let chain = vec![
-        rp,
-        intermediate_statement_about_leaf(),
-        anchor_statement_about_intermediate(),
-        anchor_ec(),
-    ];
-    let validation = validate_trust_chain("https://rp.example", &chain, &anchors, 200, 5).unwrap();
-
-    assert_eq!(
-        validation
-            .effective_openid_relying_party
-            .unwrap()
-            .grant_types
-            .as_ref()
-            .unwrap()
-            .as_slice(),
-        vec!["authorization_code"]
-    );
 }
 
 #[test]

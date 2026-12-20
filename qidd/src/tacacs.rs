@@ -213,63 +213,39 @@ async fn handle_connection(
     let mut single_connect = false;
 
     loop {
-        let mut header_bytes = [0u8; 12];
-        let header_read = if single_connect {
-            tokio::time::timeout(
-                single_connect_idle_timeout,
-                read_exact_or_shutdown(&mut reader, &mut header_bytes, &mut shutdown),
-            )
-            .await
-            .unwrap_or(false)
-        } else {
-            read_exact_or_shutdown(&mut reader, &mut header_bytes, &mut shutdown).await
-        };
-        if !header_read {
+        let Some(header_bytes) = read_request_header(
+            &mut reader,
+            &mut shutdown,
+            single_connect,
+            single_connect_idle_timeout,
+        )
+        .await
+        else {
             return;
-        }
-        let request_header = match decode_request_header(&header_bytes) {
-            Some(header) => header,
-            None => return,
         };
-        if first_packet {
-            negotiated = request_header.flags & qid_network::tacacs::FLAG_SINGLE_CONNECT != 0;
-            first_packet = false;
-            bound_session = Some(request_header.session_id);
-        } else if !negotiated && bound_session != Some(request_header.session_id) {
-            // Unnegotiated connections serve exactly the bound session.
-            // Refuse to dispatch any other session_id: close without a
-            // reply (fail closed), without creating pending state or
-            // reaching the password check, like other framing errors.
+        let Some(request_header) = decode_request_header(&header_bytes) else {
+            return;
+        };
+        if !bind_request_session(
+            &request_header,
+            &mut first_packet,
+            &mut negotiated,
+            &mut bound_session,
+        ) {
             return;
         }
         if request_header.flags & qid_network::tacacs::FLAG_UNENCRYPTED != 0 {
             return;
         }
-        if request_header.length > 65536 {
+        let Some(encrypted) = read_request_body(&mut reader, &mut shutdown, &request_header).await
+        else {
+            return;
+        };
+        if !validate_request_framing(&header_bytes, &encrypted) {
             return;
         }
-        let body_len = request_header.length as usize;
-        let mut encrypted = vec![0u8; body_len];
-        if body_len > 0 && !read_exact_or_shutdown(&mut reader, &mut encrypted, &mut shutdown).await
-        {
+        let Some(clear) = deobfuscate_request_body(&encrypted, secret, &request_header) else {
             return;
-        }
-        // Validate the framing with the codec once the full packet is present.
-        let mut full = Vec::with_capacity(12 + body_len);
-        full.extend_from_slice(&header_bytes);
-        full.extend_from_slice(&encrypted);
-        if qid_network::parse_tacacs_header(&full).is_err() {
-            return;
-        }
-        let clear = match tacacs_deobfuscate_body(
-            &encrypted,
-            secret,
-            request_header.session_id,
-            request_header.version,
-            request_header.sequence_number,
-        ) {
-            Ok(clear) => clear,
-            Err(_) => return,
         };
         let reply_sequence = request_header.sequence_number.wrapping_add(1);
         let reply_flags = if first_reply {
@@ -277,31 +253,11 @@ async fn handle_connection(
         } else {
             0
         };
-        let reply_for = |clear_body: Vec<u8>| -> Option<Vec<u8>> {
-            let obfuscated = tacacs_obfuscate_body(
-                &clear_body,
-                secret,
-                request_header.session_id,
-                REPLY_VERSION,
-                reply_sequence,
-            )
-            .ok()?;
-            let header = TacacsHeader {
-                version: REPLY_VERSION,
-                tacacs_type: request_header.tacacs_type,
-                sequence_number: reply_sequence,
-                flags: reply_flags,
-                session_id: request_header.session_id,
-                length: obfuscated.len() as u32,
-            };
-            let mut wire = encode_tacacs_header(&header);
-            wire.extend_from_slice(&obfuscated);
-            Some(wire)
-        };
+        let reply_for = reply_encoder(secret, &request_header, reply_sequence, reply_flags);
 
-        match request_header.tacacs_type {
+        let keep_open = match request_header.tacacs_type {
             TacacsType::Authentication => {
-                let wire = handle_authentication(
+                serve_authentication(
                     request_header.session_id,
                     &clear,
                     &mut pending,
@@ -310,116 +266,343 @@ async fn handle_connection(
                     realm_id,
                     password_policy,
                     failure_budget,
+                    &mut writer,
+                    &mut shutdown,
+                    &reply_for,
+                    &mut first_reply,
+                    &mut single_connect,
+                    negotiated,
                 )
-                .await;
-                let Some(wire_body) = wire else {
-                    return;
-                };
-                // This server only emits GETUSER/GETPASS continuations; any
-                // other status (PASS/FAIL/ERROR, plus RESTART/FOLLOW which we
-                // never emit) completes the session.
-                let terminal = !matches!(
-                    wire_body.first().copied(),
-                    Some(
-                        qid_network::tacacs::AUTHEN_STATUS_GETDATA
-                            | qid_network::tacacs::AUTHEN_STATUS_GETUSER
-                            | qid_network::tacacs::AUTHEN_STATUS_GETPASS
-                    )
-                );
-                let Some(wire) = reply_for(wire_body) else {
-                    return;
-                };
-                if !write_response_or_shutdown(&mut writer, &wire, &mut shutdown).await {
-                    return;
-                }
-                first_reply = false;
-                single_connect = negotiated;
-                if !negotiated && terminal {
-                    return;
-                }
+                .await
             }
             TacacsType::Authorization => {
-                let request = match parse_tacacs_authorization_request(&clear) {
-                    Ok(request) => request,
-                    Err(_) => return,
-                };
-                let (status, arguments) = if tacacs_user_exists(repo, realm_id, &request.user).await
-                {
-                    authorization_pass(request, max_priv_lvl)
-                } else {
-                    (qid_network::tacacs::AUTHOR_STATUS_FAIL, Vec::new())
-                };
-                let clear_body =
-                    match encode_tacacs_authorization_reply(&TacacsAuthorizationReply {
-                        status,
-                        server_msg: String::new(),
-                        data: Vec::new(),
-                        arguments,
-                    }) {
-                        Ok(body) => body,
-                        Err(_) => return,
-                    };
-                let Some(wire) = reply_for(clear_body) else {
-                    return;
-                };
-                if !write_response_or_shutdown(&mut writer, &wire, &mut shutdown).await {
-                    return;
-                }
-                first_reply = false;
-                single_connect = negotiated;
-                // Authorization is a single request/reply exchange: without
-                // negotiation the session (and the connection) ends here.
-                if !negotiated {
-                    return;
-                }
+                serve_authorization(
+                    &clear,
+                    repo,
+                    realm_id,
+                    max_priv_lvl,
+                    &mut writer,
+                    &mut shutdown,
+                    &reply_for,
+                    &mut first_reply,
+                    &mut single_connect,
+                    negotiated,
+                )
+                .await
             }
             TacacsType::Accounting => {
-                let request = match parse_tacacs_accounting_request(&clear) {
-                    Ok(request) => request,
-                    Err(_) => return,
-                };
-                let line = serde_json::json!({
-                    "realm": realm_id,
-                    "user": request.user,
-                    "arguments": request.arguments,
-                    "flags": request.flags,
-                    "authen_method": request.authentication_method,
-                    "priv_lvl": request.privilege_level,
-                    "authen_type": request.authentication_type,
-                    "authen_service": request.authentication_service,
-                    "port": request.port,
-                    "remote_address": request.remote_address,
-                })
-                .to_string();
-                let status = match accounting_sink.record(line).await {
-                    Ok(()) => qid_network::tacacs::ACCT_STATUS_SUCCESS,
-                    Err(_) => qid_network::tacacs::ACCT_STATUS_ERROR,
-                };
-                let clear_body = match encode_tacacs_accounting_reply(&TacacsAccountingReply {
-                    status,
-                    server_msg: String::new(),
-                    data: Vec::new(),
-                }) {
-                    Ok(body) => body,
-                    Err(_) => return,
-                };
-                let Some(wire) = reply_for(clear_body) else {
-                    return;
-                };
-                if !write_response_or_shutdown(&mut writer, &wire, &mut shutdown).await {
-                    return;
-                }
-                first_reply = false;
-                single_connect = negotiated;
-                // Accounting is a single request/reply exchange: without
-                // negotiation the session (and the connection) ends here.
-                if !negotiated {
-                    return;
-                }
+                serve_accounting(
+                    &clear,
+                    realm_id,
+                    &accounting_sink,
+                    &mut writer,
+                    &mut shutdown,
+                    &reply_for,
+                    &mut first_reply,
+                    &mut single_connect,
+                    negotiated,
+                )
+                .await
             }
-            TacacsType::Other(_) => return,
+            TacacsType::Other(_) => false,
+        };
+        if !keep_open {
+            return;
         }
     }
+}
+
+/// Read one 12-byte request header, applying the single-connect idle timeout
+/// once reuse has been negotiated.
+async fn read_request_header<R>(
+    reader: &mut R,
+    shutdown: &mut watch::Receiver<bool>,
+    single_connect: bool,
+    single_connect_idle_timeout: Duration,
+) -> Option<[u8; 12]>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut header_bytes = [0u8; 12];
+    let header_read = if single_connect {
+        tokio::time::timeout(
+            single_connect_idle_timeout,
+            read_exact_or_shutdown(reader, &mut header_bytes, shutdown),
+        )
+        .await
+        .unwrap_or(false)
+    } else {
+        read_exact_or_shutdown(reader, &mut header_bytes, shutdown).await
+    };
+    header_read.then_some(header_bytes)
+}
+
+/// Bind the connection to the first session seen and decide whether a later
+/// header may proceed.
+fn bind_request_session(
+    request_header: &TacacsHeader,
+    first_packet: &mut bool,
+    negotiated: &mut bool,
+    bound_session: &mut Option<u32>,
+) -> bool {
+    if *first_packet {
+        *negotiated = request_header.flags & qid_network::tacacs::FLAG_SINGLE_CONNECT != 0;
+        *first_packet = false;
+        *bound_session = Some(request_header.session_id);
+        return true;
+    }
+    if !*negotiated && *bound_session != Some(request_header.session_id) {
+        // Unnegotiated connections serve exactly the bound session.
+        // Refuse to dispatch any other session_id: close without a
+        // reply (fail closed), without creating pending state or
+        // reaching the password check, like other framing errors.
+        return false;
+    }
+    true
+}
+
+/// Read the request body announced by `request_header`.
+async fn read_request_body<R>(
+    reader: &mut R,
+    shutdown: &mut watch::Receiver<bool>,
+    request_header: &TacacsHeader,
+) -> Option<Vec<u8>>
+where
+    R: AsyncRead + Unpin,
+{
+    if request_header.length > 65536 {
+        return None;
+    }
+    let body_len = request_header.length as usize;
+    let mut encrypted = vec![0u8; body_len];
+    if body_len > 0 && !read_exact_or_shutdown(reader, &mut encrypted, shutdown).await {
+        return None;
+    }
+    Some(encrypted)
+}
+
+/// Validate the framing with the codec once the full packet is present.
+fn validate_request_framing(header_bytes: &[u8; 12], encrypted: &[u8]) -> bool {
+    let mut full = Vec::with_capacity(12 + encrypted.len());
+    full.extend_from_slice(header_bytes);
+    full.extend_from_slice(encrypted);
+    qid_network::parse_tacacs_header(&full).is_ok()
+}
+
+/// Decrypt the request body with the shared secret.
+fn deobfuscate_request_body(
+    encrypted: &[u8],
+    secret: &[u8],
+    request_header: &TacacsHeader,
+) -> Option<Vec<u8>> {
+    tacacs_deobfuscate_body(
+        encrypted,
+        secret,
+        request_header.session_id,
+        request_header.version,
+        request_header.sequence_number,
+    )
+    .ok()
+}
+
+/// Build the encoder for replies to the current request.
+fn reply_encoder<'a>(
+    secret: &'a [u8],
+    request_header: &'a TacacsHeader,
+    reply_sequence: u8,
+    reply_flags: u8,
+) -> impl Fn(Vec<u8>) -> Option<Vec<u8>> + 'a {
+    move |clear_body| {
+        let obfuscated = tacacs_obfuscate_body(
+            &clear_body,
+            secret,
+            request_header.session_id,
+            REPLY_VERSION,
+            reply_sequence,
+        )
+        .ok()?;
+        let header = TacacsHeader {
+            version: REPLY_VERSION,
+            tacacs_type: request_header.tacacs_type,
+            sequence_number: reply_sequence,
+            flags: reply_flags,
+            session_id: request_header.session_id,
+            length: obfuscated.len() as u32,
+        };
+        let mut wire = encode_tacacs_header(&header);
+        wire.extend_from_slice(&obfuscated);
+        Some(wire)
+    }
+}
+
+/// This server only emits GETUSER/GETPASS continuations; any other status
+/// (PASS/FAIL/ERROR, plus RESTART/FOLLOW which we never emit) completes the
+/// session.
+fn authentication_is_terminal(wire_body: &[u8]) -> bool {
+    !matches!(
+        wire_body.first().copied(),
+        Some(
+            qid_network::tacacs::AUTHEN_STATUS_GETDATA
+                | qid_network::tacacs::AUTHEN_STATUS_GETUSER
+                | qid_network::tacacs::AUTHEN_STATUS_GETPASS
+        )
+    )
+}
+
+/// Serve one authentication exchange and return whether the connection stays open.
+#[allow(clippy::too_many_arguments)]
+async fn serve_authentication<W, F>(
+    session_id: u32,
+    clear: &[u8],
+    pending: &mut HashMap<u32, Pending>,
+    repo: &Arc<AnyRepository>,
+    password_contexts: &BTreeMap<String, Arc<dyn PasswordCredentials>>,
+    realm_id: &str,
+    password_policy: PasswordPolicy,
+    failure_budget: &Arc<FailureBudget>,
+    writer: &mut W,
+    shutdown: &mut watch::Receiver<bool>,
+    reply_for: &F,
+    first_reply: &mut bool,
+    single_connect: &mut bool,
+    negotiated: bool,
+) -> bool
+where
+    W: AsyncWrite + Unpin,
+    F: Fn(Vec<u8>) -> Option<Vec<u8>>,
+{
+    let wire = handle_authentication(
+        session_id,
+        clear,
+        pending,
+        repo,
+        password_contexts,
+        realm_id,
+        password_policy,
+        failure_budget,
+    )
+    .await;
+    let Some(wire_body) = wire else {
+        return false;
+    };
+    let terminal = authentication_is_terminal(&wire_body);
+    let Some(wire) = reply_for(wire_body) else {
+        return false;
+    };
+    if !write_response_or_shutdown(writer, &wire, shutdown).await {
+        return false;
+    }
+    *first_reply = false;
+    *single_connect = negotiated;
+    negotiated || !terminal
+}
+
+/// Serve one authorization exchange and return whether the connection stays open.
+#[allow(clippy::too_many_arguments)]
+async fn serve_authorization<W, F>(
+    clear: &[u8],
+    repo: &Arc<AnyRepository>,
+    realm_id: &str,
+    max_priv_lvl: u8,
+    writer: &mut W,
+    shutdown: &mut watch::Receiver<bool>,
+    reply_for: &F,
+    first_reply: &mut bool,
+    single_connect: &mut bool,
+    negotiated: bool,
+) -> bool
+where
+    W: AsyncWrite + Unpin,
+    F: Fn(Vec<u8>) -> Option<Vec<u8>>,
+{
+    let request = match parse_tacacs_authorization_request(clear) {
+        Ok(request) => request,
+        Err(_) => return false,
+    };
+    let (status, arguments) = if tacacs_user_exists(repo, realm_id, &request.user).await {
+        authorization_pass(request, max_priv_lvl)
+    } else {
+        (qid_network::tacacs::AUTHOR_STATUS_FAIL, Vec::new())
+    };
+    let clear_body = match encode_tacacs_authorization_reply(&TacacsAuthorizationReply {
+        status,
+        server_msg: String::new(),
+        data: Vec::new(),
+        arguments,
+    }) {
+        Ok(body) => body,
+        Err(_) => return false,
+    };
+    let Some(wire) = reply_for(clear_body) else {
+        return false;
+    };
+    if !write_response_or_shutdown(writer, &wire, shutdown).await {
+        return false;
+    }
+    *first_reply = false;
+    *single_connect = negotiated;
+    // Authorization is a single request/reply exchange: without
+    // negotiation the session (and the connection) ends here.
+    negotiated
+}
+
+/// Serve one accounting exchange and return whether the connection stays open.
+#[allow(clippy::too_many_arguments)]
+async fn serve_accounting<W, F>(
+    clear: &[u8],
+    realm_id: &str,
+    accounting_sink: &Arc<dyn AccountingLineSink>,
+    writer: &mut W,
+    shutdown: &mut watch::Receiver<bool>,
+    reply_for: &F,
+    first_reply: &mut bool,
+    single_connect: &mut bool,
+    negotiated: bool,
+) -> bool
+where
+    W: AsyncWrite + Unpin,
+    F: Fn(Vec<u8>) -> Option<Vec<u8>>,
+{
+    let request = match parse_tacacs_accounting_request(clear) {
+        Ok(request) => request,
+        Err(_) => return false,
+    };
+    let line = serde_json::json!({
+        "realm": realm_id,
+        "user": request.user,
+        "arguments": request.arguments,
+        "flags": request.flags,
+        "authen_method": request.authentication_method,
+        "priv_lvl": request.privilege_level,
+        "authen_type": request.authentication_type,
+        "authen_service": request.authentication_service,
+        "port": request.port,
+        "remote_address": request.remote_address,
+    })
+    .to_string();
+    let status = match accounting_sink.record(line).await {
+        Ok(()) => qid_network::tacacs::ACCT_STATUS_SUCCESS,
+        Err(_) => qid_network::tacacs::ACCT_STATUS_ERROR,
+    };
+    let clear_body = match encode_tacacs_accounting_reply(&TacacsAccountingReply {
+        status,
+        server_msg: String::new(),
+        data: Vec::new(),
+    }) {
+        Ok(body) => body,
+        Err(_) => return false,
+    };
+    let Some(wire) = reply_for(clear_body) else {
+        return false;
+    };
+    if !write_response_or_shutdown(writer, &wire, shutdown).await {
+        return false;
+    }
+    *first_reply = false;
+    *single_connect = negotiated;
+    // Accounting is a single request/reply exchange: without
+    // negotiation the session (and the connection) ends here.
+    negotiated
 }
 
 fn decode_request_header(bytes: &[u8; 12]) -> Option<TacacsHeader> {

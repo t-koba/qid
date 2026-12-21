@@ -535,52 +535,19 @@ where
         .filter(|candidate| is_safe_return_path(candidate))
         .cloned()
         .unwrap_or_else(|| PERSON_TOKEN_INTERACTION_PATH.to_owned());
-    let render_failure = |status: StatusCode, message: &str| {
-        html_response(
-            status,
-            signin_page(PERSON_TOKEN_FORM_SIGNIN_PATH, &target, Some(message)),
-        )
-    };
     let (email, password) = match (fields.get("email"), fields.get("password")) {
         (Some(email), Some(password)) if !email.is_empty() && !password.is_empty() => {
             (email.clone(), password.clone())
         }
-        _ => return render_failure(StatusCode::BAD_REQUEST, "Sign-in failed."),
+        _ => return signin_failure(StatusCode::BAD_REQUEST, &target, "Sign-in failed."),
     };
-    let auth_result = match qid_session::api::password::authenticate_password_login(
-        &state, &realm.id, &email, &password, &limiter,
+    let auth_result = match authenticate_person_token_signin(
+        &state, &realm, &email, &password, &limiter, &target,
     )
     .await
     {
         Ok(auth_result) => auth_result,
-        Err(error) => {
-            let status =
-                StatusCode::from_u16(error.status_code()).unwrap_or(StatusCode::UNAUTHORIZED);
-            // Mirror the password API status without enumerating users or
-            // echoing the submitted credentials.
-            let message = match status {
-                StatusCode::TOO_MANY_REQUESTS => "Too many sign-in attempts; try again later.",
-                StatusCode::UNAUTHORIZED => "Sign-in failed.",
-                _ => "Sign-in failed.",
-            };
-            let status = if status == StatusCode::UNAUTHORIZED
-                || status == StatusCode::TOO_MANY_REQUESTS
-                || status == StatusCode::BAD_REQUEST
-            {
-                status
-            } else {
-                StatusCode::UNAUTHORIZED
-            };
-            // Server-side failures (storage/config) keep a generic 500 page
-            // rather than the sign-in form so operators can distinguish them.
-            if error.status_code() >= 500 {
-                return html_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    html_error_page("server_error", None),
-                );
-            }
-            return render_failure(status, message);
-        }
+        Err(response) => return response,
     };
     // A password login that still needs a push approval cannot finish
     // here. Mirror the JSON password API push branch (`push::start`):
@@ -605,84 +572,7 @@ where
         }
     };
     if needs_push {
-        // Same fail-closed cookie guard as the JSON `push::start`: the
-        // push binding must never collide with a browser-session name.
-        if state
-            .plan
-            .realms
-            .iter()
-            .any(|r| r.browser_session.cookie_name == qid_session::push::PASSWORD_PUSH_COOKIE)
-        {
-            return html_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                html_error_page("server_error", None),
-            );
-        }
-        let binding = qid_session::push::secret();
-        let pending = match qid_session::push::prepare(
-            &state,
-            &realm.id,
-            &auth_result.user.id,
-            qid_session::push::password_push_verifier(&binding),
-        )
-        .await
-        {
-            Ok(pending) => pending,
-            Err(error) => {
-                // Mirror the password API surface generically: provider or
-                // quota failures must not enumerate enrollment or delivery
-                // state beyond the existing generic sign-in message.
-                if error.status_code() >= 500 {
-                    return html_response(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        html_error_page("server_error", None),
-                    );
-                }
-                return render_failure(StatusCode::UNAUTHORIZED, "Sign-in failed.");
-            }
-        };
-        let challenge = match pending.send(&state).await {
-            Ok(challenge) => challenge,
-            Err(error) => {
-                if error.status_code() >= 500 {
-                    return html_response(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        html_error_page("server_error", None),
-                    );
-                }
-                return render_failure(StatusCode::UNAUTHORIZED, "Sign-in failed.");
-            }
-        };
-        let ttl = challenge.expires_at.saturating_sub(challenge.created_at);
-        let cookie = match HeaderValue::from_str(&format!(
-            "{}={}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age={}",
-            qid_session::push::PASSWORD_PUSH_COOKIE,
-            binding,
-            ttl
-        )) {
-            Ok(cookie) => cookie,
-            Err(_) => {
-                return html_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    html_error_page("server_error", None),
-                );
-            }
-        };
-        let page = push_pending_page(
-            &target,
-            &challenge.id,
-            &challenge.user_id,
-            &qid_session::push::transaction_number(&challenge),
-            challenge.expires_at,
-            Some("Approve on your device, then press the button below."),
-        );
-        let mut headers_out = no_store_headers();
-        headers_out.insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("text/html; charset=utf-8"),
-        );
-        headers_out.insert(header::SET_COOKIE, cookie);
-        return (StatusCode::ACCEPTED, headers_out, page).into_response();
+        return start_push_approval(&state, &realm, &auth_result.user.id, &target).await;
     }
     let established = match qid_session::api::password::establish_session(
         &state,
@@ -709,6 +599,152 @@ where
         .unwrap_or_else(|_| HeaderValue::from_static(PERSON_TOKEN_INTERACTION_PATH));
     headers_out.insert(header::LOCATION, location);
     (StatusCode::SEE_OTHER, headers_out).into_response()
+}
+
+fn signin_failure(status: StatusCode, target: &str, message: &str) -> Response {
+    html_response(
+        status,
+        signin_page(PERSON_TOKEN_FORM_SIGNIN_PATH, target, Some(message)),
+    )
+}
+
+async fn authenticate_person_token_signin<R>(
+    state: &Arc<SharedState<R>>,
+    realm: &qid_core::config::RealmConfig,
+    email: &str,
+    password: &str,
+    limiter: &Arc<qid_session::PasswordAttemptLimiter>,
+    target: &str,
+) -> Result<qid_session::auth::AuthResult, Response>
+where
+    R: qid_storage::prelude::Repository,
+{
+    match qid_session::api::password::authenticate_password_login(
+        state, &realm.id, email, password, limiter,
+    )
+    .await
+    {
+        Ok(auth_result) => Ok(auth_result),
+        Err(error) => {
+            let status =
+                StatusCode::from_u16(error.status_code()).unwrap_or(StatusCode::UNAUTHORIZED);
+            // Mirror the password API status without enumerating users or
+            // echoing the submitted credentials.
+            let message = match status {
+                StatusCode::TOO_MANY_REQUESTS => "Too many sign-in attempts; try again later.",
+                StatusCode::UNAUTHORIZED => "Sign-in failed.",
+                _ => "Sign-in failed.",
+            };
+            let status = if status == StatusCode::UNAUTHORIZED
+                || status == StatusCode::TOO_MANY_REQUESTS
+                || status == StatusCode::BAD_REQUEST
+            {
+                status
+            } else {
+                StatusCode::UNAUTHORIZED
+            };
+            // Server-side failures (storage/config) keep a generic 500 page
+            // rather than the sign-in form so operators can distinguish them.
+            if error.status_code() >= 500 {
+                return Err(html_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    html_error_page("server_error", None),
+                ));
+            }
+            Err(signin_failure(status, target, message))
+        }
+    }
+}
+
+/// Starts a push approval challenge for a password sign-in and answers the
+/// no-JS approval-pending page.
+async fn start_push_approval<R>(
+    state: &Arc<SharedState<R>>,
+    realm: &qid_core::config::RealmConfig,
+    user_id: &str,
+    target: &str,
+) -> Response
+where
+    R: qid_storage::prelude::Repository,
+{
+    // Same fail-closed cookie guard as the JSON `push::start`: the
+    // push binding must never collide with a browser-session name.
+    if state
+        .plan
+        .realms
+        .iter()
+        .any(|r| r.browser_session.cookie_name == qid_session::push::PASSWORD_PUSH_COOKIE)
+    {
+        return html_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            html_error_page("server_error", None),
+        );
+    }
+    let binding = qid_session::push::secret();
+    let pending = match qid_session::push::prepare(
+        state,
+        &realm.id,
+        user_id,
+        qid_session::push::password_push_verifier(&binding),
+    )
+    .await
+    {
+        Ok(pending) => pending,
+        Err(error) => {
+            // Mirror the password API surface generically: provider or
+            // quota failures must not enumerate enrollment or delivery
+            // state beyond the existing generic sign-in message.
+            if error.status_code() >= 500 {
+                return html_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    html_error_page("server_error", None),
+                );
+            }
+            return signin_failure(StatusCode::UNAUTHORIZED, target, "Sign-in failed.");
+        }
+    };
+    let challenge = match pending.send(state).await {
+        Ok(challenge) => challenge,
+        Err(error) => {
+            if error.status_code() >= 500 {
+                return html_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    html_error_page("server_error", None),
+                );
+            }
+            return signin_failure(StatusCode::UNAUTHORIZED, target, "Sign-in failed.");
+        }
+    };
+    let ttl = challenge.expires_at.saturating_sub(challenge.created_at);
+    let cookie = match HeaderValue::from_str(&format!(
+        "{}={}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age={}",
+        qid_session::push::PASSWORD_PUSH_COOKIE,
+        binding,
+        ttl
+    )) {
+        Ok(cookie) => cookie,
+        Err(_) => {
+            return html_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                html_error_page("server_error", None),
+            );
+        }
+    };
+    let page = push_pending_page(
+        target,
+        &challenge.id,
+        &challenge.user_id,
+        &qid_session::push::transaction_number(&challenge),
+        challenge.expires_at,
+        Some("Approve on your device, then press the button below."),
+    );
+    let mut headers_out = no_store_headers();
+    headers_out.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    headers_out.insert(header::SET_COOKIE, cookie);
+    (StatusCode::ACCEPTED, headers_out, page).into_response()
 }
 
 /// No-JS push-completion form endpoint: plain `POST` with form-encoded

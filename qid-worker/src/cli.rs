@@ -361,14 +361,30 @@ pub(crate) async fn run(args: Args) -> anyhow::Result<serde_json::Value> {
         command => command,
     };
     let config = open_config(&args.config)?;
+    let repo = open_command_repo(&config, &command).await?;
+    dispatch_command(command, repo, &config).await
+}
+
+/// Opens the repository with the access mode the command needs.
+async fn open_command_repo(
+    config: &QidConfig,
+    command: &Command,
+) -> anyhow::Result<Arc<AnyRepository>> {
     // A directory-sync dry run must never invoke a mutating open: decide the
     // repository mode from the already-parsed command before touching storage.
-    let dry_run_preview = matches!(&command, Command::DirectorySync { dry_run: true, .. });
-    let repo = if dry_run_preview {
-        open_repo_read_only(&config).await?
+    let dry_run_preview = matches!(command, Command::DirectorySync { dry_run: true, .. });
+    if dry_run_preview {
+        open_repo_read_only(config).await
     } else {
-        open_repo(&config).await?
-    };
+        open_repo(config).await
+    }
+}
+
+async fn dispatch_command(
+    command: Command,
+    repo: Arc<AnyRepository>,
+    config: &QidConfig,
+) -> anyhow::Result<serde_json::Value> {
     match command {
         Command::WormVerify { .. } => unreachable!("offline command already handled"),
         Command::ScimOutboundSync {
@@ -396,7 +412,7 @@ pub(crate) async fn run(args: Args) -> anyhow::Result<serde_json::Value> {
             )
             .await
         }
-        Command::PushCleanup { limit } => run_push_cleanup(repo.as_ref(), &config, limit).await,
+        Command::PushCleanup { limit } => run_push_cleanup(repo.as_ref(), config, limit).await,
         Command::RetentionEvaluate {
             realm,
             actor,
@@ -422,7 +438,7 @@ pub(crate) async fn run(args: Args) -> anyhow::Result<serde_json::Value> {
         } => {
             run_retention_execute(
                 repo.as_ref(),
-                &config,
+                config,
                 realm,
                 archive_dir,
                 actor,
@@ -452,7 +468,7 @@ pub(crate) async fn run(args: Args) -> anyhow::Result<serde_json::Value> {
         } => {
             run_worm_archive(
                 repo.as_ref(),
-                &config,
+                config,
                 realm,
                 archive_dir,
                 limit,
@@ -593,7 +609,7 @@ pub(crate) async fn run(args: Args) -> anyhow::Result<serde_json::Value> {
         } => {
             run_directory_sync(
                 repo,
-                &config,
+                config,
                 realm,
                 provider_id,
                 actor,

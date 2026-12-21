@@ -235,8 +235,38 @@ fn preflight(
     expected: SignedSamlElement,
 ) -> QidResult<(NodeId, NodeId)> {
     let nodes = doc.descendants(doc.root());
+    reject_duplicate_saml_ids(doc, &nodes)?;
+    let signature = unique_dsig(doc, &nodes, "Signature")?;
+    let signed_info = unique_dsig(doc, &nodes, "SignedInfo")?;
+    let reference = unique_dsig(doc, &nodes, "Reference")?;
+    check_signed_info(doc, signature, signed_info, reference, profile)?;
+    check_reference(doc, reference)?;
+    let target = reference_target(doc, &nodes, reference)?;
+    let kind = expected_target_kind(doc, target, expected)?;
+    let root = doc
+        .document_element()
+        .ok_or_else(|| bad("SAML document element is required"))?;
+    let assertion_nodes: Vec<_> = nodes
+        .iter()
+        .copied()
+        .filter(|n| named(doc, *n, ASSERTION_NS, "Assertion"))
+        .collect();
+    if !target_form_ok(doc, &nodes, kind, target, root, signature, &assertion_nodes) {
+        return Err(bad(
+            "unsupported SAML target form or unsigned decoy/wrapping",
+        ));
+    }
+    if !doc.descendants(target).contains(&signature) {
+        return Err(bad(
+            "SAML Signature must be a descendant of its Reference target",
+        ));
+    }
+    Ok((signature, target))
+}
+
+fn reject_duplicate_saml_ids(doc: &Document<'_>, nodes: &[NodeId]) -> QidResult<()> {
     let mut ids = BTreeSet::new();
-    for n in &nodes {
+    for n in nodes {
         if let Some(e) = doc.element(*n) {
             // Mirror all candidate aliases, including namespaced id attributes.
             for a in &e.attributes {
@@ -248,19 +278,27 @@ fn preflight(
             }
         }
     }
-    let unique = |name| {
-        one(
-            nodes
-                .iter()
-                .copied()
-                .filter(|n| named(doc, *n, DSIG_NS, name))
-                .collect(),
-            name,
-        )
-    };
-    let signature = unique("Signature")?;
-    let signed_info = unique("SignedInfo")?;
-    let reference = unique("Reference")?;
+    Ok(())
+}
+
+fn unique_dsig(doc: &Document<'_>, nodes: &[NodeId], name: &str) -> QidResult<NodeId> {
+    one(
+        nodes
+            .iter()
+            .copied()
+            .filter(|n| named(doc, *n, DSIG_NS, name))
+            .collect(),
+        name,
+    )
+}
+
+fn check_signed_info(
+    doc: &Document<'_>,
+    signature: NodeId,
+    signed_info: NodeId,
+    reference: NodeId,
+    profile: SamlXmlSignatureAlgorithm,
+) -> QidResult<()> {
     if doc.parent(signed_info) != Some(signature) || doc.parent(reference) != Some(signed_info) {
         return Err(bad("SAML XMLDSig SignedInfo/Reference is misplaced"));
     }
@@ -278,6 +316,10 @@ fn preflight(
             "unsupported SAML signature method or enforced profile mismatch",
         ));
     }
+    Ok(())
+}
+
+fn check_reference(doc: &Document<'_>, reference: NodeId) -> QidResult<()> {
     if algorithm(doc, reference, "DigestMethod")? != SHA256_URI {
         return Err(bad("unsupported SAML digest method"));
     }
@@ -300,6 +342,10 @@ fn preflight(
     }
     transform_parameters(doc, transforms[0], false)?;
     transform_parameters(doc, transforms[1], true)?;
+    Ok(())
+}
+
+fn reference_target(doc: &Document<'_>, nodes: &[NodeId], reference: NodeId) -> QidResult<NodeId> {
     let uri =
         attribute(doc, reference, "URI").ok_or_else(|| bad("SAML Reference URI is required"))?;
     let id = uri
@@ -330,6 +376,14 @@ fn preflight(
     if attribute(doc, target, "ID") != Some(id) {
         return Err(bad("SAML Reference target requires an unqualified ID"));
     }
+    Ok(target)
+}
+
+fn expected_target_kind(
+    doc: &Document<'_>,
+    target: NodeId,
+    expected: SignedSamlElement,
+) -> QidResult<SignedSamlElement> {
     let kind = [
         SignedSamlElement::Assertion,
         SignedSamlElement::Response,
@@ -347,15 +401,19 @@ fn preflight(
     if expected != kind {
         return Err(bad("SAML Reference target does not match expected element"));
     }
-    let root = doc
-        .document_element()
-        .ok_or_else(|| bad("SAML document element is required"))?;
-    let assertion_nodes: Vec<_> = nodes
-        .iter()
-        .copied()
-        .filter(|n| named(doc, *n, ASSERTION_NS, "Assertion"))
-        .collect();
-    let form_ok = match kind {
+    Ok(kind)
+}
+
+fn target_form_ok(
+    doc: &Document<'_>,
+    nodes: &[NodeId],
+    kind: SignedSamlElement,
+    target: NodeId,
+    root: NodeId,
+    signature: NodeId,
+    assertion_nodes: &[NodeId],
+) -> bool {
+    match kind {
         SignedSamlElement::Assertion => {
             assertion_nodes == [target]
                 && (target == root
@@ -436,18 +494,7 @@ fn preflight(
                 && doc.parent(signature) == Some(target)
         }
         _ => target == root && assertion_nodes.is_empty(),
-    };
-    if !form_ok {
-        return Err(bad(
-            "unsupported SAML target form or unsigned decoy/wrapping",
-        ));
     }
-    if !doc.descendants(target).contains(&signature) {
-        return Err(bad(
-            "SAML Signature must be a descendant of its Reference target",
-        ));
-    }
-    Ok((signature, target))
 }
 
 /// Verify the inbound profile and retain the exact resolved node for consumption.

@@ -24,16 +24,13 @@ use axum::{
     http::{Method, Request, StatusCode},
 };
 use common::{
-    CLIENT_ID, REQUEST_URI_BASE, RESPONSE_URI, TestDb, VCT, VERIFIER_DNS, ephemeral_holder,
-    ephemeral_verifier_chain, fetch_c_nonce, issue_holder_credential_token, issue_request_token,
-    oid4vci_proof_jwt, verifier_config,
+    CLIENT_ID, REQUEST_URI_BASE, RESPONSE_URI, VCT, VERIFIER_DNS, VerifierFixture,
+    ephemeral_holder, ephemeral_verifier_chain, fetch_c_nonce, issue_holder_credential_token,
+    issue_request_token, oid4vci_proof_jwt, verifier_config, verifier_fixture,
 };
 use http_body_util::BodyExt;
-use qid_core::{models::User, state::SharedState, util};
-use qid_crypto::{LocalSigner, jwk::generate_es256};
-use qid_storage::{SqlRepository, prelude::*};
+use qid_core::util;
 use std::collections::HashMap;
-use std::sync::Arc;
 use tower::ServiceExt;
 use x509_cert::{Certificate, der::Decode};
 
@@ -563,58 +560,13 @@ async fn in_file_wallet_presentation_round_trip() {
     let (verifier_pem, verifier_x5c, trusted_roots) = ephemeral_verifier_chain();
     let holder = ephemeral_holder();
 
-    let db = TestDb::new().await;
-    let repo = Arc::new(db.repo.clone());
-    let tenant: qid_core::tenant::TenantId = "tenant-1".into();
-    for realm in ["verifier", "issuer"] {
-        let realm_id: qid_core::tenant::RealmId = realm.into();
-        repo.create_realm(
-            &tenant,
-            &realm_id,
-            &format!("https://id.example.com/realms/{realm}"),
-            Some(&format!("{realm} realm")),
-        )
-        .await
-        .unwrap();
-    }
-    let verifier_user = User {
-        id: "verifier-user".to_string(),
-        realm_id: "verifier".to_string(),
-        email: Some("verifier@example.com".to_string()),
-        email_verified: true,
-        display_name: Some("Verifier User".to_string()),
-        failed_login_attempts: 0,
-        locked_until: None,
-        org: None,
-    };
-    repo.create_user(&verifier_user).await.unwrap();
-    let holder_user = User {
-        id: "wallet-holder".to_string(),
-        realm_id: "issuer".to_string(),
-        email: Some("holder@example.com".to_string()),
-        email_verified: true,
-        display_name: Some("Holder User".to_string()),
-        failed_login_attempts: 0,
-        locked_until: None,
-        org: None,
-    };
-    repo.create_user(&holder_user).await.unwrap();
-
-    let signer = Arc::new(LocalSigner::from_secret("test", b"test-secret-for-vc"));
-    let config = verifier_config(verifier_x5c);
-    let mut state = SharedState::new(config, repo, signer, serde_json::json!({})).unwrap();
-    state.vc_verifier_signers.insert(
-        "verifier".into(),
-        Arc::new(LocalSigner::from_ec_pem("vc-verifier", verifier_pem.as_bytes()).unwrap()),
-    );
-    let issuer_key = generate_es256("vc-issuer").unwrap();
-    let issuer_signer =
-        Arc::new(LocalSigner::from_ec_pem("vc-issuer", issuer_key.private_pem.as_bytes()).unwrap());
-    state
-        .vc_issuer_signers
-        .insert("issuer".into(), issuer_signer.clone());
-    let state = Arc::new(state);
-    let app = qid_vc::vc_routes::<SqlRepository>().with_state(state.clone());
+    let VerifierFixture {
+        state,
+        app,
+        verifier_user,
+        holder_user,
+        db,
+    } = verifier_fixture(verifier_config(verifier_x5c), &verifier_pem).await;
 
     // Wallet credential from qid's real OID4VCI nonce and credential routes
     // with the fresh ephemeral holder key and a valid proof.

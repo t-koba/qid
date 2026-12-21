@@ -22,7 +22,7 @@ use qid_core::{
 };
 use qid_crypto::{Jwk, LocalSigner, jwk::generate_es256};
 use qid_oauth::endpoints::{TokenIssueClaims, issue_access_token};
-use qid_storage::SqlRepository;
+use qid_storage::{SqlRepository, prelude::*};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::OnceCell;
@@ -551,4 +551,79 @@ pub fn build_presentation(
     let signer = holder_signer.unwrap_or(&fixture.holder_signer);
     let kb_jwt = signer.sign_with_typ(&kb_claims, "kb+jwt").unwrap();
     format!("{sd_part}{kb_jwt}")
+}
+
+/// Verifier/issuer realms, users, signers and router shared by the wallet
+/// interop tests. The caller keeps `db` alive for the test's lifetime and
+/// closes it at the end.
+pub struct VerifierFixture {
+    pub state: Arc<SharedState<SqlRepository>>,
+    pub app: Router,
+    pub verifier_user: User,
+    pub holder_user: User,
+    pub db: TestDb,
+}
+
+pub async fn verifier_fixture(
+    config: qid_core::config::QidConfig,
+    verifier_pem: &str,
+) -> VerifierFixture {
+    let db = TestDb::new().await;
+    let repo = Arc::new(db.repo.clone());
+    let tenant: qid_core::tenant::TenantId = "tenant-1".into();
+    for realm in ["verifier", "issuer"] {
+        let realm_id: qid_core::tenant::RealmId = realm.into();
+        repo.create_realm(
+            &tenant,
+            &realm_id,
+            &format!("https://id.example.com/realms/{realm}"),
+            Some(&format!("{realm} realm")),
+        )
+        .await
+        .unwrap();
+    }
+    let verifier_user = User {
+        id: "verifier-user".to_string(),
+        realm_id: "verifier".to_string(),
+        email: Some("verifier@example.com".to_string()),
+        email_verified: true,
+        display_name: Some("Verifier User".to_string()),
+        failed_login_attempts: 0,
+        locked_until: None,
+        org: None,
+    };
+    repo.create_user(&verifier_user).await.unwrap();
+    let holder_user = User {
+        id: "wallet-holder".to_string(),
+        realm_id: "issuer".to_string(),
+        email: Some("holder@example.com".to_string()),
+        email_verified: true,
+        display_name: Some("Holder User".to_string()),
+        failed_login_attempts: 0,
+        locked_until: None,
+        org: None,
+    };
+    repo.create_user(&holder_user).await.unwrap();
+
+    let signer = Arc::new(LocalSigner::from_secret("test", b"test-secret-for-vc"));
+    let mut state = SharedState::new(config, repo, signer, serde_json::json!({})).unwrap();
+    state.vc_verifier_signers.insert(
+        "verifier".into(),
+        Arc::new(LocalSigner::from_ec_pem("vc-verifier", verifier_pem.as_bytes()).unwrap()),
+    );
+    let issuer_key = generate_es256("vc-issuer").unwrap();
+    let issuer_signer =
+        Arc::new(LocalSigner::from_ec_pem("vc-issuer", issuer_key.private_pem.as_bytes()).unwrap());
+    state
+        .vc_issuer_signers
+        .insert("issuer".into(), issuer_signer.clone());
+    let state = Arc::new(state);
+    let app = qid_vc::vc_routes::<SqlRepository>().with_state(state.clone());
+    VerifierFixture {
+        state,
+        app,
+        verifier_user,
+        holder_user,
+        db,
+    }
 }

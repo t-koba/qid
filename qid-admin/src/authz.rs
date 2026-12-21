@@ -527,17 +527,11 @@ pub(crate) async fn authorize_admin_for_tenant<R: Repository>(
     Ok((admin, elevation))
 }
 
-/// Returns (Admin, AdminElevation) so callers can use both for audit logging.
-pub(crate) async fn authorize_admin_mutation<R: Repository>(
+async fn require_admin_approval<R: Repository>(
     state: &Arc<SharedState<R>>,
     headers: &HeaderMap,
-    permission: AdminPermission,
     security: &AdminSecurityConfig,
-    realm: Option<&str>,
-) -> QidResult<(Admin, AdminElevation)> {
-    if security.require_reason {
-        admin_reason(headers)?;
-    }
+) -> QidResult<Option<AdminApproval>> {
     let stored_approval = resolve_admin_approval(state, headers).await?;
     match stored_approval {
         Some(ref a) => {
@@ -568,25 +562,52 @@ pub(crate) async fn authorize_admin_mutation<R: Repository>(
             }
         }
     }
+    Ok(stored_approval)
+}
+
+async fn bind_and_consume_approval<R: Repository>(
+    state: &Arc<SharedState<R>>,
+    realm: Option<&str>,
+    admin: &Admin,
+    elevation: &AdminElevation,
+    approval: Option<&AdminApproval>,
+) -> QidResult<()> {
+    let Some(approval) = approval else {
+        return Ok(());
+    };
+    enforce_admin_tenant_binding(state, realm, admin, elevation, Some(approval)).await?;
+    if approval.target_admin_id != admin.id {
+        return Err(QidError::Unauthorized {
+            message: "admin approval targets a different admin".to_string(),
+        });
+    }
+    if !state
+        .repo
+        .consume_admin_approval_if_unconsumed(&approval.id)
+        .await?
+    {
+        return Err(QidError::Unauthorized {
+            message: "admin approval has already been consumed".to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// Returns (Admin, AdminElevation) so callers can use both for audit logging.
+pub(crate) async fn authorize_admin_mutation<R: Repository>(
+    state: &Arc<SharedState<R>>,
+    headers: &HeaderMap,
+    permission: AdminPermission,
+    security: &AdminSecurityConfig,
+    realm: Option<&str>,
+) -> QidResult<(Admin, AdminElevation)> {
+    if security.require_reason {
+        admin_reason(headers)?;
+    }
+    let stored_approval = require_admin_approval(state, headers, security).await?;
     let (admin, elevation) = authorize_admin(state, headers, permission, security, realm).await?;
 
-    if let Some(ref a) = stored_approval {
-        enforce_admin_tenant_binding(state, realm, &admin, &elevation, Some(a)).await?;
-        if a.target_admin_id != admin.id {
-            return Err(QidError::Unauthorized {
-                message: "admin approval targets a different admin".to_string(),
-            });
-        }
-        if !state
-            .repo
-            .consume_admin_approval_if_unconsumed(&a.id)
-            .await?
-        {
-            return Err(QidError::Unauthorized {
-                message: "admin approval has already been consumed".to_string(),
-            });
-        }
-    }
+    bind_and_consume_approval(state, realm, &admin, &elevation, stored_approval.as_ref()).await?;
     Ok((admin, elevation))
 }
 
@@ -618,57 +639,11 @@ pub(crate) async fn authorize_breakglass_mutation<R: Repository>(
     if security.require_reason {
         admin_reason(headers)?;
     }
-    let stored_approval = resolve_admin_approval(state, headers).await?;
-    match stored_approval {
-        Some(ref a) => {
-            if a.consumed {
-                return Err(QidError::Unauthorized {
-                    message: "admin approval has already been consumed".to_string(),
-                });
-            }
-            if a.expires_at <= qid_core::util::now_seconds() {
-                return Err(QidError::Unauthorized {
-                    message: "admin approval has expired".to_string(),
-                });
-            }
-            if qid_core::util::now_seconds().saturating_sub(a.approved_at)
-                > security.max_approval_age_seconds
-            {
-                return Err(QidError::Unauthorized {
-                    message: "admin approval is older than the configured maximum age".to_string(),
-                });
-            }
-        }
-        None => {
-            if security.require_approval {
-                return Err(QidError::Unauthorized {
-                    message: "admin approval is required but no approval record was found"
-                        .to_string(),
-                });
-            }
-        }
-    }
+    let stored_approval = require_admin_approval(state, headers, security).await?;
     let (admin, elevation) =
         authorize_admin(state, headers, AdminPermission::BreakGlass, security, realm).await?;
 
-    // Verify approval targets this admin.
-    if let Some(ref a) = stored_approval {
-        enforce_admin_tenant_binding(state, realm, &admin, &elevation, Some(a)).await?;
-        if a.target_admin_id != admin.id {
-            return Err(QidError::Unauthorized {
-                message: "admin approval targets a different admin".to_string(),
-            });
-        }
-        if !state
-            .repo
-            .consume_admin_approval_if_unconsumed(&a.id)
-            .await?
-        {
-            return Err(QidError::Unauthorized {
-                message: "admin approval has already been consumed".to_string(),
-            });
-        }
-    }
+    bind_and_consume_approval(state, realm, &admin, &elevation, stored_approval.as_ref()).await?;
     Ok((admin, elevation))
 }
 

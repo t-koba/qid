@@ -109,51 +109,8 @@ pub(super) fn initialize_signing_material(
         {
             continue;
         }
-        let (signer, kr_jwks, active_jwk) = match configured.signer.r#type.as_str() {
-            "local" => {
-                let keyring = load_or_generate_local_keyring(
-                    state_dir,
-                    &configured.name,
-                    &config.crypto.default_alg,
-                    key_protector.as_ref(),
-                )
-                .context("failed to initialize local signing key")?;
-                let signer: Arc<dyn Signer> =
-                    Arc::new(keyring.active_signer().context("no active signer")?.clone());
-                let active_kid = keyring.active_kid().to_string();
-                let jwks = keyring.jwks();
-                let active_jwk = jwks
-                    .keys
-                    .iter()
-                    .find(|jwk| jwk.kid == active_kid)
-                    .cloned()
-                    .context("local signing keyring has no active JWK")?;
-                (signer, jwks, active_jwk)
-            }
-            "kms" => {
-                #[cfg(feature = "aws-kms-signer")]
-                {
-                    let (signer, jwks) = initialize_aws_kms_signer(configured)?;
-                    let active_jwk = jwks
-                        .keys
-                        .first()
-                        .cloned()
-                        .context("AWS KMS keyring has no configured public JWK")?;
-                    (signer, jwks, active_jwk)
-                }
-                #[cfg(not(feature = "aws-kms-signer"))]
-                {
-                    anyhow::bail!(
-                        "AWS KMS signer for keyring {} requires qidd built with the aws-kms-signer feature",
-                        configured.name
-                    );
-                }
-            }
-            other => anyhow::bail!(
-                "remote signer type {other} for keyring {} is not supported by qidd",
-                configured.name
-            ),
-        };
+        let (signer, kr_jwks, active_jwk) =
+            configured_keyring_signer(configured, config, state_dir, key_protector.as_ref())?;
         if idx == primary_index {
             primary_signer = Some(signer.clone());
         }
@@ -201,6 +158,62 @@ pub(super) fn initialize_signing_material(
     })
 }
 
+fn configured_keyring_signer(
+    configured: &qid_core::config::KeyringConfig,
+    config: &QidConfig,
+    state_dir: &Path,
+    key_protector: Option<&PassphraseProtector>,
+) -> anyhow::Result<(
+    Arc<dyn Signer>,
+    qid_crypto::jwk::JwkSet,
+    qid_crypto::jwk::Jwk,
+)> {
+    Ok(match configured.signer.r#type.as_str() {
+        "local" => {
+            let keyring = load_or_generate_local_keyring(
+                state_dir,
+                &configured.name,
+                &config.crypto.default_alg,
+                key_protector,
+            )
+            .context("failed to initialize local signing key")?;
+            let signer: Arc<dyn Signer> =
+                Arc::new(keyring.active_signer().context("no active signer")?.clone());
+            let active_kid = keyring.active_kid().to_string();
+            let jwks = keyring.jwks();
+            let active_jwk = jwks
+                .keys
+                .iter()
+                .find(|jwk| jwk.kid == active_kid)
+                .cloned()
+                .context("local signing keyring has no active JWK")?;
+            (signer, jwks, active_jwk)
+        }
+        "kms" => {
+            #[cfg(feature = "aws-kms-signer")]
+            {
+                let (signer, jwks) = initialize_aws_kms_signer(configured)?;
+                let active_jwk = jwks
+                    .keys
+                    .first()
+                    .cloned()
+                    .context("AWS KMS keyring has no configured public JWK")?;
+                (signer, jwks, active_jwk)
+            }
+            #[cfg(not(feature = "aws-kms-signer"))]
+            {
+                anyhow::bail!(
+                    "AWS KMS signer for keyring {} requires qidd built with the aws-kms-signer feature",
+                    configured.name
+                );
+            }
+        }
+        other => anyhow::bail!(
+            "remote signer type {other} for keyring {} is not supported by qidd",
+            configured.name
+        ),
+    })
+}
 /// Bind the configured leaf certificate to the active request-signer key.
 ///
 /// Supports the `ES256` (P-256), `EdDSA` (Ed25519) and `RS256` capability set

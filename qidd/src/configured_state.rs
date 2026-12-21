@@ -1,5 +1,5 @@
 use anyhow::{Context, bail};
-use qid_core::config::{QidConfig, StaticClientConfig};
+use qid_core::config::{PolicyBundleConfig, QidConfig, RealmConfig, StaticClientConfig};
 use qid_core::models::{Client, PolicyBundle};
 use qid_core::tenant::{RealmId, TenantId};
 use qid_storage::AnyRepository;
@@ -21,6 +21,48 @@ pub(super) async fn seed_configured_realms_and_clients(
         .iter()
         .map(|realm| RealmId::from(realm.id.clone()))
         .collect();
+    verify_existing_realm_bindings(repo, config, &existing_realms).await?;
+    for realm in &config.realms {
+        match existing_realms
+            .iter()
+            .find(|(realm_id, _)| realm_id == &realm.id)
+        {
+            Some(_) => {}
+            None => {
+                repo.create_realm(
+                    &TenantId::from(realm.tenant_id.as_deref().unwrap_or("default")),
+                    &RealmId::from(realm.id.clone()),
+                    &realm.issuer,
+                    realm.display_name.as_deref(),
+                )
+                .await
+                .with_context(|| format!("failed to create configured realm {}", realm.id))?;
+            }
+        }
+
+        for client_config in &realm.clients {
+            seed_configured_client(repo, realm, client_config, &served_realm_ids).await?;
+        }
+
+        if qid_policy::Decision::parse(&realm.policy.default_decision).is_none() {
+            bail!(
+                "realm {} has invalid policy default_decision: {}",
+                realm.id,
+                realm.policy.default_decision
+            );
+        }
+        for bundle_config in &realm.policy.bundles {
+            seed_policy_bundle(repo, config_path, realm, bundle_config).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn verify_existing_realm_bindings(
+    repo: &AnyRepository,
+    config: &QidConfig,
+    existing_realms: &[(String, String)],
+) -> anyhow::Result<()> {
     for realm in &config.realms {
         let Some((_, issuer)) = existing_realms.iter().find(|(id, _)| id == &realm.id) else {
             continue;
@@ -45,126 +87,112 @@ pub(super) async fn seed_configured_realms_and_clients(
             );
         }
     }
-    for realm in &config.realms {
-        match existing_realms
-            .iter()
-            .find(|(realm_id, _)| realm_id == &realm.id)
-        {
-            Some(_) => {}
-            None => {
-                repo.create_realm(
-                    &TenantId::from(realm.tenant_id.as_deref().unwrap_or("default")),
-                    &RealmId::from(realm.id.clone()),
-                    &realm.issuer,
-                    realm.display_name.as_deref(),
-                )
-                .await
-                .with_context(|| format!("failed to create configured realm {}", realm.id))?;
-            }
-        }
+    Ok(())
+}
 
-        for client_config in &realm.clients {
-            let expected = static_client_to_model(&realm.id, client_config);
-            match repo
-                .get_client_by_client_id(&RealmId::from(realm.id.clone()), &expected.client_id)
-                .await
-                .with_context(|| {
-                    format!(
-                        "failed to read configured client {} in realm {}",
-                        expected.client_id, realm.id
-                    )
-                })? {
-                Some(existing) if client_matches_static_config(&existing, &expected) => {}
-                Some(existing) => {
-                    bail!(
-                        "configured client {} in realm {} differs from storage record {}",
-                        expected.client_id,
-                        realm.id,
-                        existing.id
-                    );
-                }
-                None => {
-                    qid_storage::ensure_client_id_unambiguous(
-                        repo,
-                        &served_realm_ids,
-                        &expected.client_id,
-                        &RealmId::from(realm.id.clone()),
-                    )
-                    .await
-                    .with_context(|| {
-                        format!(
-                            "failed to create configured client {} in realm {}",
-                            expected.client_id, realm.id
-                        )
-                    })?;
-                    repo.create_client(&expected).await.with_context(|| {
-                        format!(
-                            "failed to create configured client {} in realm {}",
-                            expected.client_id, realm.id
-                        )
-                    })?;
-                }
-            }
-        }
-
-        if qid_policy::Decision::parse(&realm.policy.default_decision).is_none() {
+async fn seed_configured_client(
+    repo: &AnyRepository,
+    realm: &RealmConfig,
+    client_config: &StaticClientConfig,
+    served_realm_ids: &[RealmId],
+) -> anyhow::Result<()> {
+    let expected = static_client_to_model(&realm.id, client_config);
+    match repo
+        .get_client_by_client_id(&RealmId::from(realm.id.clone()), &expected.client_id)
+        .await
+        .with_context(|| {
+            format!(
+                "failed to read configured client {} in realm {}",
+                expected.client_id, realm.id
+            )
+        })? {
+        Some(existing) if client_matches_static_config(&existing, &expected) => {}
+        Some(existing) => {
             bail!(
-                "realm {} has invalid policy default_decision: {}",
+                "configured client {} in realm {} differs from storage record {}",
+                expected.client_id,
                 realm.id,
-                realm.policy.default_decision
+                existing.id
             );
         }
-        for bundle_config in &realm.policy.bundles {
-            let compiled_json = read_policy_bundle_source(config_path, &bundle_config.source)
-                .await
-                .with_context(|| {
-                    format!(
-                        "failed to read configured policy bundle {} in realm {}",
-                        bundle_config.name, realm.id
-                    )
-                })?;
-            let source_hash = stable_source_hash(&compiled_json);
-            let expected_active = bundle_config.mode == "enforce";
-            let existing = repo
-                .list_policy_bundles(&RealmId::from(realm.id.clone()))
-                .await
-                .with_context(|| format!("failed to list policy bundles in realm {}", realm.id))?
-                .into_iter()
-                .find(|bundle| bundle.name == bundle_config.name);
-            match existing {
-                // Idempotence includes runtime enforcement state; the hash is only
-                // a fingerprint (algorithm-rotated to SHA-256), so legacy 16-hex
-                // fingerprints still match the same stored document.
-                Some(bundle)
-                    if bundle.compiled_json == compiled_json
-                        && bundle.active == expected_active => {}
-                Some(bundle) => {
-                    bail!(
-                        "configured policy bundle {} in realm {} has content or enforcement-mode drift from storage record {}; repair the stored record or configuration explicitly",
-                        bundle_config.name,
-                        realm.id,
-                        bundle.id
-                    );
-                }
-                None => {
-                    repo.create_policy_bundle(&PolicyBundle {
-                        id: format!("{}:{}", realm.id, bundle_config.name),
-                        realm_id: realm.id.clone(),
-                        name: bundle_config.name.clone(),
-                        source_hash,
-                        compiled_json,
-                        version: 1,
-                        active: expected_active,
-                    })
-                    .await
-                    .with_context(|| {
-                        format!(
-                            "failed to create configured policy bundle {} in realm {}",
-                            bundle_config.name, realm.id
-                        )
-                    })?;
-                }
-            }
+        None => {
+            qid_storage::ensure_client_id_unambiguous(
+                repo,
+                served_realm_ids,
+                &expected.client_id,
+                &RealmId::from(realm.id.clone()),
+            )
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to create configured client {} in realm {}",
+                    expected.client_id, realm.id
+                )
+            })?;
+            repo.create_client(&expected).await.with_context(|| {
+                format!(
+                    "failed to create configured client {} in realm {}",
+                    expected.client_id, realm.id
+                )
+            })?;
+        }
+    }
+    Ok(())
+}
+
+async fn seed_policy_bundle(
+    repo: &AnyRepository,
+    config_path: &Path,
+    realm: &RealmConfig,
+    bundle_config: &PolicyBundleConfig,
+) -> anyhow::Result<()> {
+    let compiled_json = read_policy_bundle_source(config_path, &bundle_config.source)
+        .await
+        .with_context(|| {
+            format!(
+                "failed to read configured policy bundle {} in realm {}",
+                bundle_config.name, realm.id
+            )
+        })?;
+    let source_hash = stable_source_hash(&compiled_json);
+    let expected_active = bundle_config.mode == "enforce";
+    let existing = repo
+        .list_policy_bundles(&RealmId::from(realm.id.clone()))
+        .await
+        .with_context(|| format!("failed to list policy bundles in realm {}", realm.id))?
+        .into_iter()
+        .find(|bundle| bundle.name == bundle_config.name);
+    match existing {
+        // Idempotence includes runtime enforcement state; the hash is only
+        // a fingerprint (algorithm-rotated to SHA-256), so legacy 16-hex
+        // fingerprints still match the same stored document.
+        Some(bundle)
+            if bundle.compiled_json == compiled_json && bundle.active == expected_active => {}
+        Some(bundle) => {
+            bail!(
+                "configured policy bundle {} in realm {} has content or enforcement-mode drift from storage record {}; repair the stored record or configuration explicitly",
+                bundle_config.name,
+                realm.id,
+                bundle.id
+            );
+        }
+        None => {
+            repo.create_policy_bundle(&PolicyBundle {
+                id: format!("{}:{}", realm.id, bundle_config.name),
+                realm_id: realm.id.clone(),
+                name: bundle_config.name.clone(),
+                source_hash,
+                compiled_json,
+                version: 1,
+                active: expected_active,
+            })
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to create configured policy bundle {} in realm {}",
+                    bundle_config.name, realm.id
+                )
+            })?;
         }
     }
     Ok(())

@@ -1017,19 +1017,5 @@ fn is_break_glass_user(user: &ScimUser) -> bool {
         .unwrap_or(false)
 }
 
-pub fn mark_break_glass(user: &mut ScimUser) {
-    let mut enterprise = user
-        .enterprise_json
-        .as_object()
-        .cloned()
-        .unwrap_or_default();
-    enterprise.insert(
-        "break_glass_source".to_string(),
-        serde_json::Value::String(BREAK_GLASS_SCHEMA.to_string()),
-    );
-    enterprise.insert("break_glass".to_string(), serde_json::Value::Bool(true));
-    user.enterprise_json = serde_json::Value::Object(enterprise);
-}
-
 #[cfg(test)]
 mod tests;

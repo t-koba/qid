@@ -15,16 +15,6 @@ pub struct Grant {
     pub revoked: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct GrantRequest {
-    pub grant_id: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct GrantResponse {
-    pub grants: Vec<Grant>,
-}
-
 pub fn filter_grants_by_client(grants: &[Grant], client_id: &str) -> Vec<Grant> {
     grants
         .iter()

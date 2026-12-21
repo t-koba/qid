@@ -313,7 +313,9 @@ async fn ldap_sync_skips_break_glass_accounts_when_deactivating_missing_users() 
         directory_provider_id: Some("provider-a".to_string()),
         ..scim_user("break-glass-user")
     };
-    mark_break_glass(&mut user);
+    user.enterprise_json["break_glass_source"] =
+        serde_json::Value::String(crate::BREAK_GLASS_SCHEMA.to_string());
+    user.enterprise_json["break_glass"] = serde_json::Value::Bool(true);
     state.repo.create_scim_user(&user).await.unwrap();
 
     let result = sync_ldap_entries(

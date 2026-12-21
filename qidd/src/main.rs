@@ -9,7 +9,7 @@ use axum::{
 use clap::Parser;
 use qid_core::config::{DeploymentProfile, QidConfig, effective_hsts_config, public_url_scheme};
 use qid_core::state::{SharedState, WorkloadCaMaterial};
-use qid_core::{MemoryCache, QidResult, SharedCache};
+use qid_core::{MemoryCache, SharedCache};
 #[cfg(test)]
 use qid_crypto::jwk::generate_es256;
 #[cfg(test)]
@@ -44,6 +44,7 @@ use tracing::{error, info, warn};
 
 mod configured_state;
 mod network_aaa;
+mod prefixed_cache;
 mod quic_listener;
 mod radius_eap_tls;
 mod radius_eap_tls_policy;
@@ -58,6 +59,7 @@ use network_aaa::{NetworkAaaListenerHandle, build_radius_authorizer};
 use network_aaa::{
     join_network_aaa_listener_tasks, start_network_aaa_listeners, stop_network_aaa_listeners,
 };
+use prefixed_cache::PrefixedSharedCache;
 use quic_listener::{QuicListenerShutdown, start_quic_listener, stop_quic_listener};
 #[cfg(test)]
 use scim_auth::{ScimScopeDenial, scim_scope_denial};
@@ -74,106 +76,6 @@ mod workload_ca_tests;
 mod tenant_binding_tests;
 
 type AppState = Arc<SharedState<AnyRepository>>;
-
-struct PrefixedSharedCache {
-    prefix: String,
-    inner: Arc<dyn SharedCache>,
-}
-
-impl PrefixedSharedCache {
-    fn new(prefix: &str, inner: Arc<dyn SharedCache>) -> Self {
-        Self {
-            prefix: prefix.trim_matches(':').to_string(),
-            inner,
-        }
-    }
-
-    fn key(&self, key: &str) -> String {
-        if self.prefix.is_empty() {
-            key.to_string()
-        } else {
-            format!("{}:{key}", self.prefix)
-        }
-    }
-}
-
-impl SharedCache for PrefixedSharedCache {
-    fn get(&self, key: &str) -> Option<Vec<u8>> {
-        self.inner.get(&self.key(key))
-    }
-
-    fn set(&self, key: &str, value: Vec<u8>, ttl_seconds: u64) -> QidResult<()> {
-        self.inner.set(&self.key(key), value, ttl_seconds)
-    }
-
-    fn set_if_absent(&self, key: &str, value: Vec<u8>, ttl_seconds: u64) -> QidResult<bool> {
-        self.inner.set_if_absent(&self.key(key), value, ttl_seconds)
-    }
-
-    fn delete(&self, key: &str) {
-        self.inner.delete(&self.key(key));
-    }
-
-    fn take(&self, key: &str) -> Option<Vec<u8>> {
-        self.inner.take(&self.key(key))
-    }
-
-    fn take_and_replace_if_matches(
-        &self,
-        take_key: &str,
-        match_key: &str,
-        expected_match_value: &[u8],
-        replacement_value: Vec<u8>,
-        replacement_ttl_seconds: u64,
-    ) -> QidResult<bool> {
-        self.inner.take_and_replace_if_matches(
-            &self.key(take_key),
-            &self.key(match_key),
-            expected_match_value,
-            replacement_value,
-            replacement_ttl_seconds,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn reserve_counter_pair(
-        &self,
-        first_key: &str,
-        first_max: u32,
-        second_key: &str,
-        second_max: u32,
-        window_seconds: u64,
-        first_candidate: qid_core::Ulid,
-        second_candidate: qid_core::Ulid,
-    ) -> QidResult<Option<qid_core::CounterPairWindows>> {
-        self.inner.reserve_counter_pair(
-            &self.key(first_key),
-            first_max,
-            &self.key(second_key),
-            second_max,
-            window_seconds,
-            first_candidate,
-            second_candidate,
-        )
-    }
-
-    fn release_counter_pair(
-        &self,
-        first_key: &str,
-        first_generation: qid_core::Ulid,
-        second_key: &str,
-        second_generation: qid_core::Ulid,
-        window_seconds: u64,
-    ) -> QidResult<()> {
-        self.inner.release_counter_pair(
-            &self.key(first_key),
-            first_generation,
-            &self.key(second_key),
-            second_generation,
-            window_seconds,
-        )
-    }
-}
 
 #[derive(Parser)]
 #[command(name = "qidd")]

@@ -3,6 +3,7 @@ use super::signing_material::{
     verifier_leaf_key_matches_jwk,
 };
 use super::*;
+use axum::response::Response;
 use qid_core::config::{
     AdminConfig, AuthenticationConfig, CorsConfig, CryptoConfig,
     DEFAULT_DCR_REGISTRATION_ACCESS_TOKEN_TTL_SECONDS, DEFAULT_MAX_DCR_REQUEST_BYTES,

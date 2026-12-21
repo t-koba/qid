@@ -16,7 +16,7 @@ use qid_crypto::jwt::verify_jwt_signature_with_jwk;
 use qid_storage::prelude::*;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
@@ -1010,6 +1010,37 @@ fn parse_standard_proof_jwk(raw: &Value, proof_alg: &str) -> QidResult<(Jwk, Str
     let object = raw.as_object().ok_or_else(|| QidError::BadRequest {
         message: "Credential proof JWK is malformed".to_string(),
     })?;
+    validate_standard_proof_members(object, proof_alg)?;
+    let (kty, crv, x, y, n, e) = standard_proof_key_parts(object, proof_alg)?;
+    let kid = object
+        .get("kid")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let use_ = object
+        .get("use")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let alg = object
+        .get("alg")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let holder_jwk = Jwk {
+        kty,
+        crv,
+        x,
+        y,
+        n,
+        e,
+        kid,
+        use_,
+        alg,
+    };
+    let thumbprint = jwk_thumbprint(&holder_jwk)?;
+    Ok((holder_jwk, thumbprint))
+}
+
+fn validate_standard_proof_members(object: &Map<String, Value>, proof_alg: &str) -> QidResult<()> {
     if object.keys().any(|name| {
         !["kty", "crv", "x", "y", "n", "e", "kid", "use", "alg"].contains(&name.as_str())
     }) {
@@ -1048,6 +1079,23 @@ fn parse_standard_proof_jwk(raw: &Value, proof_alg: &str) -> QidResult<(Jwk, Str
             message: "Credential proof JWK is malformed: kid must be a string".to_string(),
         });
     }
+    Ok(())
+}
+
+/// kty, crv, x, y, n, e of the holder proof key.
+type StandardProofKeyParts = (
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
+fn standard_proof_key_parts(
+    object: &Map<String, Value>,
+    proof_alg: &str,
+) -> QidResult<StandardProofKeyParts> {
     let non_empty = |name: &str| -> QidResult<String> {
         object
             .get(name)
@@ -1138,32 +1186,7 @@ fn parse_standard_proof_jwk(raw: &Value, proof_alg: &str) -> QidResult<(Jwk, Str
             });
         }
     };
-    let kid = object
-        .get("kid")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    let use_ = object
-        .get("use")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let alg = object
-        .get("alg")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let holder_jwk = Jwk {
-        kty,
-        crv,
-        x,
-        y,
-        n,
-        e,
-        kid,
-        use_,
-        alg,
-    };
-    let thumbprint = jwk_thumbprint(&holder_jwk)?;
-    Ok((holder_jwk, thumbprint))
+    Ok((kty, crv, x, y, n, e))
 }
 
 fn vc_subject_id(issuer: &str, user_id: &str) -> String {

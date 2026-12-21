@@ -25,7 +25,7 @@ use std::collections::{BTreeMap, HashSet};
 use qid_core::{error::QidResult, models::VcCredentialStatusRecord};
 use qid_crypto::{Jwk, jwt::verify_jwt_signature_with_jwk};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::{bad_request, decode_base64url_json};
 
@@ -89,6 +89,70 @@ pub fn verify_dc_sd_jwt_oid4vp_presentation(
     policy: &DcSdJwtOid4VpPolicy,
     now_epoch_seconds: u64,
 ) -> QidResult<DcSdJwtOid4VpVerification> {
+    validate_oid4vp_inputs(
+        trusted_issuer,
+        expected_vct,
+        expected_audience,
+        expected_nonce,
+        requested_claims,
+        presentation,
+        policy,
+    )?;
+    let (issuer_jwt, disclosures, sd_part, kb_jwt) = parse_oid4vp_presentation(presentation)?;
+    let issuer_payload = verify_dc_sd_jwt_issuer_jwt(
+        signer,
+        issuer_jwt,
+        trusted_issuer,
+        expected_vct,
+        policy.clock_skew_seconds,
+        now_epoch_seconds,
+    )?;
+    let holder_jwk = parse_dc_sd_jwt_holder_jwk(issuer_payload.get("cnf"))?;
+    let (presented_status_id, presented_status_endpoint) =
+        presented_credential_status(&issuer_payload)?;
+    validate_dc_sd_jwt_status(
+        status,
+        trusted_issuer,
+        presented_status_id,
+        presented_status_endpoint,
+        &issuer_payload,
+        now_epoch_seconds,
+    )?;
+    let digest_set = validate_disclosure_digests(&issuer_payload)?;
+    let disclosed = parse_disclosures(disclosures, &digest_set)?;
+    bind_disclosed_subject(&disclosed, status)?;
+    let verified_claims = collect_requested_claims(&disclosed, requested_claims)?;
+    verify_dc_sd_jwt_kb_jwt(
+        kb_jwt,
+        &holder_jwk,
+        &sd_part,
+        expected_audience,
+        expected_nonce,
+        policy,
+        now_epoch_seconds,
+    )?;
+    let expires_at = issuer_payload
+        .get("exp")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| bad_request("issuer credential has expired"))?;
+    Ok(DcSdJwtOid4VpVerification {
+        issuer: trusted_issuer.to_string(),
+        credential_id: status.credential_id.clone(),
+        expires_at,
+        status_endpoint: status.status_list_uri.clone(),
+        verified_claims,
+    })
+}
+
+fn validate_oid4vp_inputs(
+    trusted_issuer: &str,
+    expected_vct: &str,
+    expected_audience: &str,
+    expected_nonce: &str,
+    requested_claims: &[String],
+    presentation: &str,
+    policy: &DcSdJwtOid4VpPolicy,
+) -> QidResult<()> {
     if trusted_issuer.is_empty()
         || expected_vct.is_empty()
         || expected_audience.is_empty()
@@ -115,6 +179,10 @@ pub fn verify_dc_sd_jwt_oid4vp_presentation(
     if presentation.bytes().any(|b| b.is_ascii_whitespace()) {
         return Err(bad_request("OID4VP presentation is malformed"));
     }
+    Ok(())
+}
+
+fn parse_oid4vp_presentation(presentation: &str) -> QidResult<(&str, Vec<&str>, String, &str)> {
     // Presentation shape is `<issuer-jwt>~<d1>~...~<kb-jwt>`: split off the
     // trailing KB-JWT, then re-add the separator to recover the exact RFC
     // 9901 `sd_hash` input `<issuer-jwt>~<d1>~...~`.
@@ -148,16 +216,10 @@ pub fn verify_dc_sd_jwt_oid4vp_presentation(
     if disclosures.is_empty() || disclosures.len() > SUPPORTED_CLAIM_NAMES.len() {
         return Err(bad_request("OID4VP presentation is malformed"));
     }
+    Ok((issuer_jwt, disclosures, sd_part, kb_jwt))
+}
 
-    let issuer_payload = verify_dc_sd_jwt_issuer_jwt(
-        signer,
-        issuer_jwt,
-        trusted_issuer,
-        expected_vct,
-        policy.clock_skew_seconds,
-        now_epoch_seconds,
-    )?;
-    let holder_jwk = parse_dc_sd_jwt_holder_jwk(issuer_payload.get("cnf"))?;
+fn presented_credential_status(issuer_payload: &Map<String, Value>) -> QidResult<(&str, &str)> {
     let qid_status_value = issuer_payload
         .get("qid_status")
         .and_then(Value::as_object)
@@ -175,15 +237,10 @@ pub fn verify_dc_sd_jwt_oid4vp_presentation(
             "credential status does not match presented credential",
         ));
     }
-    validate_dc_sd_jwt_status(
-        status,
-        trusted_issuer,
-        presented_status_id,
-        presented_status_endpoint,
-        &issuer_payload,
-        now_epoch_seconds,
-    )?;
+    Ok((presented_status_id, presented_status_endpoint))
+}
 
+fn validate_disclosure_digests(issuer_payload: &Map<String, Value>) -> QidResult<HashSet<String>> {
     let sd_digests = issuer_payload
         .get("_sd")
         .and_then(Value::as_array)
@@ -201,7 +258,13 @@ pub fn verify_dc_sd_jwt_oid4vp_presentation(
     if digest_set.is_empty() || digest_set.len() > SUPPORTED_CLAIM_NAMES.len() {
         return Err(bad_request("credential disclosures are malformed"));
     }
+    Ok(digest_set)
+}
 
+fn parse_disclosures(
+    disclosures: Vec<&str>,
+    digest_set: &HashSet<String>,
+) -> QidResult<BTreeMap<String, Value>> {
     let mut disclosed: BTreeMap<String, Value> = BTreeMap::new();
     let mut seen_salts = HashSet::new();
     let mut seen_digests = HashSet::new();
@@ -243,7 +306,13 @@ pub fn verify_dc_sd_jwt_oid4vp_presentation(
         }
         disclosed.insert(name.to_string(), triple[2].clone());
     }
+    Ok(disclosed)
+}
 
+fn bind_disclosed_subject(
+    disclosed: &BTreeMap<String, Value>,
+    status: &VcCredentialStatusRecord,
+) -> QidResult<()> {
     // A disclosed `sub` is always bound to the status subject: reject an
     // empty string, a non-string value, or a mismatch. An absent `sub` is
     // allowed unless it was explicitly requested below.
@@ -262,7 +331,13 @@ pub fn verify_dc_sd_jwt_oid4vp_presentation(
             }
         }
     }
+    Ok(())
+}
 
+fn collect_requested_claims(
+    disclosed: &BTreeMap<String, Value>,
+    requested_claims: &[String],
+) -> QidResult<BTreeMap<String, Value>> {
     let mut verified_claims = BTreeMap::new();
     for required in requested_claims {
         let Some(value) = disclosed.get(required) else {
@@ -272,29 +347,7 @@ pub fn verify_dc_sd_jwt_oid4vp_presentation(
         };
         verified_claims.insert(required.clone(), value.clone());
     }
-
-    verify_dc_sd_jwt_kb_jwt(
-        kb_jwt,
-        &holder_jwk,
-        &sd_part,
-        expected_audience,
-        expected_nonce,
-        policy,
-        now_epoch_seconds,
-    )?;
-
-    let expires_at = issuer_payload
-        .get("exp")
-        .and_then(Value::as_u64)
-        .ok_or_else(|| bad_request("issuer credential has expired"))?;
-
-    Ok(DcSdJwtOid4VpVerification {
-        issuer: trusted_issuer.to_string(),
-        credential_id: status.credential_id.clone(),
-        expires_at,
-        status_endpoint: status.status_list_uri.clone(),
-        verified_claims,
-    })
+    Ok(verified_claims)
 }
 
 fn is_supported_claim_name(name: &str) -> bool {

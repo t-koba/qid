@@ -244,6 +244,15 @@ fn openid_configuration_response<R: Repository>(
         "response_modes_supported".to_string(),
         json!(response_modes_supported(oauth, true)),
     );
+    insert_attestation_metadata(&mut metadata, realm);
+    Json(Value::Object(metadata)).into_response()
+}
+
+fn insert_attestation_metadata(
+    metadata: &mut Map<String, Value>,
+    realm: &qid_core::config::RealmConfig,
+) {
+    let oidc_config = &realm.protocols.oidc;
     if realm.protocols.ciam.identity_proofing
         && realm.protocols.ciam.consent
         && oidc_config.enabled
@@ -274,7 +283,6 @@ fn openid_configuration_response<R: Repository>(
             json!(claims),
         );
     }
-    Json(Value::Object(metadata)).into_response()
 }
 
 async fn oauth_authorization_server<R: Repository>(

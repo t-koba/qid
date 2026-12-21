@@ -9,7 +9,6 @@ use axum::{
 use clap::Parser;
 use qid_core::config::{DeploymentProfile, QidConfig, effective_hsts_config, public_url_scheme};
 use qid_core::state::{SharedState, WorkloadCaMaterial};
-use qid_core::{MemoryCache, SharedCache};
 #[cfg(test)]
 use qid_crypto::jwk::generate_es256;
 #[cfg(test)]
@@ -29,9 +28,9 @@ use qid_proxy::{
 use qid_session::{
     PasswordAttemptLimiter, TotpAttemptLimiter, auth_routes_with_password_attempt_limiter,
 };
+use qid_storage::AnyRepository;
 #[cfg(test)]
 use qid_storage::prelude::*;
-use qid_storage::{AnyRepository, FileFlushMode};
 #[cfg(test)]
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -49,6 +48,7 @@ mod quic_listener;
 mod radius_eap_tls;
 mod radius_eap_tls_policy;
 mod scim_auth;
+mod shared_cache;
 mod signing_material;
 mod tacacs;
 mod tls;
@@ -59,10 +59,12 @@ use network_aaa::{NetworkAaaListenerHandle, build_radius_authorizer};
 use network_aaa::{
     join_network_aaa_listener_tasks, start_network_aaa_listeners, stop_network_aaa_listeners,
 };
-use prefixed_cache::PrefixedSharedCache;
 use quic_listener::{QuicListenerShutdown, start_quic_listener, stop_quic_listener};
 #[cfg(test)]
 use scim_auth::{ScimScopeDenial, scim_scope_denial};
+use shared_cache::{
+    build_shared_cache, file_flush_mode, warn_when_file_storage_uses_distributed_cache,
+};
 #[cfg(test)]
 use signing_material::key_protector_from_config;
 use signing_material::{
@@ -550,61 +552,6 @@ async fn shutdown_background_services(
         .await
         .context("failed to close storage during shutdown")?;
     Ok(())
-}
-
-fn build_shared_cache(config: &QidConfig) -> anyhow::Result<Arc<dyn SharedCache>> {
-    let cache_config = &config.ops.cache;
-    let inner: Arc<dyn SharedCache> = match cache_config.kind.as_str() {
-        "disabled" => Arc::new(MemoryCache::new()),
-        "redis" | "valkey" => {
-            let endpoint = cache_config
-                .endpoints
-                .first()
-                .context("ops.cache endpoints must not be empty")?;
-            Arc::new(
-                qid_core::redis_cache::RedisCache::new(endpoint).with_context(|| {
-                    format!("failed to connect shared cache endpoint {endpoint}")
-                })?,
-            )
-        }
-        other => bail!("unsupported ops.cache.kind: {other}"),
-    };
-    Ok(Arc::new(PrefixedSharedCache::new(
-        &cache_config.key_prefix,
-        inner,
-    )))
-}
-
-fn file_flush_mode(config: &QidConfig) -> anyhow::Result<FileFlushMode> {
-    match config.storage.file.flush_interval_ms()? {
-        Some(interval_ms) => Ok(FileFlushMode::Interval(std::time::Duration::from_millis(
-            interval_ms,
-        ))),
-        None => Ok(FileFlushMode::Immediate),
-    }
-}
-
-fn warn_when_file_storage_uses_distributed_cache(config: &QidConfig, storage_url: &str) {
-    if !file_storage_uses_distributed_cache(config, storage_url) {
-        return;
-    }
-    let cache_kind = config.ops.cache.kind.as_str();
-    let storage_type = config.storage.primary.r#type.as_str();
-    tracing::warn!(
-        storage_type,
-        cache_kind,
-        "file storage with distributed cache is not multi-process safe; use SQL storage for multi-instance deployments"
-    );
-}
-
-fn file_storage_uses_distributed_cache(config: &QidConfig, storage_url: &str) -> bool {
-    let cache_kind = config.ops.cache.kind.as_str();
-    if !matches!(cache_kind, "redis" | "valkey") {
-        return false;
-    }
-    let storage_type = config.storage.primary.r#type.as_str();
-    storage_type == "file"
-        || (!storage_url.starts_with("sqlite:") && !storage_url.starts_with("postgres:"))
 }
 
 fn shutdown_signal() -> std::io::Result<impl std::future::Future<Output = ()>> {

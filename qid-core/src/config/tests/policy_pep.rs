@@ -151,7 +151,7 @@ fn cimd_boundary_validates_and_admits() {
     // Exact entry wins over the boundary on an exact ID match.
     let exact_id = "https://rp.example/client?version=1";
     let admission = oauth.cimd_admission(exact_id).unwrap();
-    assert!(admission.is_exact());
+    assert!(matches!(admission, CimdAdmission::Exact(_)));
     assert!(!admission.is_boundary());
     // Boundary exact-host and subdomain matches.
     for id in [

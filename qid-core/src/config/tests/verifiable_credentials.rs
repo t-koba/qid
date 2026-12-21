@@ -569,7 +569,13 @@ fn ciam_attestation_policy_is_exact_and_default_closed() {
 fn aauth_person_server_issuer_is_opt_in_and_origin_only() {
     let mut config = minimal_config();
     // Default absent disables the Person Server surface.
-    assert!(!config.realms[0].protocols.aauth.person_server_enabled());
+    assert!(
+        config.realms[0]
+            .protocols
+            .aauth
+            .person_server_issuer
+            .is_none()
+    );
     config.validate().unwrap();
 
     config.realms[0].protocols.aauth.person_server_issuer =

@@ -152,10 +152,6 @@ impl<'a> CimdAdmission<'a> {
         }
     }
 
-    pub fn is_exact(&self) -> bool {
-        matches!(self, CimdAdmission::Exact(_))
-    }
-
     pub fn is_boundary(&self) -> bool {
         matches!(self, CimdAdmission::Boundary(_))
     }

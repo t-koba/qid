@@ -583,11 +583,6 @@ pub struct AauthProtocolConfig {
 }
 
 impl AauthProtocolConfig {
-    /// Whether the Person Server discovery surface is enabled for the realm.
-    pub fn person_server_enabled(&self) -> bool {
-        self.person_server_issuer.is_some()
-    }
-
     /// Normalized Person Server origin (`https://host[:port]`), if configured.
     pub fn normalized_person_server_issuer(&self) -> Option<String> {
         self.person_server_issuer

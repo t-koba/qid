@@ -578,49 +578,7 @@ pub async fn client_credentials_grant<R: Repository>(
     let issuer = realm_cfg.issuer.clone();
     let default_scope = realm_cfg.protocols.oauth.default_scope.clone();
 
-    let sa = match state
-        .repo
-        .get_service_account_by_client_id(&realm_id, client_id)
-        .await?
-    {
-        Some(sa) => sa,
-        None => {
-            let mut sa = ServiceAccount {
-                id: format!("service:{client_id}"),
-                client_id: client_id.to_string(),
-                realm_id: realm_id.clone(),
-                description: None,
-                created_at: qid_core::util::now_seconds(),
-            };
-            let repo = &*state.repo;
-            #[cfg(test)]
-            let repo = tests::ObservedServiceAccount(repo);
-            match repo.create_service_account(&sa).await {
-                Ok(()) => sa,
-                Err(QidError::Conflict { .. }) => {
-                    if let Some(existing) = state
-                        .repo
-                        .get_service_account_by_client_id(&realm_id, client_id)
-                        .await?
-                    {
-                        existing
-                    } else {
-                        sa.id = format!("service2:{}:{}:{}", realm_id.len(), realm_id, client_id);
-                        match repo.create_service_account(&sa).await {
-                            Ok(()) => sa,
-                            Err(err @ QidError::Conflict { .. }) => state
-                                .repo
-                                .get_service_account_by_client_id(&realm_id, client_id)
-                                .await?
-                                .ok_or(err)?,
-                            Err(err) => return Err(err),
-                        }
-                    }
-                }
-                Err(err) => return Err(err),
-            }
-        }
-    };
+    let sa = resolve_service_account(state, &realm_id, client_id).await?;
 
     let service_user = User {
         id: sa.id.clone(),
@@ -704,6 +662,57 @@ pub async fn client_credentials_grant<R: Repository>(
         scope: Some(scopes.join(" ")),
         issued_token_type: None,
     })
+}
+
+async fn resolve_service_account<R: Repository>(
+    state: &SharedState<R>,
+    realm_id: &str,
+    client_id: &str,
+) -> QidResult<ServiceAccount> {
+    let sa = match state
+        .repo
+        .get_service_account_by_client_id(realm_id, client_id)
+        .await?
+    {
+        Some(sa) => sa,
+        None => {
+            let mut sa = ServiceAccount {
+                id: format!("service:{client_id}"),
+                client_id: client_id.to_string(),
+                realm_id: realm_id.to_string(),
+                description: None,
+                created_at: qid_core::util::now_seconds(),
+            };
+            let repo = &*state.repo;
+            #[cfg(test)]
+            let repo = tests::ObservedServiceAccount(repo);
+            match repo.create_service_account(&sa).await {
+                Ok(()) => sa,
+                Err(QidError::Conflict { .. }) => {
+                    if let Some(existing) = state
+                        .repo
+                        .get_service_account_by_client_id(realm_id, client_id)
+                        .await?
+                    {
+                        existing
+                    } else {
+                        sa.id = format!("service2:{}:{}:{}", realm_id.len(), realm_id, client_id);
+                        match repo.create_service_account(&sa).await {
+                            Ok(()) => sa,
+                            Err(err @ QidError::Conflict { .. }) => state
+                                .repo
+                                .get_service_account_by_client_id(realm_id, client_id)
+                                .await?
+                                .ok_or(err)?,
+                            Err(err) => return Err(err),
+                        }
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    };
+    Ok(sa)
 }
 
 async fn revoke_reused_family(repo: &impl TokenRepository, family: &TokenFamily) -> QidError {

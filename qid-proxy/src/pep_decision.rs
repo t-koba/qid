@@ -1385,14 +1385,7 @@ async fn do_check<R: Repository>(
             None
         }
     };
-    if let Some(ref digest) = cache_key_digest
-        && let Some(cached_json) = state.decision_cache_get(digest)
-    {
-        let cached: PepDecisionResponse =
-            serde_json::from_value(cached_json).map_err(|e| QidError::Internal {
-                message: format!("failed to deserialize cached pep_decision decision: {e}"),
-            })?;
-        metrics::counter!("qid_proxy_pep_decision_cache_hits_total").increment(1);
+    if let Some(cached) = cached_pep_decision(state, &cache_key_digest)? {
         return Ok(cached);
     }
     metrics::counter!("qid_proxy_pep_decision_cache_misses_total").increment(1);
@@ -1407,22 +1400,8 @@ async fn do_check<R: Repository>(
     });
     let policy_engine = load_policy_engine(state, &adapter_realm_id).await?;
 
-    let identity = req.identity.as_ref();
     let risk = pep_decision_risk_advisory(req);
-    let ctx = PolicyContext {
-        subject_id: identity.and_then(|i| i.user.clone()),
-        groups: identity.map(|i| i.groups.clone()).unwrap_or_default(),
-        roles: identity.map(|i| i.roles.clone()).unwrap_or_default(),
-        entitlements: identity.map(|i| i.entitlements.clone()).unwrap_or_default(),
-        device_id: identity.and_then(|i| i.device_id.clone()),
-        posture: identity.map(|i| i.posture.clone()).unwrap_or_default(),
-        acr: identity.and_then(|i| i.auth_strength.clone()),
-        auth_age_seconds: decision::context_auth_age_seconds(&req.context),
-        risk_score: Some(req.risk_score.unwrap_or(risk.score)),
-        resource_host: req.request.as_ref().and_then(|r| r.host.clone()),
-        resource_action: req.proxy.action.clone(),
-        pep_registration: Some(req.proxy.proxy_name.clone()),
-    };
+    let ctx = pep_decision_context(req, &risk);
 
     let details = policy_engine.decide(&ctx).await;
     let decision_kind = details.decision.clone();
@@ -1433,33 +1412,7 @@ async fn do_check<R: Repository>(
 
     let decision = pep_decision_wire_decision(&decision_kind);
 
-    let mut audit_extra = HashMap::new();
-    if let Some(ref request_id) = req.request_id {
-        audit_extra.insert(
-            "request_id".to_string(),
-            serde_json::Value::String(request_id.clone()),
-        );
-    }
-    audit_extra.insert(
-        "schema_id".to_string(),
-        serde_json::Value::String(req.schema_id.clone()),
-    );
-    if let Some(traceparent) = &req.traceparent {
-        audit_extra.insert(
-            "traceparent".to_string(),
-            serde_json::Value::String(traceparent.clone()),
-        );
-    }
-    if !req.context.is_empty() {
-        let mut keys = req.context.keys().cloned().collect::<Vec<_>>();
-        keys.sort();
-        audit_extra.insert("context_keys".to_string(), serde_json::json!(keys));
-    }
-    if !req.extensions.is_empty() {
-        let mut keys = req.extensions.keys().cloned().collect::<Vec<_>>();
-        keys.sort();
-        audit_extra.insert("extension_keys".to_string(), serde_json::json!(keys));
-    }
+    let audit_extra = pep_decision_audit_extra(req);
     let event = AuditEvent {
         r#type: "pep_decision.check".to_string(),
         time: qid_core::util::now_seconds().to_string(),
@@ -1529,6 +1482,71 @@ async fn do_check<R: Repository>(
     }
 
     Ok(response)
+}
+fn cached_pep_decision<R: Repository>(
+    state: &SharedState<R>,
+    cache_key_digest: &Option<String>,
+) -> QidResult<Option<PepDecisionResponse>> {
+    if let Some(digest) = cache_key_digest
+        && let Some(cached_json) = state.decision_cache_get(digest)
+    {
+        let cached: PepDecisionResponse =
+            serde_json::from_value(cached_json).map_err(|e| QidError::Internal {
+                message: format!("failed to deserialize cached pep_decision decision: {e}"),
+            })?;
+        metrics::counter!("qid_proxy_pep_decision_cache_hits_total").increment(1);
+        return Ok(Some(cached));
+    }
+    Ok(None)
+}
+
+fn pep_decision_context(req: &PepDecisionRequest, risk: &PepDecisionRiskAdvisory) -> PolicyContext {
+    let identity = req.identity.as_ref();
+    PolicyContext {
+        subject_id: identity.and_then(|i| i.user.clone()),
+        groups: identity.map(|i| i.groups.clone()).unwrap_or_default(),
+        roles: identity.map(|i| i.roles.clone()).unwrap_or_default(),
+        entitlements: identity.map(|i| i.entitlements.clone()).unwrap_or_default(),
+        device_id: identity.and_then(|i| i.device_id.clone()),
+        posture: identity.map(|i| i.posture.clone()).unwrap_or_default(),
+        acr: identity.and_then(|i| i.auth_strength.clone()),
+        auth_age_seconds: decision::context_auth_age_seconds(&req.context),
+        risk_score: Some(req.risk_score.unwrap_or(risk.score)),
+        resource_host: req.request.as_ref().and_then(|r| r.host.clone()),
+        resource_action: req.proxy.action.clone(),
+        pep_registration: Some(req.proxy.proxy_name.clone()),
+    }
+}
+
+fn pep_decision_audit_extra(req: &PepDecisionRequest) -> HashMap<String, serde_json::Value> {
+    let mut audit_extra = HashMap::new();
+    if let Some(ref request_id) = req.request_id {
+        audit_extra.insert(
+            "request_id".to_string(),
+            serde_json::Value::String(request_id.clone()),
+        );
+    }
+    audit_extra.insert(
+        "schema_id".to_string(),
+        serde_json::Value::String(req.schema_id.clone()),
+    );
+    if let Some(traceparent) = &req.traceparent {
+        audit_extra.insert(
+            "traceparent".to_string(),
+            serde_json::Value::String(traceparent.clone()),
+        );
+    }
+    if !req.context.is_empty() {
+        let mut keys = req.context.keys().cloned().collect::<Vec<_>>();
+        keys.sort();
+        audit_extra.insert("context_keys".to_string(), serde_json::json!(keys));
+    }
+    if !req.extensions.is_empty() {
+        let mut keys = req.extensions.keys().cloned().collect::<Vec<_>>();
+        keys.sort();
+        audit_extra.insert("extension_keys".to_string(), serde_json::json!(keys));
+    }
+    audit_extra
 }
 
 /// The decision cache settings of the registration that answers the request,

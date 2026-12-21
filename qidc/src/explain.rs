@@ -57,62 +57,8 @@ pub(crate) fn build_explain_json(
         },
     });
     let deployment_profile = explain_deployment_profile(profile, realm_config);
-    let effective_token_policy = realm_config
-        .map(|realm| {
-            serde_json::json!({
-                "access_token_format": realm.protocols.oauth.tokens.access_token_format,
-                "access_token_ttl_seconds": realm.protocols.oauth.tokens.access_token_ttl_seconds,
-                "refresh_token_ttl_seconds": realm.protocols.oauth.tokens.refresh_token_ttl_seconds,
-                "id_token_ttl_seconds": realm.protocols.oauth.tokens.id_token_ttl_seconds,
-                "default_scope": realm.protocols.oauth.default_scope,
-                "introspection": {
-                    "enabled": realm.protocols.oauth.introspection.enabled,
-                    "jwt_response": realm.protocols.oauth.introspection.jwt_response,
-                },
-                "revocation_enabled": realm.protocols.oauth.revocation.enabled,
-                "par_enabled": realm.protocols.oauth.par.enabled,
-                "rar_enabled": realm.protocols.oauth.rar.enabled,
-                "dpop_enabled": realm.protocols.oauth.dpop.enabled,
-                "mtls_enabled": realm.protocols.oauth.mtls.enabled,
-                "device_authorization_enabled": realm.protocols.oauth.device_authorization.enabled,
-                "ciba_enabled": realm.protocols.oauth.ciba.enabled,
-                "dynamic_client_registration_enabled": realm.protocols.oauth.dynamic_client_registration.enabled,
-                "private_key_jwt_enabled": realm.protocols.oauth.private_key_jwt.enabled,
-                "resource_servers": realm.protocols.oauth.resource_servers.iter().map(|server| {
-                    serde_json::json!({
-                        "audience": server.audience,
-                        "resources": server.resources,
-                        "scopes": server.scopes,
-                        "introspection_client_ids": server.introspection_client_ids,
-                        "high_risk": server.high_risk,
-                        "sender_constraint_required": server.require_sender_constraint || server.high_risk,
-                    })
-                }).collect::<Vec<_>>(),
-            })
-        })
-        .unwrap_or_else(|| serde_json::json!({ "available": false }));
-    let effective_client_policy = realm_config
-        .map(|realm| {
-            serde_json::json!({
-                "authorization_code_enabled": realm.protocols.oidc.authorization_code.enabled,
-                "pkce_required": realm.protocols.oidc.authorization_code.pkce_required,
-                "implicit_allowed": realm.protocols.oidc.implicit.enabled,
-                "ropc_allowed": realm.protocols.oidc.ropc.enabled,
-                "logout": {
-                    "backchannel": realm.protocols.oidc.logout.backchannel,
-                    "frontchannel": realm.protocols.oidc.logout.frontchannel,
-                },
-                "registered_redirect_uri_match": "exact",
-                "client_auth_methods": [
-                    "client_secret_basic",
-                    "client_secret_post",
-                    "none",
-                    "private_key_jwt"
-                ],
-                "static_registry": "repository",
-            })
-        })
-        .unwrap_or_else(|| serde_json::json!({ "available": false }));
+    let effective_token_policy = effective_token_policy_plan(realm_config);
+    let effective_client_policy = effective_client_policy_plan(realm_config);
     let required_auth = explain_required_auth(ctx, result, risk_evaluation);
     let claim_release_plan = serde_json::json!({
         "subject": ctx.subject_id,
@@ -169,6 +115,71 @@ pub(crate) fn build_explain_json(
         "policy_decision_trace": result.trace,
         "audit_fields": audit_fields,
     }))
+}
+fn effective_token_policy_plan(
+    realm_config: Option<&qid_core::config::RealmConfig>,
+) -> serde_json::Value {
+    realm_config
+        .map(|realm| {
+            serde_json::json!({
+                "access_token_format": realm.protocols.oauth.tokens.access_token_format,
+                "access_token_ttl_seconds": realm.protocols.oauth.tokens.access_token_ttl_seconds,
+                "refresh_token_ttl_seconds": realm.protocols.oauth.tokens.refresh_token_ttl_seconds,
+                "id_token_ttl_seconds": realm.protocols.oauth.tokens.id_token_ttl_seconds,
+                "default_scope": realm.protocols.oauth.default_scope,
+                "introspection": {
+                    "enabled": realm.protocols.oauth.introspection.enabled,
+                    "jwt_response": realm.protocols.oauth.introspection.jwt_response,
+                },
+                "revocation_enabled": realm.protocols.oauth.revocation.enabled,
+                "par_enabled": realm.protocols.oauth.par.enabled,
+                "rar_enabled": realm.protocols.oauth.rar.enabled,
+                "dpop_enabled": realm.protocols.oauth.dpop.enabled,
+                "mtls_enabled": realm.protocols.oauth.mtls.enabled,
+                "device_authorization_enabled": realm.protocols.oauth.device_authorization.enabled,
+                "ciba_enabled": realm.protocols.oauth.ciba.enabled,
+                "dynamic_client_registration_enabled": realm.protocols.oauth.dynamic_client_registration.enabled,
+                "private_key_jwt_enabled": realm.protocols.oauth.private_key_jwt.enabled,
+                "resource_servers": realm.protocols.oauth.resource_servers.iter().map(|server| {
+                    serde_json::json!({
+                        "audience": server.audience,
+                        "resources": server.resources,
+                        "scopes": server.scopes,
+                        "introspection_client_ids": server.introspection_client_ids,
+                        "high_risk": server.high_risk,
+                        "sender_constraint_required": server.require_sender_constraint || server.high_risk,
+                    })
+                }).collect::<Vec<_>>(),
+            })
+        })
+        .unwrap_or_else(|| serde_json::json!({ "available": false }))
+}
+
+fn effective_client_policy_plan(
+    realm_config: Option<&qid_core::config::RealmConfig>,
+) -> serde_json::Value {
+    realm_config
+        .map(|realm| {
+            serde_json::json!({
+                "authorization_code_enabled": realm.protocols.oidc.authorization_code.enabled,
+                "pkce_required": realm.protocols.oidc.authorization_code.pkce_required,
+                "implicit_allowed": realm.protocols.oidc.implicit.enabled,
+                "ropc_allowed": realm.protocols.oidc.ropc.enabled,
+                "logout": {
+                    "backchannel": realm.protocols.oidc.logout.backchannel,
+                    "frontchannel": realm.protocols.oidc.logout.frontchannel,
+                },
+                "registered_redirect_uri_match": "exact",
+                "client_auth_methods": [
+                    "client_secret_basic",
+                    "client_secret_post",
+                    "none",
+                    "private_key_jwt"
+                ],
+                "static_registry": "repository",
+            })
+        })
+        .unwrap_or_else(|| serde_json::json!({ "available": false }))
 }
 
 fn explain_deployment_profile(

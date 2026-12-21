@@ -379,42 +379,7 @@ pub(crate) async fn ciba_grant<R: Repository>(
     req: &TokenRequest,
     cnf: Option<&serde_json::Value>,
 ) -> QidResult<TokenResponse> {
-    let auth_req_id = req
-        .auth_req_id
-        .as_deref()
-        .ok_or_else(|| QidError::BadRequest {
-            message: "auth_req_id required".to_string(),
-        })?;
-    let auth_req_id_hash = qid_core::util::sha256_base64url(auth_req_id);
-    let grant = state
-        .repo
-        .get_backchannel_authentication_grant(&auth_req_id_hash)
-        .await?
-        .ok_or_else(|| QidError::Unauthorized {
-            message: "invalid auth_req_id".to_string(),
-        })?;
-    let now = qid_core::util::now_seconds();
-    if grant.expires_at <= now {
-        return Err(QidError::Unauthorized {
-            message: "expired_token".to_string(),
-        });
-    }
-    if grant.consumed {
-        return Err(QidError::Unauthorized {
-            message: "invalid auth_req_id".to_string(),
-        });
-    }
-    if req.client_id.as_deref() != Some(grant.client_id.as_str()) {
-        return Err(QidError::Unauthorized {
-            message: "client_id does not match auth_req_id".to_string(),
-        });
-    }
-    if grant.approved_at.is_none() {
-        enforce_ciba_poll_interval(state, &auth_req_id_hash, &grant, now).await?;
-        return Err(QidError::Unauthorized {
-            message: "authorization_pending".to_string(),
-        });
-    }
+    let (auth_req_id_hash, grant) = load_ciba_grant(state, req).await?;
     let user_id = grant
         .user_id
         .clone()
@@ -531,6 +496,49 @@ pub(crate) async fn ciba_grant<R: Repository>(
         &scopes,
         qid_core::util::now_seconds(),
     ))
+}
+
+async fn load_ciba_grant<R: Repository>(
+    state: &SharedState<R>,
+    req: &TokenRequest,
+) -> QidResult<(String, qid_core::models::BackchannelAuthenticationGrant)> {
+    let auth_req_id = req
+        .auth_req_id
+        .as_deref()
+        .ok_or_else(|| QidError::BadRequest {
+            message: "auth_req_id required".to_string(),
+        })?;
+    let auth_req_id_hash = qid_core::util::sha256_base64url(auth_req_id);
+    let grant = state
+        .repo
+        .get_backchannel_authentication_grant(&auth_req_id_hash)
+        .await?
+        .ok_or_else(|| QidError::Unauthorized {
+            message: "invalid auth_req_id".to_string(),
+        })?;
+    let now = qid_core::util::now_seconds();
+    if grant.expires_at <= now {
+        return Err(QidError::Unauthorized {
+            message: "expired_token".to_string(),
+        });
+    }
+    if grant.consumed {
+        return Err(QidError::Unauthorized {
+            message: "invalid auth_req_id".to_string(),
+        });
+    }
+    if req.client_id.as_deref() != Some(grant.client_id.as_str()) {
+        return Err(QidError::Unauthorized {
+            message: "client_id does not match auth_req_id".to_string(),
+        });
+    }
+    if grant.approved_at.is_none() {
+        enforce_ciba_poll_interval(state, &auth_req_id_hash, &grant, now).await?;
+        return Err(QidError::Unauthorized {
+            message: "authorization_pending".to_string(),
+        });
+    }
+    Ok((auth_req_id_hash, grant))
 }
 
 async fn enforce_ciba_poll_interval<R: Repository>(

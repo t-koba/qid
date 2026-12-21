@@ -407,6 +407,19 @@ fn validate_saml_response_protocol(
     now: u64,
     clock_skew_seconds: u64,
 ) -> Result<u64, QidError> {
+    saml_response_status(response, expected_acs_url)?;
+    let conditions = saml_assertion_conditions(assertion, expected_audience)?;
+    let expires_at =
+        saml_subject_confirmation(assertion, expected_acs_url, now, clock_skew_seconds)?;
+    if let Some(not_before) = conditions.attribute("NotBefore") {
+        validate_not_before(not_before, now, clock_skew_seconds, "SAML Conditions")?;
+    }
+    if let Some(not_on_or_after) = conditions.attribute("NotOnOrAfter") {
+        validate_not_on_or_after(not_on_or_after, now, clock_skew_seconds, "SAML Conditions")?;
+    }
+    Ok(expires_at)
+}
+fn saml_response_status(response: Node<'_, '_>, expected_acs_url: &str) -> Result<(), QidError> {
     let status_code = response
         .descendants()
         .find(|node| is_element(*node, SAML_PROTOCOL_NS, "StatusCode"))
@@ -431,6 +444,13 @@ fn validate_saml_response_protocol(
                     .to_string(),
         });
     }
+    Ok(())
+}
+
+fn saml_assertion_conditions<'a, 'b>(
+    assertion: Node<'a, 'b>,
+    expected_audience: &str,
+) -> Result<Node<'a, 'b>, QidError> {
     let mut conditions = assertion
         .children()
         .filter(|node| is_element(*node, SAML_ASSERTION_NS, "Conditions"));
@@ -503,6 +523,15 @@ fn validate_saml_response_protocol(
             message: "SAML Assertion Audience does not match realm issuer".to_string(),
         });
     }
+    Ok(conditions)
+}
+
+fn saml_subject_confirmation(
+    assertion: Node<'_, '_>,
+    expected_acs_url: &str,
+    now: u64,
+    clock_skew_seconds: u64,
+) -> Result<u64, QidError> {
     let confirmation = assertion
         .descendants()
         .find(|node| is_element(*node, SAML_ASSERTION_NS, "SubjectConfirmation"))
@@ -551,12 +580,6 @@ fn validate_saml_response_protocol(
         clock_skew_seconds,
         "SAML SubjectConfirmationData",
     )?;
-    if let Some(not_before) = conditions.attribute("NotBefore") {
-        validate_not_before(not_before, now, clock_skew_seconds, "SAML Conditions")?;
-    }
-    if let Some(not_on_or_after) = conditions.attribute("NotOnOrAfter") {
-        validate_not_on_or_after(not_on_or_after, now, clock_skew_seconds, "SAML Conditions")?;
-    }
     Ok(expires_at)
 }
 

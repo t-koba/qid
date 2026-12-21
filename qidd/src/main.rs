@@ -9,18 +9,8 @@ use qid_crypto::jwk::generate_es256;
 use qid_crypto::serialize_encrypted_key;
 use qid_crypto::{KeyProtector, PassphraseProtector, parse_encrypted_key};
 use qid_diagnostics::{CheckItem, CheckStatus, build_check_report, check_storage_saas_with_repo};
-use qid_oauth::{
-    routes as oauth_routes, signed_routes as signed_oauth_routes,
-    unsigned_routes as unsigned_oauth_routes,
-};
-use qid_oidc::routes_with_password_attempt_limiter as oidc_routes_with_password_attempt_limiter;
 use qid_policy::NativePolicyEngine;
-use qid_proxy::{
-    capport_routes_enabled, captive_portal_routes, issue_assertion, pep_decision_routes,
-};
-use qid_session::{
-    PasswordAttemptLimiter, TotpAttemptLimiter, auth_routes_with_password_attempt_limiter,
-};
+use qid_proxy::{issue_assertion, pep_decision_routes};
 use qid_storage::AnyRepository;
 #[cfg(test)]
 use qid_storage::prelude::*;
@@ -30,12 +20,12 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::oneshot;
 use tokio::time::Instant as TokioInstant;
 use tracing::{error, info, warn};
 
 mod configured_state;
 mod http_middleware;
+mod http_serve;
 mod network_aaa;
 mod prefixed_cache;
 mod quic_listener;
@@ -48,13 +38,20 @@ mod tacacs;
 mod tls;
 mod workload_ca;
 use configured_state::seed_configured_realms_and_clients;
+#[cfg(test)]
 use http_middleware::with_http_middleware;
+use http_serve::{
+    bind_http_listeners, build_http_app, serve_http, shutdown_future, split_network_aaa_handles,
+};
+#[cfg(test)]
+use network_aaa::stop_network_aaa_listeners;
 #[cfg(test)]
 use network_aaa::{NetworkAaaListenerHandle, build_radius_authorizer};
-use network_aaa::{
-    join_network_aaa_listener_tasks, start_network_aaa_listeners, stop_network_aaa_listeners,
-};
-use quic_listener::{QuicListenerShutdown, start_quic_listener, stop_quic_listener};
+use network_aaa::{join_network_aaa_listener_tasks, start_network_aaa_listeners};
+#[cfg(test)]
+use qid_oauth::routes as oauth_routes;
+#[cfg(test)]
+use quic_listener::start_quic_listener;
 #[cfg(test)]
 use scim_auth::{ScimScopeDenial, scim_scope_denial};
 use shared_cache::{
@@ -66,6 +63,8 @@ use signing_material::{
     backup_key_path, encrypted_key_path, initialize_signing_material,
     load_or_generate_local_keyring, safe_keyring_file_component, signing_key_paths,
 };
+#[cfg(test)]
+use tokio::sync::oneshot;
 #[cfg(test)]
 mod workload_ca_tests;
 
@@ -304,153 +303,6 @@ fn listen_address(state: &AppState) -> anyhow::Result<std::net::SocketAddr> {
             message: format!("invalid listen address {}: {e}", state.plan.listen),
         })?;
     Ok(addr)
-}
-
-/// Assemble the complete HTTP router, including protocol surfaces and middleware.
-fn build_http_app(
-    config: &QidConfig,
-    state: &AppState,
-    http_signature_config: Option<qid_http::middleware::HttpMessageSignatureConfig>,
-) -> Router<()> {
-    let paths = &config.server.paths;
-    let oauth_router = if let Some(sig_config) = http_signature_config {
-        signed_oauth_routes::<AnyRepository>(paths, config.server.max_dcr_request_bytes)
-            .route_layer(axum::middleware::from_fn_with_state(
-                sig_config,
-                qid_http::middleware::http_message_signatures_layer,
-            ))
-            .merge(unsigned_oauth_routes::<AnyRepository>(paths))
-    } else {
-        oauth_routes::<AnyRepository>(paths, config.server.max_dcr_request_bytes)
-    };
-
-    // One password admission limiter serves both password login paths, so
-    // the session API and the OIDC authorization endpoint enforce the same
-    // admission numbers. The limiter reserves in the configured shared
-    // cache, so replicas sharing one Redis/Valkey cache enforce one
-    // account budget and one realm budget together.
-    let password_limiter = Arc::new(PasswordAttemptLimiter::with_shared_cache(Arc::clone(
-        &state.shared_cache,
-    )));
-    // One TOTP admission limiter serves both TOTP proof paths, so enrolment
-    // confirmation and primary authentication enforce the same budget.
-    let totp_limiter = Arc::new(TotpAttemptLimiter::new());
-
-    let mut app = Router::<AppState>::new()
-        .route(&paths.health, get(health_handler))
-        .route(&paths.ready, get(ready_handler))
-        .route(&paths.jwks, get(jwks_handler))
-        .merge(oidc_routes_with_password_attempt_limiter::<AnyRepository>(
-            paths,
-            password_limiter.clone(),
-        ))
-        .merge(oauth_router)
-        .merge(qid_admin::admin_routes::<AnyRepository>(paths))
-        .merge(auth_routes_with_password_attempt_limiter::<AnyRepository>(
-            paths,
-            password_limiter.clone(),
-        ))
-        .merge(qid_session::totp_api::totp_routes_with_attempt_limiter::<
-            AnyRepository,
-        >(paths, totp_limiter))
-        .merge(qid_directory::directory_routes::<AnyRepository>())
-        .merge(qid_risk::risk_routes::<AnyRepository>())
-        .merge(qid_iga::iga_routes::<AnyRepository>());
-
-    // CAPPORT stays off unless at least one realm enables network_aaa.capport.
-    if capport_routes_enabled(config) {
-        app = app.merge(captive_portal_routes::<AnyRepository>(paths));
-    }
-
-    app = merge_optional_protocol_routes(app, config, state);
-
-    if matches!(config.profile, DeploymentProfile::Vc) {
-        app = app.merge(qid_vc::vc_routes::<AnyRepository>());
-    }
-
-    with_http_middleware(app, config, state.clone())
-}
-
-/// Bind the TCP and optional QUIC listeners. On failure, stop the already
-/// started network-AAA listeners before returning the startup error.
-async fn bind_http_listeners(
-    config: &QidConfig,
-    addr: &std::net::SocketAddr,
-    network_aaa_listeners: Vec<network_aaa::NetworkAaaListenerHandle>,
-) -> anyhow::Result<(
-    tokio::net::TcpListener,
-    Option<QuicListenerShutdown>,
-    Vec<network_aaa::NetworkAaaListenerHandle>,
-)> {
-    let listener = match tokio::net::TcpListener::bind(addr).await {
-        Ok(listener) => listener,
-        Err(e) => {
-            stop_network_aaa_listeners(network_aaa_listeners).await;
-            return Err(qid_core::error::QidError::Internal {
-                message: format!("failed to bind to {addr}: {e}"),
-            }
-            .into());
-        }
-    };
-
-    let quic_listener = match start_quic_listener(config).await {
-        Ok(quic_listener) => quic_listener,
-        Err(error) => {
-            stop_network_aaa_listeners(network_aaa_listeners).await;
-            return Err(error.context("failed to start QUIC listener"));
-        }
-    };
-
-    Ok((listener, quic_listener, network_aaa_listeners))
-}
-
-fn split_network_aaa_handles(
-    handles: Vec<network_aaa::NetworkAaaListenerHandle>,
-) -> (Vec<oneshot::Sender<()>>, Vec<tokio::task::JoinHandle<()>>) {
-    let mut shutdown_senders = Vec::with_capacity(handles.len());
-    let mut listener_tasks = Vec::with_capacity(handles.len());
-    for handle in handles {
-        shutdown_senders.push(handle.shutdown);
-        listener_tasks.push(handle.task);
-    }
-    (shutdown_senders, listener_tasks)
-}
-
-/// Signal network-AAA listeners and stop the QUIC listener once the process
-/// receives a shutdown signal.
-async fn shutdown_future(
-    signal: impl std::future::Future<Output = ()> + Send + 'static,
-    network_aaa_shutdown_senders: Vec<oneshot::Sender<()>>,
-    quic_listener: Option<QuicListenerShutdown>,
-) {
-    signal.await;
-    for sender in network_aaa_shutdown_senders {
-        let _ = sender.send(());
-    }
-    stop_quic_listener(quic_listener).await;
-}
-
-async fn serve_http(
-    config: &QidConfig,
-    listener: tokio::net::TcpListener,
-    app: Router<()>,
-    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
-) -> anyhow::Result<()> {
-    if let Some(tls) = &config.server.tls {
-        tls::serve_https(tls, listener, app, shutdown).await
-    } else {
-        info!(tls = false, "listening without TLS");
-        axum::serve(listener, app)
-            .with_graceful_shutdown(async move {
-                shutdown.await;
-                info!("initiating graceful shutdown");
-            })
-            .await
-            .map_err(|e| qid_core::error::QidError::Internal {
-                message: format!("server error: {e}"),
-            })
-            .map_err(anyhow::Error::from)
-    }
 }
 
 /// Stop background workers, join network-AAA tasks, then drop the application

@@ -802,18 +802,7 @@ async fn userinfo<R: Repository>(
     if !userinfo_resource_eligible(&decoded, realm, &htu) {
         return invalid_token("access token is not valid for UserInfo");
     }
-    if let Err(response) = enforce_userinfo_dpop(
-        &state,
-        &headers,
-        &htu,
-        token,
-        &decoded,
-        dpop_binding,
-        realm.protocols.oauth.dpop.nonce,
-        resource_metadata.as_deref(),
-    )
-    .await
-    {
+    if let Some(response) = enforce_userinfo_dpop(&state, &headers, &htu, token, &decoded, realm) {
         return response;
     }
     let user_id = decoded.user_id.clone();
@@ -857,15 +846,11 @@ async fn userinfo<R: Repository>(
     Json(result).into_response()
 }
 fn userinfo_enabled<R: Repository>(state: &SharedState<R>) -> bool {
-    if !state
+    state
         .config
         .realms
         .iter()
         .any(|realm| realm.protocols.oidc.enabled && realm.protocols.oidc.userinfo)
-    {
-        return false;
-    }
-    true
 }
 
 fn userinfo_resource_eligible(
@@ -903,23 +888,22 @@ fn userinfo_resource_eligible(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn enforce_userinfo_dpop<R: Repository>(
+fn enforce_userinfo_dpop<R: Repository>(
     state: &SharedState<R>,
     headers: &axum::http::HeaderMap,
     htu: &str,
     token: &str,
     decoded: &qid_oauth::endpoints::DecodedAccessToken,
-    dpop_binding: Option<&Value>,
-    require_nonce: bool,
-    resource_metadata: Option<&str>,
-) -> Result<(), Response> {
+    realm: &qid_core::config::RealmConfig,
+) -> Option<Response> {
+    let resource_metadata = userinfo_resource_metadata_url(state);
+    let dpop_binding = decoded.cnf.as_ref().and_then(|cnf| cnf.get("jkt"));
     let invalid_token = |description: &str| {
         qid_http::oauth_error_response_with_bearer_and_metadata(
             axum::http::StatusCode::UNAUTHORIZED,
             "invalid_token",
             description,
-            resource_metadata,
+            resource_metadata.as_deref(),
         )
     };
     // RFC 9449 section 9: when the token realm requires a DPoP nonce, a
@@ -927,7 +911,7 @@ async fn enforce_userinfo_dpop<R: Repository>(
     // `use_dpop_nonce` challenge and a fresh `DPoP-Nonce` instead of user claims.
     // Other validation failures keep the existing `invalid_token` response,
     // and certificate-only presentations are unchanged.
-    if require_nonce && dpop_binding.is_some() {
+    if realm.protocols.oauth.dpop.nonce && dpop_binding.is_some() {
         let proof_token = match qid_oauth::dpop::extract_dpop_header(headers) {
             Ok(header) => match header
                 .as_deref()
@@ -936,11 +920,11 @@ async fn enforce_userinfo_dpop<R: Repository>(
             {
                 Some(proof) => match qid_oauth::dpop::extract_dpop_jkt(proof) {
                     Ok(token) => Some(token),
-                    Err(error) => return Err(invalid_token(&error.to_string())),
+                    Err(error) => return Some(invalid_token(&error.to_string())),
                 },
                 None => None,
             },
-            Err(error) => return Err(invalid_token(&error.to_string())),
+            Err(error) => return Some(invalid_token(&error.to_string())),
         };
         match proof_token {
             None => {
@@ -952,13 +936,13 @@ async fn enforce_userinfo_dpop<R: Repository>(
                     token,
                     decoded,
                 ) {
-                    return Err(invalid_token(&error.to_string()));
+                    return Some(invalid_token(&error.to_string()));
                 }
             }
             Some(proof) => {
                 let required_nonce = match qid_oauth::dpop::dpop_nonce_from_proof(&proof) {
                     Ok(nonce) => nonce,
-                    Err(error) => return Err(invalid_token(&error.to_string())),
+                    Err(error) => return Some(invalid_token(&error.to_string())),
                 };
                 match required_nonce {
                     None => {
@@ -966,7 +950,7 @@ async fn enforce_userinfo_dpop<R: Repository>(
                             .dpop_state
                             .issue_nonce(util::now_seconds())
                             .ok();
-                        return Err(qid_http::dpop_nonce_challenge_response(
+                        return Some(qid_http::dpop_nonce_challenge_response(
                             "DPoP proof nonce is required",
                             fresh.as_deref(),
                         ));
@@ -987,12 +971,12 @@ async fn enforce_userinfo_dpop<R: Repository>(
                                     .dpop_state
                                     .issue_nonce(util::now_seconds())
                                     .ok();
-                                return Err(qid_http::dpop_nonce_challenge_response(
+                                return Some(qid_http::dpop_nonce_challenge_response(
                                     &message,
                                     fresh.as_deref(),
                                 ));
                             }
-                            Err(error) => return Err(invalid_token(&error.to_string())),
+                            Err(error) => return Some(invalid_token(&error.to_string())),
                         }
                     }
                 }
@@ -1006,9 +990,9 @@ async fn enforce_userinfo_dpop<R: Repository>(
         token,
         decoded,
     ) {
-        return Err(invalid_token(&error.to_string()));
+        return Some(invalid_token(&error.to_string()));
     }
-    Ok(())
+    None
 }
 
 /// Project the family-bound `userinfo` selector for the presented access token.

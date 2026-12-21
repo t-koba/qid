@@ -4,7 +4,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
-use qid_core::{QidError, state::SharedState, web::parse_strict_json_value};
+use qid_core::{QidError, config::RealmConfig, state::SharedState, web::parse_strict_json_value};
 use qid_storage::prelude::*;
 use std::sync::Arc;
 
@@ -256,60 +256,60 @@ pub async fn oidc_inbound_callback_for_provider<R: Repository>(
     oidc_inbound_callback_inner(state, realm, params, headers, Some(&provider)).await
 }
 
-async fn oidc_inbound_callback_inner<R: Repository>(
-    state: Arc<SharedState<R>>,
-    realm: String,
-    params: OidcCallbackQuery,
-    headers: HeaderMap,
-    path_provider: Option<&str>,
-) -> Response {
-    // Spend the browser-bound proof before token exchange, lookups or writes.
-    let proof = match transaction::verify(&state, &headers, &realm, params.state.as_deref(), None) {
-        Ok(proof) => proof,
-        Err(error) => return error.into_response(),
-    };
-
+/// Realm configuration for the inbound callback, or the exact response for an
+/// unknown realm or a realm without federation.
+#[allow(clippy::result_large_err)]
+fn callback_realm_config<'a, R: Repository>(
+    state: &'a SharedState<R>,
+    realm: &str,
+) -> Result<&'a RealmConfig, Response> {
     let realm_config = match state.config.realms.iter().find(|r| r.id == realm) {
         Some(cfg) => cfg,
         None => {
-            return (
+            return Err((
                 StatusCode::NOT_FOUND,
                 Json(serde_json::json!({"error": "realm_not_found"})),
             )
-                .into_response();
+                .into_response());
         }
     };
-
     if !realm_config.protocols.federation.enabled {
-        return (
+        return Err((
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"error": "federation_disabled"})),
         )
-            .into_response();
+            .into_response());
     }
+    Ok(realm_config)
+}
 
-    let providers = providers_from_config(&realm_config.protocols.federation.inbound_providers);
-
+/// The enabled provider the verified proof selects, bound to the callback path.
+#[allow(clippy::result_large_err)]
+fn callback_provider(
+    providers: &[InboundIdentityProvider],
+    proof: &transaction::FederationTransaction,
+    path_provider: Option<&str>,
+) -> Result<InboundIdentityProvider, Response> {
     // The verified proof, not the raw state parameter, selects the provider.
     let provider_id = proof.provider.as_str();
     let provider = match providers.iter().find(|p| p.id == provider_id && p.enabled) {
         Some(p) => p.clone(),
         None => {
-            return (
+            return Err((
                 StatusCode::BAD_REQUEST,
                 Json(serde_json::json!({
                     "error": "provider_not_found",
                     "message": format!("provider {provider_id} not found")
                 })),
             )
-                .into_response();
+                .into_response());
         }
     };
 
     // Only providers that complete an authorization code flow through this
     // callback family may be selected here, whichever callback path was used.
     if !provider.kind.uses_oidc_code_callback() {
-        return (
+        return Err((
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
                 "error": "provider_kind_mismatch",
@@ -319,21 +319,33 @@ async fn oidc_inbound_callback_inner<R: Repository>(
                 )
             })),
         )
-            .into_response();
+            .into_response());
     }
 
     // Bind the upstream response to the provider selected by the verified proof
     // before any credential lookup, exchange, claim extraction or identity write.
     if let Some(path) = path_provider.filter(|path| *path != provider.id) {
-        return (
+        return Err((
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
                 "error": "provider_mismatch",
                 "message": format!("provider {provider_id} does not match callback {path}")
             })),
         )
-            .into_response();
+            .into_response());
     }
+    Ok(provider)
+}
+
+/// Verify the upstream `iss` against the selected provider before any exchange.
+#[allow(clippy::result_large_err)]
+fn verify_callback_issuer(
+    params: &OidcCallbackQuery,
+    providers: &[InboundIdentityProvider],
+    provider: &InboundIdentityProvider,
+    path_provider: Option<&str>,
+    realm_config: &RealmConfig,
+) -> Result<(), Response> {
     let ambiguous_target = providers
         .iter()
         .filter(|p| p.enabled && p.kind.uses_oidc_code_callback())
@@ -350,38 +362,80 @@ async fn oidc_inbound_callback_inner<R: Repository>(
         ambiguous_target && path_provider.is_none(),
         supported,
     ) {
-        return error.into_response();
+        return Err(error.into_response());
     }
+    Ok(())
+}
 
+/// The provider's client credentials and token endpoint, or the exact response
+/// naming the first missing setting.
+#[allow(clippy::result_large_err)]
+fn provider_client_settings(
+    provider: &InboundIdentityProvider,
+) -> Result<(&str, &str, String), Response> {
     let client_id = match &provider.client_id {
-        Some(cid) => cid,
+        Some(cid) => cid.as_str(),
         None => {
-            return (
+            return Err((
                 StatusCode::BAD_REQUEST,
                 Json(serde_json::json!({"error": "client_id_not_configured"})),
             )
-                .into_response();
+                .into_response());
         }
     };
     let client_secret = match &provider.client_secret {
-        Some(cs) => cs,
+        Some(cs) => cs.as_str(),
         None => {
-            return (
+            return Err((
                 StatusCode::BAD_REQUEST,
                 Json(serde_json::json!({"error": "client_secret_not_configured"})),
             )
-                .into_response();
+                .into_response());
         }
     };
     let token_url = match &provider.token_url {
         Some(tu) => tu.clone(),
         None => {
-            return (
+            return Err((
                 StatusCode::BAD_REQUEST,
                 Json(serde_json::json!({"error": "token_url_not_configured"})),
             )
-                .into_response();
+                .into_response());
         }
+    };
+    Ok((client_id, client_secret, token_url))
+}
+
+async fn oidc_inbound_callback_inner<R: Repository>(
+    state: Arc<SharedState<R>>,
+    realm: String,
+    params: OidcCallbackQuery,
+    headers: HeaderMap,
+    path_provider: Option<&str>,
+) -> Response {
+    // Spend the browser-bound proof before token exchange, lookups or writes.
+    let proof = match transaction::verify(&state, &headers, &realm, params.state.as_deref(), None) {
+        Ok(proof) => proof,
+        Err(error) => return error.into_response(),
+    };
+
+    let realm_config = match callback_realm_config(&state, &realm) {
+        Ok(config) => config,
+        Err(response) => return response,
+    };
+    let providers = providers_from_config(&realm_config.protocols.federation.inbound_providers);
+    let provider = match callback_provider(&providers, &proof, path_provider) {
+        Ok(provider) => provider,
+        Err(response) => return response,
+    };
+    if let Err(response) =
+        verify_callback_issuer(&params, &providers, &provider, path_provider, realm_config)
+    {
+        return response;
+    }
+    let (client_id, client_secret, token_url) = match provider_client_settings(&provider) {
+        Ok(settings) => settings,
+        Err(response) => return response,
     };
 
     let callback_path = match path_provider {

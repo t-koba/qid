@@ -595,26 +595,7 @@ pub async fn issue_dc_sd_jwt_from_bearer<R: Repository>(
     crate::ensure_dc_sd_jwt_available(&state.plan.public_base_url)?;
     let decoded = validate_credential_access_token(state, headers).await?;
 
-    if request.credential_configuration_id != crate::QID_IDENTITY_DC_SD_JWT_CONFIGURATION_ID {
-        return Err(QidError::BadRequest {
-            message: format!(
-                "unsupported credential configuration: {}",
-                request.credential_configuration_id
-            ),
-        });
-    }
-    if request.proofs.jwt.len() != 1 {
-        return Err(QidError::BadRequest {
-            message: "credential proofs.jwt must contain exactly one proof".to_string(),
-        });
-    }
-    let proof_jwt = request.proofs.jwt[0].trim();
-    if proof_jwt.is_empty() {
-        return Err(QidError::BadRequest {
-            message: "credential proof JWT is malformed".to_string(),
-        });
-    }
-
+    let proof_jwt = validated_proof_jwt(&request)?;
     let user = state
         .repo
         .get_user_by_id(&decoded.user_id)
@@ -735,13 +716,41 @@ pub async fn issue_dc_sd_jwt_from_bearer<R: Repository>(
     let issuer_jwt = signer
         .sign_with_typ(&jwt_claims, "dc+sd-jwt")
         .map_err(|e| internal_error(format!("credential JWT signing: {e}")))?;
+    Ok(sd_jwt_compact(issuer_jwt, disclosures))
+}
+
+fn validated_proof_jwt(request: &DcSdJwtCredentialRequest) -> QidResult<&str> {
+    if request.credential_configuration_id != crate::QID_IDENTITY_DC_SD_JWT_CONFIGURATION_ID {
+        return Err(QidError::BadRequest {
+            message: format!(
+                "unsupported credential configuration: {}",
+                request.credential_configuration_id
+            ),
+        });
+    }
+    if request.proofs.jwt.len() != 1 {
+        return Err(QidError::BadRequest {
+            message: "credential proofs.jwt must contain exactly one proof".to_string(),
+        });
+    }
+    let proof_jwt = request.proofs.jwt[0].trim();
+    if proof_jwt.is_empty() {
+        return Err(QidError::BadRequest {
+            message: "credential proof JWT is malformed".to_string(),
+        });
+    }
+
+    Ok(request.proofs.jwt[0].trim())
+}
+
+fn sd_jwt_compact(issuer_jwt: String, disclosures: Vec<String>) -> String {
     let mut compact = issuer_jwt;
     compact.push('~');
     for disclosure in disclosures {
         compact.push_str(&disclosure);
         compact.push('~');
     }
-    Ok(compact)
+    compact
 }
 
 fn dc_sd_jwt_expires_at(now: u64, max_lifetime_seconds: u64) -> QidResult<u64> {

@@ -18,6 +18,8 @@ mod hr;
 mod iga_grants;
 pub use hr::{HrBatch, HrBatchResult, HrReceipt, HrSummary, HrUserChange, hr_order};
 mod oidc_continuation;
+#[cfg(test)]
+mod oidc_logout_contract;
 mod ownership;
 mod push;
 #[cfg(test)]

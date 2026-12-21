@@ -1127,33 +1127,20 @@ where
         Ok(session) => session,
         Err(response) => return response,
     };
-    let invalid_code = || problem(StatusCode::GONE, "invalid_code", None);
-    let value: serde_json::Value = match serde_json::from_slice(&body) {
-        Ok(value) => value,
-        Err(_) => {
-            return problem(
-                StatusCode::BAD_REQUEST,
-                "invalid_request",
-                Some("invalid JSON body"),
-            );
+    let object = match parse_json_object(&body) {
+        Ok(object) => object,
+        Err(detail) => {
+            return problem(StatusCode::BAD_REQUEST, "invalid_request", Some(detail));
         }
     };
-    let Some(object) = value.as_object() else {
-        return problem(
-            StatusCode::BAD_REQUEST,
-            "invalid_request",
-            Some("body must be a JSON object"),
-        );
-    };
     let Some(code_raw) = object.get("code").and_then(|value| value.as_str()) else {
-        return invalid_code();
+        return problem(StatusCode::GONE, "invalid_code", None);
     };
     let Some(decision_raw) = object.get("decision").and_then(|value| value.as_str()) else {
         // A missing decision is `400`; a present-but-undecidable code stays
         // `410`. This matches the shared core: unknown decision strings are
         // invalid requests, while unknown codes are invalid codes.
-        let decision_value = object.get("decision");
-        if decision_value.is_none() {
+        if object.get("decision").is_none() {
             return problem(
                 StatusCode::BAD_REQUEST,
                 "invalid_request",
@@ -1165,51 +1152,68 @@ where
         )
         .await
         {
-            Ok(_) => invalid_code(),
+            Ok(_) => problem(StatusCode::GONE, "invalid_code", None),
             Err((status, error, detail)) => problem(status, error, detail.as_deref()),
         };
     };
-    match decide_interaction_core(
-        &state,
-        &realm,
-        &issuer,
-        &realm_id,
-        &session,
-        code_raw,
-        decision_raw,
+    decide_response(
+        decide_interaction_core(
+            &state,
+            &realm,
+            &issuer,
+            &realm_id,
+            &session,
+            code_raw,
+            decision_raw,
+        )
+        .await,
     )
-    .await
-    {
-        Ok(success) => {
-            if success.approved {
-                (
-                    StatusCode::OK,
-                    no_store_headers(),
-                    Json(serde_json::json!({
-                        "status": "approved",
-                        "interaction_id": success.interaction_id,
-                        "agent_id": success.agent_id,
-                        "resource": success.resource,
-                        "expires_at": success.expires_at,
-                        "grant_expires_at": success.grant_expires_at.unwrap_or(success.expires_at),
-                    })),
-                )
-                    .into_response()
-            } else {
-                (
-                    StatusCode::OK,
-                    no_store_headers(),
-                    Json(serde_json::json!({
-                        "status": "denied",
-                        "interaction_id": success.interaction_id,
-                        "agent_id": success.agent_id,
-                        "resource": success.resource,
-                    })),
-                )
-                    .into_response()
-            }
-        }
+}
+
+fn parse_json_object(
+    body: &[u8],
+) -> Result<serde_json::Map<String, serde_json::Value>, &'static str> {
+    let value: serde_json::Value = serde_json::from_slice(body).map_err(|_| "invalid JSON body")?;
+    match value {
+        serde_json::Value::Object(object) => Ok(object),
+        _ => Err("body must be a JSON object"),
+    }
+}
+
+fn decide_response(result: Result<DecideSuccess, DecideError>) -> Response {
+    match result {
+        Ok(success) => decide_success_response(success),
         Err((status, error, detail)) => problem(status, error, detail.as_deref()),
+    }
+}
+
+fn decide_success_response(success: DecideSuccess) -> Response {
+    if success.approved {
+        (
+            StatusCode::OK,
+            no_store_headers(),
+            Json(serde_json::json!({
+                "status": "approved",
+                "interaction_id": success.interaction_id,
+                "agent_id": success.agent_id,
+                "resource": success.resource,
+                "expires_at": success.expires_at,
+                "grant_expires_at": success.grant_expires_at.unwrap_or(success.expires_at),
+            })),
+        )
+            .into_response()
+    } else {
+        (
+            StatusCode::OK,
+            no_store_headers(),
+            Json(serde_json::json!({
+                "status": "denied",
+                "interaction_id": success.interaction_id,
+                "agent_id": success.agent_id,
+                "resource": success.resource,
+            })),
+        )
+            .into_response()
     }
 }
 

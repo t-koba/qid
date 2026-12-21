@@ -77,124 +77,9 @@ async fn do_issue_assertion_with_device_repo<R: Repository, D: DeviceRepository>
 
     let now = qid_core::util::now_seconds();
     let (session, user) = if let Some(session_id) = &req.session {
-        // Session hot cache check
-        let session = if let Some(cached) = state.session_cache_get(session_id) {
-            decode_cached_session(&cached, now)
-                .map_err(|_| QidError::Unauthorized {
-                    message: "invalid session".to_string(),
-                })?
-                .ok_or_else(|| QidError::Unauthorized {
-                    message: "invalid session".to_string(),
-                })?
-        } else {
-            let session = state.repo.get_session(session_id).await?.ok_or_else(|| {
-                QidError::Unauthorized {
-                    message: "invalid session".to_string(),
-                }
-            })?;
-            // Cache active sessions
-            if let Ok(Some(cache_put)) = session_cache_put(&session, now) {
-                // Best-effort: a session cache write failure only forces a reload.
-                let _ = state.session_cache_put(
-                    session_id.clone(),
-                    cache_put.value,
-                    cache_put.ttl_seconds,
-                );
-            }
-            session
-        };
-        validate_assertion_session(&session, realm_id, now)?;
-        state
-            .repo
-            .get_user_by_id(&session.user_id)
-            .await?
-            .ok_or_else(|| QidError::NotFound {
-                resource: "user".to_string(),
-            })
-            .map(|user| (session, user))?
+        assertion_session(state, realm_id, session_id, now).await?
     } else if let Some(token) = &req.access_token {
-        let decoded = qid_oauth::endpoints::decode_access_token(state, token)
-            .await
-            .map_err(|_| QidError::Unauthorized {
-                message: "invalid access token".to_string(),
-            })?;
-        if decoded.realm_id != realm_id {
-            return Err(QidError::Unauthorized {
-                message: "access token realm does not match assertion realm".to_string(),
-            });
-        }
-        let edge_name = req.edge.as_deref().ok_or_else(|| QidError::BadRequest {
-            message: "edge required".to_string(),
-        })?;
-        let edge_config = realm
-            .pep_registrations
-            .served()
-            .iter()
-            .find(|e| e.name == edge_name)
-            .ok_or_else(|| QidError::Unauthorized {
-                message: "unknown PEP adapter".to_string(),
-            })?;
-        let edge_audience = assertion_audience(edge_config, edge_name)?;
-        if !decoded.aud.iter().any(|aud| aud == &edge_audience)
-            && !decoded
-                .resource
-                .iter()
-                .any(|resource| resource == &edge_audience)
-        {
-            return Err(QidError::Unauthorized {
-                message: "access token is not intended for requested PEP adapter".to_string(),
-            });
-        }
-        let htu = format!(
-            "{}/realms/{}/pep/assertion",
-            state.plan.public_base_url.trim_end_matches('/'),
-            realm_id
-        );
-        qid_oauth::endpoints::enforce_sender_constrained_access_token(
-            state,
-            headers,
-            &Method::GET,
-            &htu,
-            token,
-            &decoded,
-        )?;
-        let scopes = decoded
-            .scope
-            .split(' ')
-            .filter(|scope| !scope.is_empty())
-            .collect::<BTreeSet<_>>();
-        if !(scopes.contains("qid_pep_assertion") || scopes.contains("qid_identity")) {
-            return Err(QidError::Unauthorized {
-                message: "access token scope does not allow PEP assertion issuance".to_string(),
-            });
-        }
-        let user = state
-            .repo
-            .get_user_by_id(&decoded.user_id)
-            .await?
-            .ok_or_else(|| QidError::Unauthorized {
-                message: "access token subject user is not registered".to_string(),
-            })?;
-        if user.realm_id != realm_id {
-            return Err(QidError::Unauthorized {
-                message: "access token subject user realm does not match assertion realm"
-                    .to_string(),
-            });
-        }
-        let session = Session {
-            id: String::new(),
-            realm_id: realm_id.to_string(),
-            user_id: decoded.user_id,
-            auth_time: decoded.auth_time.unwrap_or(now),
-            acr: decoded.acr,
-            amr: decoded.amr,
-            idle_expires_at: now + 3600,
-            absolute_expires_at: decoded.exp,
-            revoked: false,
-            created_at: now,
-            cnf: decoded.cnf,
-        };
-        (session, user)
+        assertion_token_principal(state, realm_id, realm, req, headers, token, now).await?
     } else {
         return Err(QidError::Unauthorized {
             message: "session or access_token required".to_string(),
@@ -276,6 +161,141 @@ async fn do_issue_assertion_with_device_repo<R: Repository, D: DeviceRepository>
         assertion,
         expires_at: exp,
     })
+}
+async fn assertion_session<R: Repository>(
+    state: &SharedState<R>,
+    realm_id: &str,
+    session_id: &str,
+    now: u64,
+) -> QidResult<(Session, User)> {
+    // Session hot cache check
+    let session =
+        if let Some(cached) = state.session_cache_get(session_id) {
+            decode_cached_session(&cached, now)
+                .map_err(|_| QidError::Unauthorized {
+                    message: "invalid session".to_string(),
+                })?
+                .ok_or_else(|| QidError::Unauthorized {
+                    message: "invalid session".to_string(),
+                })?
+        } else {
+            let session = state.repo.get_session(session_id).await?.ok_or_else(|| {
+                QidError::Unauthorized {
+                    message: "invalid session".to_string(),
+                }
+            })?;
+            // Cache active sessions
+            if let Ok(Some(cache_put)) = session_cache_put(&session, now) {
+                // Best-effort: a session cache write failure only forces a reload.
+                let _ = state.session_cache_put(
+                    session_id.to_string(),
+                    cache_put.value,
+                    cache_put.ttl_seconds,
+                );
+            }
+            session
+        };
+    validate_assertion_session(&session, realm_id, now)?;
+    state
+        .repo
+        .get_user_by_id(&session.user_id)
+        .await?
+        .ok_or_else(|| QidError::NotFound {
+            resource: "user".to_string(),
+        })
+        .map(|user| (session, user))
+}
+
+async fn assertion_token_principal<R: Repository>(
+    state: &SharedState<R>,
+    realm_id: &str,
+    realm: &qid_core::config::RealmConfig,
+    req: &AssertionRequest,
+    headers: &HeaderMap,
+    token: &str,
+    now: u64,
+) -> QidResult<(Session, User)> {
+    let decoded = qid_oauth::endpoints::decode_access_token(state, token)
+        .await
+        .map_err(|_| QidError::Unauthorized {
+            message: "invalid access token".to_string(),
+        })?;
+    if decoded.realm_id != realm_id {
+        return Err(QidError::Unauthorized {
+            message: "access token realm does not match assertion realm".to_string(),
+        });
+    }
+    let edge_name = req.edge.as_deref().ok_or_else(|| QidError::BadRequest {
+        message: "edge required".to_string(),
+    })?;
+    let edge_config = realm
+        .pep_registrations
+        .served()
+        .iter()
+        .find(|e| e.name == edge_name)
+        .ok_or_else(|| QidError::Unauthorized {
+            message: "unknown PEP adapter".to_string(),
+        })?;
+    let edge_audience = assertion_audience(edge_config, edge_name)?;
+    if !decoded.aud.iter().any(|aud| aud == &edge_audience)
+        && !decoded
+            .resource
+            .iter()
+            .any(|resource| resource == &edge_audience)
+    {
+        return Err(QidError::Unauthorized {
+            message: "access token is not intended for requested PEP adapter".to_string(),
+        });
+    }
+    let htu = format!(
+        "{}/realms/{}/pep/assertion",
+        state.plan.public_base_url.trim_end_matches('/'),
+        realm_id
+    );
+    qid_oauth::endpoints::enforce_sender_constrained_access_token(
+        state,
+        headers,
+        &Method::GET,
+        &htu,
+        token,
+        &decoded,
+    )?;
+    let scopes = decoded
+        .scope
+        .split(' ')
+        .filter(|scope| !scope.is_empty())
+        .collect::<BTreeSet<_>>();
+    if !(scopes.contains("qid_pep_assertion") || scopes.contains("qid_identity")) {
+        return Err(QidError::Unauthorized {
+            message: "access token scope does not allow PEP assertion issuance".to_string(),
+        });
+    }
+    let user = state
+        .repo
+        .get_user_by_id(&decoded.user_id)
+        .await?
+        .ok_or_else(|| QidError::Unauthorized {
+            message: "access token subject user is not registered".to_string(),
+        })?;
+    if user.realm_id != realm_id {
+        return Err(QidError::Unauthorized {
+            message: "access token subject user realm does not match assertion realm".to_string(),
+        });
+    }
+    let session = Session {
+        id: String::new(),
+        realm_id: realm_id.to_string(),
+        user_id: decoded.user_id,
+        auth_time: decoded.auth_time.unwrap_or(now),
+        acr: decoded.acr,
+        amr: decoded.amr,
+        idle_expires_at: now + 3600,
+        absolute_expires_at: decoded.exp,
+        revoked: false,
+        created_at: now,
+        cnf: decoded.cnf,
+    };
+    Ok((session, user))
 }
 
 fn validate_assertion_session(session: &Session, realm_id: &str, now: u64) -> QidResult<()> {

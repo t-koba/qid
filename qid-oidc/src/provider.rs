@@ -536,43 +536,7 @@ async fn resolve_authorize_request<R: Repository>(
     };
 
     if req.request_uri.is_none() {
-        if client.is_none() {
-            client = discover_client(state, &merged.client_id).await?;
-            merged.cimd = client.is_some();
-            if !merged.cimd {
-                client = resolve_client_by_id(state, &merged.client_id).await?;
-            }
-        }
-
-        // FAPI 2.0 Security Profile §5.2.3: when the realm requires a
-        // signed request object, the request must carry the `request`
-        // parameter (or a `request_uri` referencing a previously-pushed
-        // JAR) before the merged parameters are accepted.
-        if req.request.is_none() && realm_requires_signed_request_object(state, client.as_ref()) {
-            return Err(bad_request(
-                "signed request object is required for this realm",
-            ));
-        }
-
-        // RFC 9126 client metadata sits beside the realm-wide setting:
-        // the client's own flag requires a pushed request for that client
-        // only, while the client's own realm setting requires it for every
-        // client of that realm and no other.
-        if client
-            .as_ref()
-            .is_some_and(|client| client.require_pushed_authorization_requests)
-        {
-            return Err(bad_request(
-                "pushed authorization request is required for this client",
-            ));
-        }
-        if realm_requires_pushed_authorization_request(state, client.as_ref()) {
-            return Err(bad_request(
-                "pushed authorization request is required for this realm",
-            ));
-        }
-        require_authorize_fields(&merged)?;
-        let client = client.ok_or_else(|| bad_request("client_id required"))?;
+        let client = direct_authorize_client(state, req, &mut merged, client).await?;
         return Ok((merged, client));
     }
     let request_uri = req
@@ -600,6 +564,75 @@ async fn resolve_authorize_request<R: Repository>(
         client =
             Some(merge_request_object(state, &mut merged, request_object, client.as_ref()).await?);
     }
+    merge_par_parameters(&mut merged, par_params, &par.client_id)?;
+
+    require_authorize_fields(&merged)?;
+    let client = match client {
+        Some(client) => client,
+        None => resolve_client_by_id(state, &merged.client_id)
+            .await?
+            .ok_or_else(|| bad_request("client_id required"))?,
+    };
+    if !qid_core::oauth::client_registration_matches(par.client_registration_id.as_deref(), &client)
+    {
+        return Err(unauthorized("request_uri client mismatch"));
+    }
+    if consume_par {
+        state.repo.mark_par_request_used(request_uri).await?;
+    }
+    Ok((merged, client))
+}
+
+async fn direct_authorize_client<R: Repository>(
+    state: &SharedState<R>,
+    req: &AuthorizeRequest,
+    merged: &mut AuthorizeParameters,
+    mut client: Option<Client>,
+) -> QidResult<Client> {
+    if client.is_none() {
+        client = discover_client(state, &merged.client_id).await?;
+        merged.cimd = client.is_some();
+        if !merged.cimd {
+            client = resolve_client_by_id(state, &merged.client_id).await?;
+        }
+    }
+
+    // FAPI 2.0 Security Profile §5.2.3: when the realm requires a
+    // signed request object, the request must carry the `request`
+    // parameter (or a `request_uri` referencing a previously-pushed
+    // JAR) before the merged parameters are accepted.
+    if req.request.is_none() && realm_requires_signed_request_object(state, client.as_ref()) {
+        return Err(bad_request(
+            "signed request object is required for this realm",
+        ));
+    }
+
+    // RFC 9126 client metadata sits beside the realm-wide setting:
+    // the client's own flag requires a pushed request for that client
+    // only, while the client's own realm setting requires it for every
+    // client of that realm and no other.
+    if client
+        .as_ref()
+        .is_some_and(|client| client.require_pushed_authorization_requests)
+    {
+        return Err(bad_request(
+            "pushed authorization request is required for this client",
+        ));
+    }
+    if realm_requires_pushed_authorization_request(state, client.as_ref()) {
+        return Err(bad_request(
+            "pushed authorization request is required for this realm",
+        ));
+    }
+    require_authorize_fields(merged)?;
+    client.ok_or_else(|| bad_request("client_id required"))
+}
+
+fn merge_par_parameters(
+    merged: &mut AuthorizeParameters,
+    par_params: AuthorizeRequest,
+    par_client_id: &str,
+) -> QidResult<()> {
     merge_authorize_param(&mut merged.client_id, par_params.client_id, "client_id")?;
     merge_authorize_param(
         &mut merged.response_type,
@@ -641,25 +674,10 @@ async fn resolve_authorize_request<R: Repository>(
     merge_max_age_param(&mut merged.max_age, par_params.max_age)?;
     merge_optional_authorize_param(&mut merged.dpop_jkt, par_params.dpop_jkt, "dpop_jkt")?;
 
-    if merged.client_id != par.client_id {
+    if merged.client_id != par_client_id {
         return Err(unauthorized("request_uri client mismatch"));
     }
-
-    require_authorize_fields(&merged)?;
-    let client = match client {
-        Some(client) => client,
-        None => resolve_client_by_id(state, &merged.client_id)
-            .await?
-            .ok_or_else(|| bad_request("client_id required"))?,
-    };
-    if !qid_core::oauth::client_registration_matches(par.client_registration_id.as_deref(), &client)
-    {
-        return Err(unauthorized("request_uri client mismatch"));
-    }
-    if consume_par {
-        state.repo.mark_par_request_used(request_uri).await?;
-    }
-    Ok((merged, client))
+    Ok(())
 }
 
 fn require_authorize_fields(req: &AuthorizeParameters) -> QidResult<()> {

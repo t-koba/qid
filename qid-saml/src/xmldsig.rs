@@ -102,6 +102,30 @@ fn bad(message: impl Into<String>) -> QidError {
 /// Only the supplied private key is loaded; embedded KeyInfo is never trusted.
 /// Existing descendant signatures may be covered by a new outer signature;
 /// re-signing a target or selecting a template behind another signature fails.
+fn signing_keys(
+    algorithm: SamlXmlSignatureAlgorithm,
+    private_key_pem: &[u8],
+) -> QidResult<KeysManager> {
+    let pem = std::str::from_utf8(private_key_pem)
+        .map_err(|_| bad("invalid private key PEM encoding"))?;
+    let key = match algorithm {
+        SamlXmlSignatureAlgorithm::RsaSha256 => {
+            let local = rsa::PrivateKey::from_pkcs8_pem(pem)
+                .map_err(|_| bad("SAML signing requires a PKCS#8 RSA private key"))?;
+            if local.n().bit_width() < 2048 {
+                return Err(bad("SAML signing requires RSA >=2048 bits"));
+            }
+            loader::load_rsa_private_pem(private_key_pem)
+        }
+        // This loader accepts only PKCS#8 P-256, not arbitrary EC curves.
+        SamlXmlSignatureAlgorithm::EcdsaSha256 => loader::load_ec_p256_private_pem(private_key_pem),
+    }
+    .map_err(|_| bad("invalid SAML signing key for selected algorithm"))?;
+    let mut keys = KeysManager::new();
+    keys.add_key(key);
+    Ok(keys)
+}
+
 pub fn sign_saml_document_with_key(
     xml: &str,
     target_kind: SamlSigningElement,
@@ -231,23 +255,7 @@ pub fn sign_saml_document_with_key(
             "SAML signature template is not first in document order",
         ));
     }
-    let pem = std::str::from_utf8(private_key_pem)
-        .map_err(|_| bad("invalid private key PEM encoding"))?;
-    let key = match algorithm {
-        SamlXmlSignatureAlgorithm::RsaSha256 => {
-            let local = rsa::PrivateKey::from_pkcs8_pem(pem)
-                .map_err(|_| bad("SAML signing requires a PKCS#8 RSA private key"))?;
-            if local.n().bit_width() < 2048 {
-                return Err(bad("SAML signing requires RSA >=2048 bits"));
-            }
-            loader::load_rsa_private_pem(private_key_pem)
-        }
-        // This loader accepts only PKCS#8 P-256, not arbitrary EC curves.
-        SamlXmlSignatureAlgorithm::EcdsaSha256 => loader::load_ec_p256_private_pem(private_key_pem),
-    }
-    .map_err(|_| bad("invalid SAML signing key for selected algorithm"))?;
-    let mut keys = KeysManager::new();
-    keys.add_key(key);
+    let keys = signing_keys(algorithm, private_key_pem)?;
     bergshamra_dsig::sign::sign_document(&DsigContext::new(keys), &mut doc)
         .map_err(|e| bad(format!("SAML signing failed: {e}")))?;
     Ok(doc.to_xml())

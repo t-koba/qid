@@ -5,9 +5,9 @@
 use crate::config::{
     AdminConfig, AuthenticationConfig, CorsConfig, CryptoConfig,
     DEFAULT_DCR_REGISTRATION_ACCESS_TOKEN_TTL_SECONDS, DEFAULT_MAX_DCR_REQUEST_BYTES,
-    DeploymentProfile, ObservabilityConfig, OpsConfig, PepRegistrationsConfig, PolicyConfig,
-    ProtocolConfig, QidConfig, RealmConfig, ServerConfig, ServerPaths, SessionConfig,
-    StorageConfig,
+    DeploymentProfile, KeyringConfig, ObservabilityConfig, OpsConfig, PepRegistrationsConfig,
+    PolicyConfig, ProtocolConfig, QidConfig, RealmConfig, RotationConfig, ServerConfig,
+    ServerPaths, SessionConfig, SignerConfig, StorageConfig,
 };
 
 /// Create a minimal valid `QidConfig` for testing.
@@ -115,5 +115,66 @@ impl Signer for TestSigner {
 
     fn algorithm(&self) -> &'static str {
         "HS256"
+    }
+}
+
+/// A minimal valid config whose single realm is `corp` with an `oidc_token` keyring.
+///
+/// Tests that assert on the `corp` realm, its issuer or the `corp-main`
+/// keyring use this; [`test_config`] serves tests that need only any realm.
+pub fn corp_config() -> QidConfig {
+    QidConfig {
+        include: Vec::new(),
+        profile: DeploymentProfile::Oidc,
+        server: ServerConfig {
+            listen: "127.0.0.1:8443".to_string(),
+            public_base_url: "https://id.example.com".to_string(),
+            tls: None,
+            http_message_signatures: Default::default(),
+            cors: CorsConfig::default(),
+            paths: ServerPaths::default(),
+            hsts: Default::default(),
+            notification: None,
+            quic: Default::default(),
+            max_dcr_request_bytes: DEFAULT_MAX_DCR_REQUEST_BYTES,
+            dcr_registration_access_token_ttl_seconds:
+                DEFAULT_DCR_REGISTRATION_ACCESS_TOKEN_TTL_SECONDS,
+            trust_chain_max_depth: crate::config::DEFAULT_FEDERATION_TRUST_CHAIN_MAX_DEPTH,
+        },
+        admin: AdminConfig::default(),
+        storage: StorageConfig::default(),
+        crypto: CryptoConfig {
+            default_alg: "ES256".to_string(),
+            key_passphrase_file: None,
+            keyrings: vec![KeyringConfig {
+                name: "corp-main".to_string(),
+                realm_id: Some("corp".to_string()),
+                purposes: vec!["oidc_token".to_string()],
+                signer: SignerConfig::default(),
+                rotation: RotationConfig::default(),
+            }],
+        },
+        realms: vec![RealmConfig {
+            client_callback_destinations: Default::default(),
+            pairwise_subject_secret: None,
+            pairwise_sector_memberships: Default::default(),
+
+            id: "corp".to_string(),
+            issuer: "https://id.example.com/realms/corp".to_string(),
+            display_name: None,
+            tenant_id: None,
+            clients: Vec::new(),
+            protocols: ProtocolConfig::default(),
+            authentication: AuthenticationConfig::default(),
+            sessions: Default::default(),
+            pep_registrations: PepRegistrationsConfig::default(),
+            policy: PolicyConfig {
+                bundles: Vec::new(),
+                default_decision: "deny".to_string(),
+            },
+        }],
+        observability: ObservabilityConfig::default(),
+        iga: Default::default(),
+        ops: OpsConfig::default(),
     }
 }

@@ -22,6 +22,7 @@ url = { workspace = true }
 x509-parser = { workspace = true }
 
 [dev-dependencies]
+qid-core = { workspace = true, features = ["test-utils"] }
 tokio = { workspace = true }
 
 [lints]

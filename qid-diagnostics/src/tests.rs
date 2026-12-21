@@ -1,71 +1,12 @@
 use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use qid_core::config::{
-    AdminConfig, AuthenticationConfig, CryptoConfig, DEFAULT_MAX_DCR_REQUEST_BYTES,
     DeploymentProfile, InboundProviderConfig, KeyringConfig, OAuthResourceServerConfig,
-    ObservabilityConfig, OpsConfig, PepCapabilityConfig, PepRegistrationConfig,
-    PepRegistrationsConfig, PolicyBundleConfig, PolicyConfig, ProtocolConfig, RealmConfig,
-    RotationConfig, ServerConfig, ServerPaths, SignerConfig, StaticClientConfig, StorageConfig,
+    PepCapabilityConfig, PepRegistrationConfig, PolicyBundleConfig, RotationConfig, SignerConfig,
+    StaticClientConfig,
 };
 use qid_core::models::ClientType;
 use std::time::{SystemTime, UNIX_EPOCH};
-
-fn minimal_config() -> QidConfig {
-    QidConfig {
-        include: Vec::new(),
-        profile: DeploymentProfile::Oidc,
-        server: ServerConfig {
-            listen: "127.0.0.1:8443".to_string(),
-            public_base_url: "https://id.example.com".to_string(),
-            tls: None,
-            http_message_signatures: Default::default(),
-            cors: qid_core::config::CorsConfig::default(),
-            paths: ServerPaths::default(),
-            hsts: Default::default(),
-            notification: None,
-            quic: Default::default(),
-            max_dcr_request_bytes: DEFAULT_MAX_DCR_REQUEST_BYTES,
-            dcr_registration_access_token_ttl_seconds:
-                qid_core::config::DEFAULT_DCR_REGISTRATION_ACCESS_TOKEN_TTL_SECONDS,
-            trust_chain_max_depth: qid_core::config::DEFAULT_FEDERATION_TRUST_CHAIN_MAX_DEPTH,
-        },
-        admin: AdminConfig::default(),
-        storage: StorageConfig::default(),
-        crypto: CryptoConfig {
-            default_alg: "ES256".to_string(),
-            key_passphrase_file: None,
-            keyrings: vec![KeyringConfig {
-                name: "corp-main".to_string(),
-                realm_id: Some("corp".to_string()),
-                purposes: vec!["oidc_token".to_string()],
-                signer: SignerConfig::default(),
-                rotation: RotationConfig::default(),
-            }],
-        },
-        realms: vec![RealmConfig {
-            client_callback_destinations: Default::default(),
-            pairwise_subject_secret: None,
-            pairwise_sector_memberships: Default::default(),
-
-            id: "corp".to_string(),
-            issuer: "https://id.example.com/realms/corp".to_string(),
-            display_name: None,
-            tenant_id: None,
-            clients: Vec::new(),
-            protocols: ProtocolConfig::default(),
-            authentication: AuthenticationConfig::default(),
-            sessions: Default::default(),
-            pep_registrations: PepRegistrationsConfig::default(),
-            policy: PolicyConfig {
-                bundles: Vec::new(),
-                default_decision: "deny".to_string(),
-            },
-        }],
-        observability: ObservabilityConfig::default(),
-        iga: Default::default(),
-        ops: OpsConfig::default(),
-    }
-}
 
 fn temp_config_dir(name: &str) -> std::path::PathBuf {
     let suffix = SystemTime::now()
@@ -150,7 +91,7 @@ async fn storage_saas_audit_reports_broken_oidc_client_reference() {
     let repo = qid_storage::FileRepository::new(store_path.to_str().expect("utf-8 store path"))
         .await
         .expect("file repository");
-    let config = minimal_config();
+    let config = qid_core::test_helpers::corp_config();
 
     let checks = check_storage_saas_with_repo(&config, &repo)
         .await
@@ -168,7 +109,7 @@ async fn storage_saas_audit_reports_broken_oidc_client_reference() {
 async fn storage_saas_reports_missing_url_env_without_opening_the_default_store() {
     const NAME: &str = "QID_TEST_DIAGNOSTICS_STORAGE_URL_MISSING";
     unsafe { std::env::remove_var(NAME) };
-    let mut config = minimal_config();
+    let mut config = qid_core::test_helpers::corp_config();
     config.storage.primary.url_env = Some(NAME.to_string());
 
     let checks = check_storage_saas(&config).await;
@@ -199,7 +140,7 @@ fn check_report_covers_policy_pep_metrics_and_keyrings() {
         .to_string(),
     )
     .expect("policy file");
-    let mut config = minimal_config();
+    let mut config = qid_core::test_helpers::corp_config();
     config.realms[0].policy.bundles = vec![PolicyBundleConfig {
         name: "authenticated-read".to_string(),
         source: "file://./policies/authenticated-read.json".to_string(),
@@ -282,7 +223,7 @@ fn check_report_covers_policy_pep_metrics_and_keyrings() {
 fn check_report_warns_for_resource_server_policy_gaps() {
     let dir = temp_config_dir("resource-server-warning");
     std::fs::create_dir_all(&dir).expect("temp dir");
-    let mut config = minimal_config();
+    let mut config = qid_core::test_helpers::corp_config();
     config.realms[0].authentication.mfa.totp.enabled = true;
     config.realms[0].protocols.oauth.resource_servers = vec![
         OAuthResourceServerConfig {
@@ -330,7 +271,7 @@ fn check_report_warns_for_resource_server_policy_gaps() {
 fn check_report_errors_when_pep_realm_lacks_dedicated_assertion_keyring() {
     let dir = temp_config_dir("missing-pep-keyring");
     std::fs::create_dir_all(&dir).expect("temp dir");
-    let mut config = minimal_config();
+    let mut config = qid_core::test_helpers::corp_config();
     config.realms[0].pep_registrations.enabled = true;
     config.realms[0].pep_registrations.registrations = vec![PepRegistrationConfig {
         name: "egress-main".to_string(),
@@ -357,7 +298,7 @@ fn check_report_errors_when_pep_realm_lacks_dedicated_assertion_keyring() {
 
 #[test]
 fn ciam_profile_diagnostics_follow_shared_inbound_provider_requirement() {
-    let mut config = minimal_config();
+    let mut config = qid_core::test_helpers::corp_config();
     config.profile = DeploymentProfile::Ciam;
     config.realms[0].protocols.federation.enabled = true;
     config.realms[0]
@@ -400,7 +341,7 @@ fn ciam_profile_diagnostics_follow_shared_inbound_provider_requirement() {
 
 #[test]
 fn network_aaa_diagnostics_check_only_enabled_transports_and_optional_coa() {
-    let mut config = minimal_config();
+    let mut config = qid_core::test_helpers::corp_config();
     config.profile = DeploymentProfile::NetworkAaa;
     let radsec_fields = [
         "radius_tls_bind",
@@ -466,7 +407,7 @@ fn network_aaa_diagnostics_check_only_enabled_transports_and_optional_coa() {
 fn edge_pep_profile_diagnostics_match_core_required_surface() {
     let dir = temp_config_dir("edge-pep-profile");
     std::fs::create_dir_all(&dir).expect("temp dir");
-    let mut config = minimal_config();
+    let mut config = qid_core::test_helpers::corp_config();
     config.profile = DeploymentProfile::EdgePep;
     config.realms[0].pep_registrations.enabled = true;
     config.realms[0].protocols.oauth.mtls.enabled = true;
@@ -478,7 +419,7 @@ fn edge_pep_profile_diagnostics_match_core_required_surface() {
         decision: Default::default(),
         auth: Default::default(),
     }];
-    let plan_config = minimal_config();
+    let plan_config = qid_core::test_helpers::corp_config();
     let plan = qid_core::plan::RuntimePlan::from_config(&plan_config).expect("runtime plan");
 
     let report = build_check_report(&config, &plan, &dir.join("qid.yaml"));
@@ -500,7 +441,7 @@ fn edge_pep_profile_diagnostics_match_core_required_surface() {
 fn pep_registration_diagnostics_report_only_the_registrations_a_realm_serves() {
     let dir = temp_config_dir("pep-registration-served");
     std::fs::create_dir_all(&dir).expect("temp dir");
-    let mut config = minimal_config();
+    let mut config = qid_core::test_helpers::corp_config();
     config.realms[0].pep_registrations.enabled = false;
     config.realms[0].pep_registrations.registrations = vec![PepRegistrationConfig {
         name: "egress-main".to_string(),
@@ -539,7 +480,7 @@ fn pep_registration_diagnostics_report_only_the_registrations_a_realm_serves() {
 fn edge_pep_profile_diagnostics_ignore_disabled_registration_realms() {
     let dir = temp_config_dir("edge-pep-disabled-profile");
     std::fs::create_dir_all(&dir).expect("temp dir");
-    let mut config = minimal_config();
+    let mut config = qid_core::test_helpers::corp_config();
     config.profile = DeploymentProfile::EdgePep;
     config.server.http_message_signatures.enabled = true;
     config.realms[0].pep_registrations.enabled = false;
@@ -551,7 +492,7 @@ fn edge_pep_profile_diagnostics_ignore_disabled_registration_realms() {
         decision: Default::default(),
         auth: Default::default(),
     }];
-    let plan_config = minimal_config();
+    let plan_config = qid_core::test_helpers::corp_config();
     let plan = qid_core::plan::RuntimePlan::from_config(&plan_config).expect("runtime plan");
 
     let report = build_check_report(&config, &plan, &dir.join("qid.yaml"));
@@ -570,10 +511,10 @@ fn edge_pep_profile_diagnostics_ignore_disabled_registration_realms() {
 fn vc_profile_diagnostics_include_fapi_prerequisites() {
     let dir = temp_config_dir("vc-profile");
     std::fs::create_dir_all(&dir).expect("temp dir");
-    let mut config = minimal_config();
+    let mut config = qid_core::test_helpers::corp_config();
     config.profile = DeploymentProfile::Vc;
     config.realms[0].protocols.vc.issuer_key_ref = Some("kms://qid/vc".to_string());
-    let plan_config = minimal_config();
+    let plan_config = qid_core::test_helpers::corp_config();
     let plan = qid_core::plan::RuntimePlan::from_config(&plan_config).expect("runtime plan");
 
     let report = build_check_report(&config, &plan, &dir.join("qid.yaml"));
@@ -606,7 +547,7 @@ fn vc_profile_diagnostics_include_fapi_prerequisites() {
 fn high_assurance_profile_diagnostics_include_fapi_prerequisites() {
     let dir = temp_config_dir("high-assurance-profile");
     std::fs::create_dir_all(&dir).expect("temp dir");
-    let mut config = minimal_config();
+    let mut config = qid_core::test_helpers::corp_config();
     config.profile = DeploymentProfile::HighAssurance;
     config.crypto.keyrings[0].signer.r#type = "kms".to_string();
     config.admin.security.require_approval = true;
@@ -616,7 +557,7 @@ fn high_assurance_profile_diagnostics_include_fapi_prerequisites() {
     config.ops.backup.migration_version = Some("20250628000002".to_string());
     config.realms[0].authentication.passkeys.enabled = true;
     config.realms[0].authentication.passwordless_only = true;
-    let plan_config = minimal_config();
+    let plan_config = qid_core::test_helpers::corp_config();
     let plan = qid_core::plan::RuntimePlan::from_config(&plan_config).expect("runtime plan");
 
     let report = build_check_report(&config, &plan, &dir.join("qid.yaml"));
@@ -645,7 +586,7 @@ fn high_assurance_profile_diagnostics_include_fapi_prerequisites() {
 fn check_report_warns_for_misaligned_issuer_and_missing_policy_source() {
     let dir = temp_config_dir("warn");
     std::fs::create_dir_all(&dir).expect("temp dir");
-    let mut config = minimal_config();
+    let mut config = qid_core::test_helpers::corp_config();
     config.realms[0].issuer = "https://issuer.other.example/realms/corp".to_string();
     config.realms[0].policy.bundles = vec![PolicyBundleConfig {
         name: "missing".to_string(),
@@ -676,7 +617,7 @@ fn check_report_warns_for_misaligned_issuer_and_missing_policy_source() {
 #[test]
 fn high_risk_mfa_requires_an_enabled_factor() {
     fn high_risk_config() -> QidConfig {
-        let mut config = minimal_config();
+        let mut config = qid_core::test_helpers::corp_config();
         config.realms[0].protocols.oauth.resource_servers = vec![OAuthResourceServerConfig {
             audience: "api://corp/payments".to_string(),
             resources: vec!["https://api.example.com/payments".to_string()],
@@ -753,7 +694,7 @@ fn policy_check_for(
         }
         std::fs::write(&path, body).expect("policy file");
     }
-    let mut config = minimal_config();
+    let mut config = qid_core::test_helpers::corp_config();
     config.realms[0].policy.bundles = vec![PolicyBundleConfig {
         name: "bundle".to_string(),
         source: source.to_string(),
@@ -883,7 +824,7 @@ fn scim_custom_schemas_are_reported_as_supported_without_echoing_ids() {
     }
 
     let schema_id = "urn:example:Custom";
-    let mut enabled = minimal_config();
+    let mut enabled = qid_core::test_helpers::corp_config();
     enabled.realms[0].protocols.scim.enabled = true;
     enabled.realms[0].protocols.scim.custom_schemas = vec![custom(schema_id)];
     let checks = check_scim_schemas(&enabled);
@@ -902,7 +843,7 @@ fn scim_custom_schemas_are_reported_as_supported_without_echoing_ids() {
         "diagnostics must not echo configured schema IDs: {checks:?}"
     );
 
-    let mut disabled = minimal_config();
+    let mut disabled = qid_core::test_helpers::corp_config();
     disabled.realms[0].protocols.scim.custom_schemas = vec![custom(schema_id)];
     let checks = check_scim_schemas(&disabled);
     assert!(
@@ -911,7 +852,7 @@ fn scim_custom_schemas_are_reported_as_supported_without_echoing_ids() {
     );
     assert!(checks.iter().all(|c| !c.message.contains(schema_id)));
 
-    let mut clean = minimal_config();
+    let mut clean = qid_core::test_helpers::corp_config();
     clean.realms[0].protocols.scim.enabled = true;
     let checks = check_scim_schemas(&clean);
     assert!(
@@ -1038,7 +979,7 @@ fn saml_certificate_diagnostics_reject_malformed_and_preserve_validity_checks() 
 
 #[test]
 fn ops_readiness_messages_state_declared_only_semantics() {
-    let mut config = minimal_config();
+    let mut config = qid_core::test_helpers::corp_config();
     config.ops.backup.enabled = true;
     config.ops.backup.object_store_uri = Some("s3://example/backups".to_string());
     config.ops.backup.migration_version = Some("20250628000002".to_string());

@@ -1,72 +1,12 @@
 use super::*;
 use qid_core::config::{
-    AdminConfig, AuthenticationConfig, CorsConfig, CryptoConfig, DEFAULT_MAX_DCR_REQUEST_BYTES,
-    DeploymentProfile, KeyringConfig, OAuthResourceServerConfig, ObservabilityConfig, OpsConfig,
-    PepDecisionCacheConfig, PepDecisionConfig, PepRegistrationAuthConfig, PepRegistrationConfig,
-    PepRegistrationsConfig, PolicyConfig, ProtocolConfig, ProxyAssertionConfig, RealmConfig,
-    RotationConfig, ServerConfig, ServerPaths, SignerConfig, StorageConfig,
+    DeploymentProfile, OAuthResourceServerConfig, PepDecisionCacheConfig, PepDecisionConfig,
+    PepRegistrationAuthConfig, PepRegistrationConfig, ProxyAssertionConfig,
 };
 use qid_ops::KeyPurpose;
 use qid_policy::{Decision, DecisionDetails, PolicyContext};
 use std::collections::HashMap;
 use std::path::Path;
-
-fn minimal_config() -> QidConfig {
-    QidConfig {
-        include: Vec::new(),
-        profile: DeploymentProfile::Oidc,
-        server: ServerConfig {
-            listen: "127.0.0.1:8443".to_string(),
-            public_base_url: "https://id.example.com".to_string(),
-            tls: None,
-            http_message_signatures: Default::default(),
-            cors: CorsConfig::default(),
-            paths: ServerPaths::default(),
-            hsts: Default::default(),
-            notification: None,
-            quic: Default::default(),
-            max_dcr_request_bytes: DEFAULT_MAX_DCR_REQUEST_BYTES,
-            dcr_registration_access_token_ttl_seconds:
-                qid_core::config::DEFAULT_DCR_REGISTRATION_ACCESS_TOKEN_TTL_SECONDS,
-            trust_chain_max_depth: qid_core::config::DEFAULT_FEDERATION_TRUST_CHAIN_MAX_DEPTH,
-        },
-        admin: AdminConfig::default(),
-        storage: StorageConfig::default(),
-        crypto: CryptoConfig {
-            default_alg: "ES256".to_string(),
-            key_passphrase_file: None,
-            keyrings: vec![KeyringConfig {
-                name: "corp-main".to_string(),
-                realm_id: Some("corp".to_string()),
-                purposes: vec!["oidc_token".to_string()],
-                signer: SignerConfig::default(),
-                rotation: RotationConfig::default(),
-            }],
-        },
-        realms: vec![RealmConfig {
-            client_callback_destinations: Default::default(),
-            pairwise_subject_secret: None,
-            pairwise_sector_memberships: Default::default(),
-
-            id: "corp".to_string(),
-            issuer: "https://id.example.com/realms/corp".to_string(),
-            display_name: None,
-            tenant_id: None,
-            clients: Vec::new(),
-            protocols: ProtocolConfig::default(),
-            authentication: AuthenticationConfig::default(),
-            sessions: Default::default(),
-            pep_registrations: PepRegistrationsConfig::default(),
-            policy: PolicyConfig {
-                bundles: Vec::new(),
-                default_decision: "deny".to_string(),
-            },
-        }],
-        observability: ObservabilityConfig::default(),
-        iga: Default::default(),
-        ops: OpsConfig::default(),
-    }
-}
 
 #[test]
 fn key_rotation_plan_parses_cli_inventory_and_rejects_shared_local_pep_keyring() {
@@ -187,7 +127,7 @@ fn siem_delivery_status_parser_accepts_dlq_states() {
 
 #[test]
 fn explain_json_includes_client_token_pep_claim_and_audit_fields() {
-    let mut config = minimal_config();
+    let mut config = qid_core::test_helpers::corp_config();
     config.realms[0].protocols.oauth.resource_servers = vec![OAuthResourceServerConfig {
         audience: "api://corp/payments".to_string(),
         resources: vec!["https://api.example.com/payments".to_string()],
@@ -368,7 +308,7 @@ fn explain_json_maps_deny_to_local_response() {
 
 #[test]
 fn explain_json_reports_fapi_profile_obligations_and_realm_status() {
-    let mut config = minimal_config();
+    let mut config = qid_core::test_helpers::corp_config();
     config.profile = DeploymentProfile::Fapi;
     config.server.http_message_signatures.enabled = true;
     config.server.http_message_signatures.shared_secret =
@@ -434,7 +374,7 @@ fn explain_json_reports_fapi_profile_obligations_and_realm_status() {
 
 #[test]
 fn explain_json_reports_vc_profile_as_fapi_with_issuer_key() {
-    let config = minimal_config();
+    let config = qid_core::test_helpers::corp_config();
     let explanation = build_explain_json(
         DeploymentProfile::Vc,
         Some(&config.realms[0]),
@@ -464,7 +404,7 @@ fn explain_json_reports_vc_profile_as_fapi_with_issuer_key() {
 
 #[test]
 fn explain_json_reports_edge_pep_profile_obligations_from_core_validation() {
-    let config = minimal_config();
+    let config = qid_core::test_helpers::corp_config();
     let explanation = build_explain_json(
         DeploymentProfile::EdgePep,
         Some(&config.realms[0]),
@@ -491,7 +431,7 @@ fn explain_json_reports_edge_pep_profile_obligations_from_core_validation() {
 
 #[test]
 fn explain_json_reports_ciam_profile_obligations_separately_from_enterprise() {
-    let config = minimal_config();
+    let config = qid_core::test_helpers::corp_config();
     let explanation = build_explain_json(
         DeploymentProfile::Ciam,
         Some(&config.realms[0]),
@@ -522,7 +462,7 @@ fn explain_json_reports_ciam_profile_obligations_separately_from_enterprise() {
 
 #[test]
 fn explain_json_reports_high_assurance_specific_obligations() {
-    let config = minimal_config();
+    let config = qid_core::test_helpers::corp_config();
     let explanation = build_explain_json(
         DeploymentProfile::HighAssurance,
         Some(&config.realms[0]),
@@ -583,7 +523,7 @@ fn captive_portal_oidc_example_validates_without_eap_tls_material() {
 
 #[test]
 fn explain_json_reports_network_aaa_obligations_from_core_validation() {
-    let config = minimal_config();
+    let config = qid_core::test_helpers::corp_config();
     let explanation = build_explain_json(
         DeploymentProfile::NetworkAaa,
         Some(&config.realms[0]),
@@ -736,12 +676,12 @@ fn explain_json_merges_risk_evaluation_into_required_auth_pep_and_audit() {
 
 #[test]
 fn totp_enrolment_refuses_a_realm_that_does_not_offer_the_factor() {
-    let disabled =
-        qid_core::plan::RuntimePlan::from_config(&minimal_config()).expect("runtime plan");
+    let disabled = qid_core::plan::RuntimePlan::from_config(&qid_core::test_helpers::corp_config())
+        .expect("runtime plan");
     assert!(ensure_totp_offered(&disabled, "corp").is_err());
     assert!(ensure_totp_offered(&disabled, "unknown-realm").is_err());
 
-    let mut config = minimal_config();
+    let mut config = qid_core::test_helpers::corp_config();
     config.realms[0].authentication.mfa.totp.enabled = true;
     let enabled = qid_core::plan::RuntimePlan::from_config(&config).expect("runtime plan");
     assert!(ensure_totp_offered(&enabled, "corp").is_ok());
@@ -749,7 +689,7 @@ fn totp_enrolment_refuses_a_realm_that_does_not_offer_the_factor() {
 
 #[test]
 fn explain_reports_the_registrations_the_realm_serves() {
-    let mut config = minimal_config();
+    let mut config = qid_core::test_helpers::corp_config();
     config.realms[0]
         .pep_registrations
         .registrations
@@ -808,7 +748,7 @@ fn explain_reports_the_registrations_the_realm_serves() {
 
 #[test]
 fn explain_reports_the_registration_decision_cache_lifetime() {
-    let mut config = minimal_config();
+    let mut config = qid_core::test_helpers::corp_config();
     config.realms[0].pep_registrations.enabled = true;
     config.realms[0]
         .pep_registrations
@@ -866,7 +806,7 @@ fn explain_reports_the_registration_decision_cache_lifetime() {
 
 #[test]
 fn the_user_credential_calibration_comes_from_the_declared_realm() {
-    let mut config = minimal_config();
+    let mut config = qid_core::test_helpers::corp_config();
     config.realms[0].authentication.password.argon2id.memory_kib = 32_768;
     config.realms[0].authentication.password.argon2id.time_cost = 3;
     let context = realm_password_context(&config, "corp").expect("the declared realm");
@@ -876,7 +816,7 @@ fn the_user_credential_calibration_comes_from_the_declared_realm() {
 
 #[test]
 fn a_realm_the_configuration_does_not_declare_names_the_requirement() {
-    let config = minimal_config();
+    let config = qid_core::test_helpers::corp_config();
     let error = realm_password_context(&config, "other")
         .err()
         .expect("an undeclared realm");
@@ -890,7 +830,7 @@ fn a_realm_the_configuration_does_not_declare_names_the_requirement() {
 
 #[test]
 fn a_declared_realm_refuses_an_issuer_the_configuration_does_not_name() {
-    let config = minimal_config();
+    let config = qid_core::test_helpers::corp_config();
     assert!(realm_issuer_conflict(&config, "corp", "https://id.example.com/realms/corp").is_none());
     let message = realm_issuer_conflict(&config, "corp", "https://id.example.com/realms/corp2")
         .expect("a different issuer must be refused");
@@ -911,7 +851,7 @@ fn a_declared_realm_refuses_an_issuer_the_configuration_does_not_name() {
 
 #[test]
 fn a_declared_client_id_refuses_a_cli_client() {
-    let mut config = minimal_config();
+    let mut config = qid_core::test_helpers::corp_config();
     config.realms[0].clients = vec![qid_core::config::StaticClientConfig {
         client_id: "web-app".to_string(),
         id: None,
@@ -942,7 +882,7 @@ fn a_declared_client_id_refuses_a_cli_client() {
 
 #[test]
 fn a_repository_only_realm_is_named_as_needing_a_configuration_declaration() {
-    let config = minimal_config();
+    let config = qid_core::test_helpers::corp_config();
     assert!(realm_declaration_note(&config, "corp").is_none());
     let note = realm_declaration_note(&config, "other").expect("a repository-only realm");
     assert!(note.contains("stored in the repository only"), "{note}");
@@ -962,7 +902,7 @@ async fn tenant_binding_configured_realm_helper_preserves_authority() {
                 path.to_str().unwrap().to_owned()
             };
             let repo = AnyRepository::connect(&url).await.unwrap();
-            let mut config = minimal_config();
+            let mut config = qid_core::test_helpers::corp_config();
             config.realms[0].tenant_id = configured.map(str::to_owned);
             let realm = RealmId::from("corp");
             let expected = configured.unwrap_or("default");
@@ -1026,7 +966,7 @@ async fn tenant_binding_missing_and_unknown_realms_fail_closed() {
     let path = dir.join("store.json");
     let url = path.to_str().unwrap();
     let repo = AnyRepository::connect(url).await.unwrap();
-    let mut config = minimal_config();
+    let mut config = qid_core::test_helpers::corp_config();
     config.realms[0].tenant_id = Some("tenant-corp".into());
     ensure_realm_row(&repo, &config, "corp").await.unwrap();
     drop(repo);
@@ -1134,7 +1074,7 @@ async fn admin_grant_file_and_sqlite_contract() {
             path.to_str().unwrap().to_owned()
         };
         let repo = AnyRepository::connect(&url).await.unwrap();
-        let mut config = minimal_config();
+        let mut config = qid_core::test_helpers::corp_config();
         config.realms[0].tenant_id = Some("tenant-corp".into());
         ensure_realm_row(&repo, &config, "corp").await.unwrap();
         repo.create_realm(
@@ -1388,7 +1328,7 @@ async fn admin_grant_missing_file_binding_and_audit_persistence_failure_do_not_g
     let path = dir.join("store.json");
     let url = path.to_str().unwrap();
     let repo = AnyRepository::connect(url).await.unwrap();
-    let config = minimal_config();
+    let config = qid_core::test_helpers::corp_config();
     ensure_realm_row(&repo, &config, "corp").await.unwrap();
     repo.create_user(&User {
         id: "local-user".into(),

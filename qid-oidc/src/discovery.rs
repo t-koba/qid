@@ -756,12 +756,7 @@ async fn userinfo<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     headers: axum::http::HeaderMap,
 ) -> Response {
-    if !state
-        .config
-        .realms
-        .iter()
-        .any(|realm| realm.protocols.oidc.enabled && realm.protocols.oidc.userinfo)
-    {
+    if !userinfo_enabled(&state) {
         return qid_http::error_response(bad_request("OIDC UserInfo is disabled"));
     }
     let resource_metadata = userinfo_resource_metadata_url(&state);
@@ -804,121 +799,22 @@ async fn userinfo<R: Repository>(
         state.plan.public_base_url.trim_end_matches('/'),
         state.paths.userinfo
     );
-    let servers = &realm.protocols.oauth.resource_servers;
-    let is_userinfo = |server: &&OAuthResourceServerConfig| {
-        server.audience == htu || server.resources.contains(&htu)
-    };
-    let mut mappings = servers.iter().filter(is_userinfo);
-    let mapping = mappings.next();
-    let mapping_is_unique = mappings.next().is_none();
-    let eligible = if !decoded.resource.is_empty() {
-        mapping_is_unique
-            && mapping.is_some_and(|server| {
-                decoded.resource.contains(&htu) && decoded.aud.contains(&server.audience)
-            })
-    } else {
-        // An ambiguous UserInfo mapping prevents resource-target authorization, but does not
-        // revoke the ordinary OIDC client audience, which does not rely on that mapping.
-        let has_userinfo_audience = mapping_is_unique
-            && mapping.is_some_and(|server| decoded.aud.contains(&server.audience));
-        (has_userinfo_audience || decoded.aud == [decoded.client_id.clone()])
-            && decoded.aud.iter().all(|audience| {
-                (audience == &decoded.client_id
-                    || (mapping_is_unique
-                        && mapping.is_some_and(|server| audience == &server.audience)))
-                    && !servers
-                        .iter()
-                        .any(|server| audience == &server.audience && !is_userinfo(&server))
-            })
-    };
-    if !eligible {
+    if !userinfo_resource_eligible(&decoded, realm, &htu) {
         return invalid_token("access token is not valid for UserInfo");
     }
-    // RFC 9449 section 9: when the token realm requires a DPoP nonce, a
-    // DPoP-bound presentation without a usable nonce answers 401 with a DPoP
-    // `use_dpop_nonce` challenge and a fresh `DPoP-Nonce` instead of user claims.
-    // Other validation failures keep the existing `invalid_token` response,
-    // and certificate-only presentations are unchanged.
-    if realm.protocols.oauth.dpop.nonce && dpop_binding.is_some() {
-        let proof_token = match qid_oauth::dpop::extract_dpop_header(&headers) {
-            Ok(header) => match header
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-            {
-                Some(proof) => match qid_oauth::dpop::extract_dpop_jkt(proof) {
-                    Ok(token) => Some(token),
-                    Err(error) => return invalid_token(&error.to_string()),
-                },
-                None => None,
-            },
-            Err(error) => return invalid_token(&error.to_string()),
-        };
-        match proof_token {
-            None => {
-                if let Err(error) = qid_oauth::endpoints::enforce_sender_constrained_access_token(
-                    &state,
-                    &headers,
-                    &Method::GET,
-                    &htu,
-                    token,
-                    &decoded,
-                ) {
-                    return invalid_token(&error.to_string());
-                }
-            }
-            Some(proof) => {
-                let required_nonce = match qid_oauth::dpop::dpop_nonce_from_proof(&proof) {
-                    Ok(nonce) => nonce,
-                    Err(error) => return invalid_token(&error.to_string()),
-                };
-                match required_nonce {
-                    None => {
-                        let fresh = state
-                            .dpop_state
-                            .issue_nonce(util::now_seconds())
-                            .ok();
-                        return qid_http::dpop_nonce_challenge_response(
-                            "DPoP proof nonce is required",
-                            fresh.as_deref(),
-                        );
-                    }
-                    Some(required) => {
-                        match qid_oauth::endpoints::enforce_sender_constrained_access_token_with_nonce(
-                            &state,
-                            &headers,
-                            &Method::GET,
-                            &htu,
-                            token,
-                            &decoded,
-                            Some(&required),
-                        ) {
-                            Ok(()) => {}
-                            Err(qid_core::error::QidError::DpopNonce { message }) => {
-                                let fresh = state
-                                    .dpop_state
-                                    .issue_nonce(util::now_seconds())
-                                    .ok();
-                                return qid_http::dpop_nonce_challenge_response(
-                                    &message,
-                                    fresh.as_deref(),
-                                );
-                            }
-                            Err(error) => return invalid_token(&error.to_string()),
-                        }
-                    }
-                }
-            }
-        }
-    } else if let Err(error) = qid_oauth::endpoints::enforce_sender_constrained_access_token(
+    if let Err(response) = enforce_userinfo_dpop(
         &state,
         &headers,
-        &Method::GET,
         &htu,
         token,
         &decoded,
-    ) {
-        return invalid_token(&error.to_string());
+        dpop_binding,
+        realm.protocols.oauth.dpop.nonce,
+        resource_metadata.as_deref(),
+    )
+    .await
+    {
+        return response;
     }
     let user_id = decoded.user_id.clone();
     let sub = match qid_oauth::endpoints::userinfo_subject(
@@ -959,6 +855,160 @@ async fn userinfo<R: Repository>(
     }
 
     Json(result).into_response()
+}
+fn userinfo_enabled<R: Repository>(state: &SharedState<R>) -> bool {
+    if !state
+        .config
+        .realms
+        .iter()
+        .any(|realm| realm.protocols.oidc.enabled && realm.protocols.oidc.userinfo)
+    {
+        return false;
+    }
+    true
+}
+
+fn userinfo_resource_eligible(
+    decoded: &qid_oauth::endpoints::DecodedAccessToken,
+    realm: &qid_core::config::RealmConfig,
+    htu: &str,
+) -> bool {
+    let htu = htu.to_string();
+    let servers = &realm.protocols.oauth.resource_servers;
+    let is_userinfo = |server: &&OAuthResourceServerConfig| {
+        server.audience == htu || server.resources.contains(&htu)
+    };
+    let mut mappings = servers.iter().filter(is_userinfo);
+    let mapping = mappings.next();
+    let mapping_is_unique = mappings.next().is_none();
+    if !decoded.resource.is_empty() {
+        mapping_is_unique
+            && mapping.is_some_and(|server| {
+                decoded.resource.contains(&htu) && decoded.aud.contains(&server.audience)
+            })
+    } else {
+        // An ambiguous UserInfo mapping prevents resource-target authorization, but does not
+        // revoke the ordinary OIDC client audience, which does not rely on that mapping.
+        let has_userinfo_audience = mapping_is_unique
+            && mapping.is_some_and(|server| decoded.aud.contains(&server.audience));
+        (has_userinfo_audience || decoded.aud == [decoded.client_id.clone()])
+            && decoded.aud.iter().all(|audience| {
+                (audience == &decoded.client_id
+                    || (mapping_is_unique
+                        && mapping.is_some_and(|server| audience == &server.audience)))
+                    && !servers
+                        .iter()
+                        .any(|server| audience == &server.audience && !is_userinfo(&server))
+            })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn enforce_userinfo_dpop<R: Repository>(
+    state: &SharedState<R>,
+    headers: &axum::http::HeaderMap,
+    htu: &str,
+    token: &str,
+    decoded: &qid_oauth::endpoints::DecodedAccessToken,
+    dpop_binding: Option<&Value>,
+    require_nonce: bool,
+    resource_metadata: Option<&str>,
+) -> Result<(), Response> {
+    let invalid_token = |description: &str| {
+        qid_http::oauth_error_response_with_bearer_and_metadata(
+            axum::http::StatusCode::UNAUTHORIZED,
+            "invalid_token",
+            description,
+            resource_metadata,
+        )
+    };
+    // RFC 9449 section 9: when the token realm requires a DPoP nonce, a
+    // DPoP-bound presentation without a usable nonce answers 401 with a DPoP
+    // `use_dpop_nonce` challenge and a fresh `DPoP-Nonce` instead of user claims.
+    // Other validation failures keep the existing `invalid_token` response,
+    // and certificate-only presentations are unchanged.
+    if require_nonce && dpop_binding.is_some() {
+        let proof_token = match qid_oauth::dpop::extract_dpop_header(headers) {
+            Ok(header) => match header
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                Some(proof) => match qid_oauth::dpop::extract_dpop_jkt(proof) {
+                    Ok(token) => Some(token),
+                    Err(error) => return Err(invalid_token(&error.to_string())),
+                },
+                None => None,
+            },
+            Err(error) => return Err(invalid_token(&error.to_string())),
+        };
+        match proof_token {
+            None => {
+                if let Err(error) = qid_oauth::endpoints::enforce_sender_constrained_access_token(
+                    state,
+                    headers,
+                    &Method::GET,
+                    htu,
+                    token,
+                    decoded,
+                ) {
+                    return Err(invalid_token(&error.to_string()));
+                }
+            }
+            Some(proof) => {
+                let required_nonce = match qid_oauth::dpop::dpop_nonce_from_proof(&proof) {
+                    Ok(nonce) => nonce,
+                    Err(error) => return Err(invalid_token(&error.to_string())),
+                };
+                match required_nonce {
+                    None => {
+                        let fresh = state
+                            .dpop_state
+                            .issue_nonce(util::now_seconds())
+                            .ok();
+                        return Err(qid_http::dpop_nonce_challenge_response(
+                            "DPoP proof nonce is required",
+                            fresh.as_deref(),
+                        ));
+                    }
+                    Some(required) => {
+                        match qid_oauth::endpoints::enforce_sender_constrained_access_token_with_nonce(
+                            state,
+                            headers,
+                            &Method::GET,
+                            htu,
+                            token,
+                            decoded,
+                            Some(&required),
+                        ) {
+                            Ok(()) => {}
+                            Err(qid_core::error::QidError::DpopNonce { message }) => {
+                                let fresh = state
+                                    .dpop_state
+                                    .issue_nonce(util::now_seconds())
+                                    .ok();
+                                return Err(qid_http::dpop_nonce_challenge_response(
+                                    &message,
+                                    fresh.as_deref(),
+                                ));
+                            }
+                            Err(error) => return Err(invalid_token(&error.to_string())),
+                        }
+                    }
+                }
+            }
+        }
+    } else if let Err(error) = qid_oauth::endpoints::enforce_sender_constrained_access_token(
+        state,
+        headers,
+        &Method::GET,
+        htu,
+        token,
+        decoded,
+    ) {
+        return Err(invalid_token(&error.to_string()));
+    }
+    Ok(())
 }
 
 /// Project the family-bound `userinfo` selector for the presented access token.

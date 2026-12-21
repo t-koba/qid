@@ -1849,28 +1849,11 @@ fn bind_credentials_must_be_usable_in_both_directions() {
 }
 
 #[test]
-fn paged_results_parses_never_leak_a_panic_or_the_hook() {
+fn paged_results_parses_never_leak_a_panic() {
     use ldap3::controls::{Control, ControlType, RawControl};
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Mutex, OnceLock};
 
-    static PANICS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
-    static PANIC_SEEN: AtomicBool = AtomicBool::new(false);
-    let owner = std::thread::current().id();
-    let previous = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        if std::thread::current().id() == owner {
-            PANIC_SEEN.store(true, Ordering::SeqCst);
-            PANICS
-                .get_or_init(|| Mutex::new(Vec::new()))
-                .lock()
-                .expect("the panic record")
-                .push(info.to_string());
-        }
-    }));
-
-    // ldap3 panics on a malformed sequence; the parser must isolate that panic
-    // and turn both shapes into an error, so this hook never sees them.
+    // ldap3 panics on some malformed values; the parser turns them into an
+    // error instead of letting the panic escape.
     for val in [Some(vec![0x30, 0x00]), None] {
         let ctrls = vec![Control(
             Some(ControlType::PagedResults),
@@ -1888,17 +1871,8 @@ fn paged_results_parses_never_leak_a_panic_or_the_hook() {
             err.message()
         );
     }
-    assert!(
-        PANICS
-            .get_or_init(|| Mutex::new(Vec::new()))
-            .lock()
-            .expect("the panic record")
-            .is_empty(),
-        "an unusable control must not reach the panic hook"
-    );
 
-    // Many concurrent parses exercise the production serialization of the
-    // global hook swap; afterwards the hook must be ours again.
+    // Concurrent parses share no process-wide state and none of them panics.
     let handles: Vec<_> = (0..8)
         .map(|_| {
             std::thread::spawn(|| {
@@ -1917,20 +1891,6 @@ fn paged_results_parses_never_leak_a_panic_or_the_hook() {
     for handle in handles {
         handle.join().expect("the parse thread finishes");
     }
-    // Hold the production lock so no concurrent parse can transiently replace
-    // the hook while the restoration is verified.
-    let parser_guard = crate::connector::PAGED_RESULTS_PANIC_HOOK_LOCK
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    PANIC_SEEN.store(false, Ordering::SeqCst);
-    let _ = std::panic::catch_unwind(|| panic!("the test panic"));
-    let restored = PANIC_SEEN.load(Ordering::SeqCst);
-    std::panic::set_hook(previous);
-    drop(parser_guard);
-    assert!(
-        restored,
-        "the panic hook must be restored after concurrent parses"
-    );
 }
 
 #[test]

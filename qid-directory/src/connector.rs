@@ -14,9 +14,6 @@ use qid_core::{
 use crate::ldap_filter;
 use crate::types::LdapDirectoryEntry;
 
-// The panic hook is process-wide; tests share this replacement lock.
-pub(crate) static PAGED_RESULTS_PANIC_HOOK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 /// The bind DN to use, preserved as configured.
 pub(crate) fn bind_dn_for(config: &DirectoryConnectionConfig) -> QidResult<Option<String>> {
     let Some(dn) = &config.bind_dn else {
@@ -636,13 +633,9 @@ pub(crate) fn paged_results_cookie(ctrls: &[ldap3::controls::Control]) -> QidRes
             message: "LDAP paged search returned an unusable PagedResults control".to_string(),
         });
     }
-    let _guard = PAGED_RESULTS_PANIC_HOOK_LOCK
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    let previous = std::panic::take_hook();
-    std::panic::set_hook(Box::new(|_| {}));
+    // ldap3 panics on some malformed values; the panic is caught so it can
+    // never escape, and no process-wide hook is touched.
     let parsed = std::panic::catch_unwind(|| raw.parse::<PagedResults>());
-    std::panic::set_hook(previous);
     let Ok(pr) = parsed else {
         return Err(QidError::Internal {
             message: "LDAP paged search returned an unusable PagedResults control".to_string(),

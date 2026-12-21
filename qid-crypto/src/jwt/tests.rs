@@ -1,4 +1,3 @@
-
 #[test]
 fn refresh_expiration_values_sample_at_response_generation() {
     // Deadline/exp 600s after the issuance-time sample: reporting at a

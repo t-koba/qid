@@ -198,7 +198,7 @@ pub fn dpop_nonce_from_proof(dpop_proof: &str) -> QidResult<Option<String>> {
 
 /// Extract the `iss` (client_id) claim from a client_assertion JWT without signature verification.
 ///
-/// Phase 0: parses the assertion JWT and returns the `iss` claim value.
+/// Parses the assertion JWT and returns the `iss` claim value.
 pub fn extract_client_id_from_assertion(client_assertion: &str) -> QidResult<String> {
     let (_header, payload) = parse_jwt_unverified(client_assertion)?;
     payload

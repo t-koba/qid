@@ -1,7 +1,7 @@
 //! Proxy integration for qid.
-#![forbid(unsafe_code)]
 //!
-//! Phase 0: signed identity assertion and pep_decision endpoint.
+//! Issues signed identity assertions and serves the `pep_decision` endpoint.
+#![forbid(unsafe_code)]
 
 pub mod assertion;
 pub mod captive_portal;

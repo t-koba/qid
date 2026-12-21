@@ -1,6 +1,6 @@
 //! HTTP middleware primitives.
 //!
-//! Phase 0: request id, trace logging, CORS, CSRF protection, CSP headers, security headers.
+//! Provides request id, trace logging, CORS, CSRF protection, CSP and security headers.
 
 use axum::extract::{Request, State};
 use axum::http::{

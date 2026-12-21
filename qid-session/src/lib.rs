@@ -1,7 +1,7 @@
 //! Session management and authentication for qid.
-#![forbid(unsafe_code)]
 //!
-//! Phase 0: browser session, password login, refresh token rotation.
+//! Manages browser sessions, password login and refresh token rotation.
+#![forbid(unsafe_code)]
 
 pub mod api;
 pub mod auth;

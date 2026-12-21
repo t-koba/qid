@@ -1,7 +1,7 @@
 //! OIDC Provider implementation.
-#![forbid(unsafe_code)]
 //!
-//! Phase 0: Discovery, Authorization Code + PKCE, UserInfo.
+//! Serves discovery, Authorization Code with PKCE, and UserInfo.
+#![forbid(unsafe_code)]
 
 pub mod aauth;
 pub mod discovery;

@@ -1235,7 +1235,6 @@ pub(super) async fn poll_person_token<R>(
 where
     R: qid_storage::prelude::Repository,
 {
-    use qid_core::aauth::PersonTokenInteractionStatus;
     let Some((realm, issuer, realm_id)) = person_token_scope(&state, &headers) else {
         return problem(StatusCode::NOT_FOUND, "not_found", None);
     };
@@ -1251,22 +1250,57 @@ where
             Ok(enrollment) => enrollment,
             Err(error) => return error.denial_response(),
         };
+    match load_bound_interaction(&state, &realm_id, &issuer, &id, &enrollment).await {
+        Ok(interaction) => poll_status_response(interaction, now),
+        Err(response) => response,
+    }
+}
+
+async fn load_bound_interaction<R>(
+    state: &SharedState<R>,
+    realm_id: &qid_core::tenant::RealmId,
+    issuer: &str,
+    id: &str,
+    enrollment: &qid_core::aauth::AgentEnrollment,
+) -> Result<qid_core::aauth::PersonTokenInteraction, Response>
+where
+    R: qid_storage::prelude::Repository,
+{
     let interaction = match state
         .repo
-        .aauth_person_token_interaction_by_id(&realm_id, &issuer, &id)
+        .aauth_person_token_interaction_by_id(realm_id, issuer, id)
         .await
     {
         Ok(Some(interaction)) => interaction,
-        Ok(None) => return problem(StatusCode::NOT_FOUND, "not_found", None),
-        Err(_) => return problem(StatusCode::INTERNAL_SERVER_ERROR, "server_error", None),
+        Ok(None) => return Err(problem(StatusCode::NOT_FOUND, "not_found", None)),
+        Err(_) => {
+            return Err(problem(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                None,
+            ));
+        }
     };
     let Some(thumbprint) = qid_core::aauth::jwk_thumbprint(&enrollment.public_key_jwk) else {
-        return problem(StatusCode::INTERNAL_SERVER_ERROR, "server_error", None);
+        return Err(problem(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            None,
+        ));
     };
     if interaction.agent_id != enrollment.agent_id || interaction.agent_key_thumbprint != thumbprint
     {
-        return problem(StatusCode::NOT_FOUND, "not_found", None);
+        return Err(problem(StatusCode::NOT_FOUND, "not_found", None));
     }
+    Ok(interaction)
+}
+
+fn poll_status_response(
+    interaction: qid_core::aauth::PersonTokenInteraction,
+    now: u64,
+) -> Response {
+    use qid_core::aauth::PersonTokenInteractionStatus;
+
     match interaction.status {
         PersonTokenInteractionStatus::Pending => {
             if now < interaction.expires_at {

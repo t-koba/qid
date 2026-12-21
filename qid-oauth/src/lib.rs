@@ -1,7 +1,9 @@
 //! OAuth 2.0 Authorization Server implementation.
-#![forbid(unsafe_code)]
 //!
-//! Phase 0: token endpoint, introspection, revocation.
+//! Serves the token, introspection and revocation endpoints, dynamic client
+//! registration, DPoP and mTLS sender constraints, grant management and
+//! transaction tokens; [`routes`] wires them together.
+#![forbid(unsafe_code)]
 
 pub mod client_metadata;
 pub mod dpop;

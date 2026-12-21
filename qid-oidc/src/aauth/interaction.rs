@@ -722,51 +722,55 @@ where
     .await
     {
         Ok(pending) => pending,
-        Err(error) => {
-            // Mirror the password API surface generically: provider or
-            // quota failures must not enumerate enrollment or delivery
-            // state beyond the existing generic sign-in message.
-            if error.status_code() >= 500 {
-                return html_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    html_error_page("server_error", None),
-                );
-            }
-            return signin_failure(StatusCode::UNAUTHORIZED, target, "Sign-in failed.");
-        }
+        Err(error) => return push_start_failure(&error, target),
     };
     let challenge = match pending.send(state).await {
         Ok(challenge) => challenge,
-        Err(error) => {
-            if error.status_code() >= 500 {
-                return html_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    html_error_page("server_error", None),
-                );
-            }
-            return signin_failure(StatusCode::UNAUTHORIZED, target, "Sign-in failed.");
-        }
+        Err(error) => return push_start_failure(&error, target),
     };
     let ttl = challenge.expires_at.saturating_sub(challenge.created_at);
-    let cookie = match HeaderValue::from_str(&format!(
+    let Some(cookie) = push_binding_cookie(&binding, ttl) else {
+        return html_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            html_error_page("server_error", None),
+        );
+    };
+    push_pending_response(target, &challenge, cookie)
+}
+
+fn push_start_failure(error: &qid_core::QidError, target: &str) -> Response {
+    // Mirror the password API surface generically: provider or
+    // quota failures must not enumerate enrollment or delivery
+    // state beyond the existing generic sign-in message.
+    if error.status_code() >= 500 {
+        return html_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            html_error_page("server_error", None),
+        );
+    }
+    signin_failure(StatusCode::UNAUTHORIZED, target, "Sign-in failed.")
+}
+
+fn push_binding_cookie(binding: &str, ttl: u64) -> Option<HeaderValue> {
+    HeaderValue::from_str(&format!(
         "{}={}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age={}",
         qid_session::push::PASSWORD_PUSH_COOKIE,
         binding,
         ttl
-    )) {
-        Ok(cookie) => cookie,
-        Err(_) => {
-            return html_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                html_error_page("server_error", None),
-            );
-        }
-    };
+    ))
+    .ok()
+}
+
+fn push_pending_response(
+    target: &str,
+    challenge: &qid_core::models::PushLoginChallenge,
+    cookie: HeaderValue,
+) -> Response {
     let page = push_pending_page(
         target,
         &challenge.id,
         &challenge.user_id,
-        &qid_session::push::transaction_number(&challenge),
+        &qid_session::push::transaction_number(challenge),
         challenge.expires_at,
         Some("Approve on your device, then press the button below."),
     );

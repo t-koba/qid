@@ -8,9 +8,10 @@ use axum::{
     response::{Html, IntoResponse, Response},
 };
 use qid_core::{
+    config::EmailMagicLinkConfig,
     error::QidError,
     models::CiamVerificationChallengeRecord,
-    notification::{NotificationChannel, NotificationRequest},
+    notification::{NotificationChannel, NotificationRequest, NotificationTransport},
     state::SharedState,
     util::now_seconds,
     web::JsonObject,
@@ -126,33 +127,9 @@ pub(crate) async fn send<R: Repository>(
         consumed_at_epoch_seconds: None,
     };
     record.code_hash = challenge_hash(&record, &token, &binding);
-    let Ok(mut link) = url::Url::parse(&state.config.server.public_base_url) else {
+    let Some(mut link) = magic_link_base(&state, &realm) else {
         return response;
     };
-    // Configuration validation requires HTTPS. Also fail closed for unchecked runtime configs.
-    if link.scheme() != "https"
-        || link.host_str().is_none()
-        || !link.username().is_empty()
-        || link.password().is_some()
-        || link.query().is_some()
-        || link.fragment().is_some()
-    {
-        return response;
-    }
-    let Ok(mut segments) = link.path_segments_mut() else {
-        return response;
-    };
-    for segment in state
-        .config
-        .server
-        .paths
-        .auth_email_magic_link_verify
-        .trim_start_matches('/')
-        .split('/')
-    {
-        segments.push(if segment == ":realm" { &realm } else { segment });
-    }
-    drop(segments);
     link.set_fragment(Some(&format!("{}.{}", record.id, token)));
     let request = NotificationRequest {
         channel: NotificationChannel::Email,
@@ -166,51 +143,90 @@ pub(crate) async fn send<R: Repository>(
         data_json: serde_json::json!({}),
     };
     tokio::spawn(
-        async move {
-            let _permit = permit;
-            match state
-                .repo
-                .try_issue_email_challenge(
-                    &record,
-                    policy.max_issuances_per_window,
-                    policy.issuance_window_seconds,
-                )
-                .await
-            {
-                Ok(true) => {}
-                Ok(false) => return,
-                Err(_) => {
-                    tracing::warn!("email magic link issuance failed");
-                    return;
-                }
-            }
-            let status = match transport.send(request).await {
-                Ok(result) if result.sent && (200..300).contains(&result.status) => result.status,
-                _ => {
-                    tracing::warn!("email magic link delivery failed");
-                    return;
-                }
-            };
-            let event = qid_core::models::AuditEvent {
-                id: format!("audit_{}", ulid::Ulid::new()),
-                realm_id: Some(record.realm_id.clone()),
-                actor: "system".into(),
-                action: "auth.email_magic_link.delivery_accepted".into(),
-                target_type: "authentication_challenge".into(),
-                target_id: record.id.clone(),
-                reason: "delivery accepted".into(),
-                metadata_json: serde_json::json!({"status": status}),
-                created_at: now_seconds(),
-                previous_hash: None,
-                event_hash: None,
-            };
-            if state.repo.append_audit_event(&event).await.is_err() {
-                tracing::warn!("email magic link delivery audit failed");
-            }
-        }
-        .with_current_subscriber(),
+        async move { deliver_magic_link(state, transport, permit, record, request, policy).await }
+            .with_current_subscriber(),
     );
     response
+}
+
+/// The verify link for `realm`, or None when the public base URL cannot carry it.
+fn magic_link_base<R: Repository>(state: &SharedState<R>, realm: &str) -> Option<url::Url> {
+    let mut link = url::Url::parse(&state.config.server.public_base_url).ok()?;
+    // Configuration validation requires HTTPS. Also fail closed for unchecked runtime configs.
+    if link.scheme() != "https"
+        || link.host_str().is_none()
+        || !link.username().is_empty()
+        || link.password().is_some()
+        || link.query().is_some()
+        || link.fragment().is_some()
+    {
+        return None;
+    }
+    let mut segments = link.path_segments_mut().ok()?;
+    for segment in state
+        .config
+        .server
+        .paths
+        .auth_email_magic_link_verify
+        .trim_start_matches('/')
+        .split('/')
+    {
+        segments.push(if segment == ":realm" { realm } else { segment });
+    }
+    drop(segments);
+    Some(link)
+}
+
+/// Issues the stored challenge within its window and delivers the link; the
+/// response was already returned, so every failure is only logged.
+async fn deliver_magic_link<R: Repository>(
+    state: Arc<SharedState<R>>,
+    transport: Arc<dyn NotificationTransport>,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    record: CiamVerificationChallengeRecord,
+    request: NotificationRequest,
+    policy: EmailMagicLinkConfig,
+) {
+    let _permit = permit;
+    match state
+        .repo
+        .try_issue_email_challenge(
+            &record,
+            policy.max_issuances_per_window,
+            policy.issuance_window_seconds,
+        )
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(_) => {
+            tracing::warn!("email magic link issuance failed");
+            return;
+        }
+    }
+    let status = match transport.send(request).await {
+        Ok(result) if result.sent && (200..300).contains(&result.status) => result.status,
+        _ => {
+            tracing::warn!("email magic link delivery failed");
+            return;
+        }
+    };
+    let event = qid_core::models::AuditEvent {
+        id: format!("audit_{}", ulid::Ulid::new()),
+        realm_id: Some(record.realm_id.clone()),
+        actor: "system".into(),
+        action: "auth.email_magic_link.delivery_accepted".into(),
+        target_type: "authentication_challenge".into(),
+        target_id: record.id.clone(),
+        reason: "delivery accepted".into(),
+        metadata_json: serde_json::json!({"status": status}),
+        created_at: now_seconds(),
+        previous_hash: None,
+        event_hash: None,
+    };
+    if state.repo.append_audit_event(&event).await.is_err() {
+        tracing::warn!("email magic link delivery audit failed");
+    }
 }
 
 pub(crate) async fn landing() -> Response {

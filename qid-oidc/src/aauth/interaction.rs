@@ -1127,11 +1127,22 @@ where
         Ok(session) => session,
         Err(response) => return response,
     };
-    let object = match parse_json_object(&body) {
-        Ok(object) => object,
-        Err(detail) => {
-            return problem(StatusCode::BAD_REQUEST, "invalid_request", Some(detail));
+    let value = match qid_core::web::parse_json_object(&body) {
+        Ok(value) => value,
+        Err(_) => {
+            return problem(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                Some("invalid JSON body"),
+            );
         }
+    };
+    let Some(object) = value.as_object() else {
+        return problem(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            Some("body must be a JSON object"),
+        );
     };
     let Some(code_raw) = object.get("code").and_then(|value| value.as_str()) else {
         return problem(StatusCode::GONE, "invalid_code", None);
@@ -1168,16 +1179,6 @@ where
         )
         .await,
     )
-}
-
-fn parse_json_object(
-    body: &[u8],
-) -> Result<serde_json::Map<String, serde_json::Value>, &'static str> {
-    let value: serde_json::Value = serde_json::from_slice(body).map_err(|_| "invalid JSON body")?;
-    match value {
-        serde_json::Value::Object(object) => Ok(object),
-        _ => Err("body must be a JSON object"),
-    }
 }
 
 fn decide_response(result: Result<DecideSuccess, DecideError>) -> Response {

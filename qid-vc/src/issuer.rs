@@ -401,30 +401,7 @@ pub async fn issue_jwt_vc_json_from_bearer<R: Repository>(
 ) -> QidResult<String> {
     let decoded = validate_credential_access_token(state, headers).await?;
 
-    let configuration_id = request.credential_configuration_id.as_str();
-    let configuration = default_credential_configurations()
-        .into_iter()
-        .find(|configuration| configuration.id == configuration_id)
-        .ok_or_else(|| QidError::BadRequest {
-            message: format!("unsupported credential configuration: {configuration_id}"),
-        })?;
-    if configuration.format != crate::CredentialFormat::JwtVcJson {
-        return Err(QidError::BadRequest {
-            message: "credential format does not match configuration".to_string(),
-        });
-    }
-    let proofs = &request.proofs;
-    if proofs.jwt.len() != 1 {
-        return Err(QidError::BadRequest {
-            message: "credential proofs.jwt must contain exactly one proof".to_string(),
-        });
-    }
-    let proof_jwt = proofs.jwt[0].trim();
-    if proof_jwt.is_empty() {
-        return Err(QidError::BadRequest {
-            message: "credential proof JWT is malformed".to_string(),
-        });
-    }
+    let proof_jwt = validate_jwt_vc_json_request(&request)?;
 
     let user = state
         .repo
@@ -454,25 +431,7 @@ pub async fn issue_jwt_vc_json_from_bearer<R: Repository>(
     // before any credential or status record is stored.
     consume_oid4vci_nonce(state, &realm.id, &proof_nonce, now)?;
 
-    let claim_names: Vec<String> = if request.claims.is_empty() {
-        vec!["sub".to_string(), "email".to_string(), "name".to_string()]
-    } else {
-        request.claims.clone()
-    };
-    // The W3C VC data model identifies the subject with `credentialSubject.id`;
-    // accept a requested `id` as an alias for qid's internal `sub` claim so a
-    // standard wallet can ask for the identifier by its standard name without
-    // changing the private `qid_sd_jwt_vc` claim handling.
-    let effective_claim_names: Vec<String> = claim_names
-        .iter()
-        .map(|name| {
-            if name == "id" {
-                "sub".to_string()
-            } else {
-                name.clone()
-            }
-        })
-        .collect();
+    let effective_claim_names = requested_claim_names(&request);
     let claims = credential_claims_for_user(&user, &effective_claim_names)?;
     let lifetime_seconds = 3600.min(realm.vc_max_credential_lifetime_seconds);
     if lifetime_seconds == 0 {
@@ -567,6 +526,55 @@ pub async fn issue_jwt_vc_json_from_bearer<R: Repository>(
     signer
         .sign(&jwt_claims)
         .map_err(|e| internal_error(format!("credential JWT signing: {e}")))
+}
+fn validate_jwt_vc_json_request(request: &JwtVcJsonCredentialRequest) -> QidResult<&str> {
+    let configuration_id = request.credential_configuration_id.as_str();
+    let configuration = default_credential_configurations()
+        .into_iter()
+        .find(|configuration| configuration.id == configuration_id)
+        .ok_or_else(|| QidError::BadRequest {
+            message: format!("unsupported credential configuration: {configuration_id}"),
+        })?;
+    if configuration.format != crate::CredentialFormat::JwtVcJson {
+        return Err(QidError::BadRequest {
+            message: "credential format does not match configuration".to_string(),
+        });
+    }
+    let proofs = &request.proofs;
+    if proofs.jwt.len() != 1 {
+        return Err(QidError::BadRequest {
+            message: "credential proofs.jwt must contain exactly one proof".to_string(),
+        });
+    }
+    let proof_jwt = proofs.jwt[0].trim();
+    if proof_jwt.is_empty() {
+        return Err(QidError::BadRequest {
+            message: "credential proof JWT is malformed".to_string(),
+        });
+    }
+    Ok(proof_jwt)
+}
+
+fn requested_claim_names(request: &JwtVcJsonCredentialRequest) -> Vec<String> {
+    let claim_names: Vec<String> = if request.claims.is_empty() {
+        vec!["sub".to_string(), "email".to_string(), "name".to_string()]
+    } else {
+        request.claims.clone()
+    };
+    // The W3C VC data model identifies the subject with `credentialSubject.id`;
+    // accept a requested `id` as an alias for qid's internal `sub` claim so a
+    // standard wallet can ask for the identifier by its standard name without
+    // changing the private `qid_sd_jwt_vc` claim handling.
+    claim_names
+        .iter()
+        .map(|name| {
+            if name == "id" {
+                "sub".to_string()
+            } else {
+                name.clone()
+            }
+        })
+        .collect()
 }
 
 /// OID4VCI `dc+sd-jwt` issuance: draft-28 Type Metadata `vct`, RFC 9901

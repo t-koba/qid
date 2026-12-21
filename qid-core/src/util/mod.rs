@@ -300,214 +300,19 @@ pub fn html_escape(value: &str) -> String {
 }
 
 #[cfg(test)]
-mod html_escape_tests {
-    use super::html_escape;
-
-    #[test]
-    fn escapes_html_metacharacters() {
-        assert_eq!(
-            html_escape("<a href=\"x&y\">"),
-            "&lt;a href=&quot;x&amp;y&quot;&gt;"
-        );
-        assert_eq!(html_escape("plain"), "plain");
-    }
-}
+mod html_escape_tests;
 
 #[cfg(test)]
-mod hex_tests {
-    use super::{hex_encode_lower, sha256_hex};
-
-    #[test]
-    fn hex_encoding_is_lowercase_and_byte_complete() {
-        assert_eq!(
-            hex_encode_lower(&[0x00, 0x0f, 0x10, 0xab, 0xff]),
-            "000f10abff"
-        );
-    }
-
-    #[test]
-    fn sha256_hex_matches_known_vector() {
-        assert_eq!(
-            sha256_hex("abc"),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
-    }
-}
+mod hex_tests;
 
 #[cfg(test)]
-mod pairwise_subject_tests {
-    use super::compute_pairwise_sub;
-
-    const SECRET_A: &[u8] = b"0123456789abcdef0123456789abcdef";
-    const SECRET_B: &[u8] = b"fedcba9876543210fedcba9876543210";
-    const ISSUER: &str = "https://id.example.com/realms/corp";
-
-    fn sub(user: &str, sector: &str, issuer: &str, secret: &[u8]) -> String {
-        compute_pairwise_sub(user, sector, issuer, secret)
-    }
-
-    #[test]
-    fn pairwise_subject_is_stable_and_bound_to_secret_user_sector_and_issuer() {
-        let ppid = sub("alice", "rp.example.com", ISSUER, SECRET_A);
-        assert_eq!(ppid, sub("alice", "rp.example.com", ISSUER, SECRET_A));
-        assert_eq!(ppid.len(), 22);
-        assert!(
-            ppid.bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-        );
-
-        assert_ne!(ppid, sub("alice", "rp.example.com", ISSUER, SECRET_B));
-        assert_ne!(ppid, sub("bob", "rp.example.com", ISSUER, SECRET_A));
-        assert_ne!(ppid, sub("alice", "other.example.com", ISSUER, SECRET_A));
-        assert_ne!(
-            ppid,
-            sub(
-                "alice",
-                "rp.example.com",
-                "https://id.example.com/realms/other",
-                SECRET_A
-            )
-        );
-    }
-}
+mod pairwise_subject_tests;
 
 #[cfg(test)]
-mod form_component_tests {
-    use super::{decode_basic_credential_component, decode_form_component};
-
-    #[test]
-    fn form_component_decodes_plus_and_percent_escapes_once() {
-        assert_eq!(
-            decode_form_component("encoded%2Bclient%26id").as_deref(),
-            Some("encoded+client&id")
-        );
-        assert_eq!(
-            decode_form_component("p%40ss%3A+w%2Brd%25").as_deref(),
-            Some("p@ss: w+rd%")
-        );
-        assert_eq!(decode_form_component("a=b").as_deref(), Some("a=b"));
-    }
-
-    #[test]
-    fn form_component_rejects_malformed_escapes_separators_and_non_utf8() {
-        assert_eq!(decode_form_component("bad%2"), None);
-        assert_eq!(decode_form_component("a&b"), None);
-        assert_eq!(decode_form_component("%FF"), None);
-    }
-
-    #[test]
-    fn basic_credential_component_requires_encoded_form_separators() {
-        assert_eq!(
-            decode_basic_credential_component("a%26b%3Dc+%2526").as_deref(),
-            Some("a&b=c %26")
-        );
-        for component in ["a&b", "a=b", "bad%2", "%FF"] {
-            assert_eq!(decode_basic_credential_component(component), None);
-        }
-    }
-}
+mod form_component_tests;
 
 #[cfg(test)]
-mod oaep_rejection_tests {
-    use super::decrypt_oaep_sha256_session_key;
-    use rsa::{
-        Oaep, PrivateKey, PublicKey,
-        rand_core::{TryCryptoRng, TryRng},
-        sha2::Sha256,
-    };
-    use std::convert::Infallible;
-
-    // Bridge the workspace's `rand` OsRng to the rand_core version used by rsa.
-    struct TestRng(rand::rngs::OsRng);
-
-    impl TryRng for TestRng {
-        type Error = Infallible;
-
-        fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
-            Ok(rand::RngCore::next_u32(&mut self.0))
-        }
-
-        fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
-            Ok(rand::RngCore::next_u64(&mut self.0))
-        }
-
-        fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
-            rand::RngCore::fill_bytes(&mut self.0, dst);
-            Ok(())
-        }
-    }
-
-    impl TryCryptoRng for TestRng {}
-
-    const CEK: [u8; 32] = [0x2a; 32];
-
-    fn key_pair(bits: usize) -> (PrivateKey, PublicKey) {
-        let private =
-            PrivateKey::new(&mut TestRng(rand::rngs::OsRng), bits).expect("key generation works");
-        let public = PublicKey::from(&private);
-        (private, public)
-    }
-
-    fn encrypt(public: &PublicKey, plaintext: &[u8]) -> Vec<u8> {
-        public
-            .encrypt(
-                &mut TestRng(rand::rngs::OsRng),
-                Oaep::<Sha256>::new(),
-                plaintext,
-            )
-            .expect("encryption works")
-    }
-
-    #[test]
-    fn valid_ciphertext_yields_the_session_key() {
-        let (private, public) = key_pair(1024);
-        let ciphertext = encrypt(&public, &CEK);
-        assert_eq!(
-            decrypt_oaep_sha256_session_key(&private, &ciphertext, CEK.len()),
-            CEK
-        );
-    }
-
-    #[test]
-    fn rejected_ciphertext_yields_a_deterministic_key_bound_to_key_and_ciphertext() {
-        let (private, public) = key_pair(1024);
-        let mut ciphertext = encrypt(&public, &CEK);
-        let last = ciphertext.len() - 1;
-        ciphertext[last] ^= 0x01;
-        let rejected = decrypt_oaep_sha256_session_key(&private, &ciphertext, CEK.len());
-        assert_eq!(rejected.len(), CEK.len());
-        assert_ne!(rejected, CEK);
-        assert_eq!(
-            rejected,
-            decrypt_oaep_sha256_session_key(&private, &ciphertext, CEK.len())
-        );
-
-        let second_last = ciphertext.len() - 2;
-        ciphertext[second_last] ^= 0x01;
-        assert_ne!(
-            rejected,
-            decrypt_oaep_sha256_session_key(&private, &ciphertext, CEK.len())
-        );
-
-        let (other_private, other_public) = key_pair(1024);
-        let other_ciphertext = encrypt(&other_public, &CEK);
-        assert_ne!(
-            decrypt_oaep_sha256_session_key(&private, &other_ciphertext, CEK.len()),
-            decrypt_oaep_sha256_session_key(&other_private, &other_ciphertext, CEK.len())
-        );
-    }
-
-    #[test]
-    fn wrong_length_ciphertext_yields_a_fixed_length_rejection_key() {
-        let (private, _) = key_pair(1024);
-        let rejected = decrypt_oaep_sha256_session_key(&private, b"short", 24);
-        assert_eq!(rejected.len(), 24);
-        assert_eq!(
-            rejected,
-            decrypt_oaep_sha256_session_key(&private, b"short", 24)
-        );
-    }
-}
+mod oaep_rejection_tests;
 
 /// Compare a candidate to a known, valid URN under RFC 2141 §5.
 pub fn urn_lexically_eq(candidate: &str, urn: &str) -> bool {
@@ -537,14 +342,4 @@ pub fn urn_lexically_eq(candidate: &str, urn: &str) -> bool {
 }
 
 #[cfg(test)]
-mod urn_tests {
-    use super::urn_lexically_eq;
-
-    #[test]
-    fn percent_escape_hex_is_case_insensitive_but_not_decoded() {
-        let urn = "urn:example:Profile%2FRegion";
-        assert!(urn_lexically_eq("UrN:EXAMPLE:Profile%2fRegion", urn));
-        assert!(!urn_lexically_eq("urn:example:Profile/Region", urn));
-        assert!(!urn_lexically_eq("urn:example:Profile%2fregion", urn));
-    }
-}
+mod urn_tests;

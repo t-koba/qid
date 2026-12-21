@@ -336,3 +336,26 @@ pub struct BackchannelAuthenticationGrant {
     pub poll_interval_seconds: u64,
     pub created_at: u64,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::AuthorizationCode;
+
+    fn stored_code(registration: &str) -> String {
+        format!(
+            r#"{{"code_hash":"h","client_id":"c","client_registration_id":{registration},"user_id":"u","realm_id":"r","redirect_uri":"https://client.example/cb","code_challenge":null,"code_challenge_method":null,"scopes":[],"expires_at":1,"used":false,"created_at":1}}"#
+        )
+    }
+
+    #[test]
+    fn stored_issuance_identity_is_explicit() {
+        let cimd = serde_json::from_str::<AuthorizationCode>(&stored_code("null")).unwrap();
+        assert_eq!(cimd.client_registration_id, None);
+        let registered =
+            serde_json::from_str::<AuthorizationCode>(&stored_code(r#""reg""#)).unwrap();
+        assert_eq!(registered.client_registration_id.as_deref(), Some("reg"));
+        assert!(serde_json::from_str::<AuthorizationCode>(&stored_code(r#""""#)).is_err());
+        let pre_fence = stored_code("null").replace(r#""client_registration_id":null,"#, "");
+        assert!(serde_json::from_str::<AuthorizationCode>(&pre_fence).is_err());
+    }
+}

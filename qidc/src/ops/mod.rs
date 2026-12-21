@@ -156,23 +156,5 @@ impl RestoreObjectStore for LocalRestoreStore {
         Ok(output_path.display().to_string())
     }
 }
-// Atomic staged creation for a missing restore target.
-//
-// The new bytes are staged in a unique same-directory file (same filesystem)
-// with directory-inherited permissions and fully written and synced before the
-// directory entry is published atomically with no-clobber semantics. The stage
-// is never made more accessible than the intended final file: it inherits the
-// parent directory default permissions/ACL by creating it without an explicit
-// mode override, matching what direct exclusive creation would have produced.
-// A target created after the initial metadata check is never replaced;
-// publication maps its appearance to the existing
-// `target object appeared during restore` BadRequest. Only the disposable
-// stage is removed on failure; a competitor is never touched. There is
-// deliberately no fallback to direct writes or overwriting.
-//
-// Publication uses native no-replace operations: Linux
-// `renameat2(RENAME_NOREPLACE)`, macOS `renamex_np(RENAME_EXCL)`, and Windows
-// `MoveFileW` without replace. Platforms without a native no-clobber publish
-// fail closed.
 #[cfg(test)]
 mod restore_confinement_tests;

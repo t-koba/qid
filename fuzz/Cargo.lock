@@ -2536,7 +2536,6 @@ dependencies = [
  "jsonwebtoken",
  "lru",
  "mime",
- "p256",
  "rand 0.8.8",
  "rsa",
  "rustls-pki-types",
@@ -2593,7 +2592,6 @@ version = "0.0.0"
 dependencies = [
  "aes-gcm 0.10.3",
  "libfuzzer-sys",
- "qid-core",
  "qid-crypto",
  "qid-network",
  "qid-policy",

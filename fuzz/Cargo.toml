@@ -13,7 +13,6 @@ cargo-fuzz = true
 aes-gcm = "0.10"
 libfuzzer-sys = "0.4"
 qid-crypto = { path = "../qid-crypto" }
-qid-core = { path = "../qid-core" }
 qid-network = { path = "../qid-network" }
 qid-policy = { path = "../qid-policy" }
 qid-saml = { path = "../qid-saml" }

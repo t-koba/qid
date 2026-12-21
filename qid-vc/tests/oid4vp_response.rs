@@ -10,23 +10,17 @@ use axum::{
     http::{Method, Request, StatusCode},
 };
 use http_body_util::BodyExt;
-use qid_core::{
-    jwt::{Audience, JwtClaims, Signer},
-    models::User,
-    state::SharedState,
-    test_helpers, util,
-};
+use qid_core::{models::User, state::SharedState, test_helpers, util};
 use qid_crypto::{LocalSigner, jwk::generate_es256};
 use qid_storage::{SqlRepository, prelude::*};
 use qid_vc::peek_oid4vp_session;
 use rand::RngCore;
-use std::collections::HashMap;
 use std::sync::Arc;
 use tower::ServiceExt;
 
 mod common;
 
-use common::{Fixture, TestDb, issue_request_token};
+use common::{Fixture, TestDb, build_presentation, issue_request_token};
 
 const REQUEST_AUDIENCE: &str = "api://qid/vc-verifier-request";
 const REQUEST_URI_BASE: &str = "https://id.example.com/vc/v1/verifier/request";
@@ -159,113 +153,6 @@ async fn setup(
     let state = Arc::new(state);
     let app = qid_vc::vc_routes::<SqlRepository>().with_state(state.clone());
     (app, state, verifier_user, fixture, db)
-}
-
-fn claim_value(name: &str, subject: &str) -> serde_json::Value {
-    match name {
-        "sub" => serde_json::Value::String(subject.to_string()),
-        "email" => serde_json::Value::String("holder@example.com".to_string()),
-        "name" => serde_json::Value::String("Holder User".to_string()),
-        _ => unreachable!("unsupported test claim"),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_presentation(
-    fixture: &Fixture,
-    disclosed: &[&str],
-    audience: &str,
-    nonce: &str,
-    kb_iat: u64,
-    holder_signer: Option<&LocalSigner>,
-    issued_at: u64,
-    expires_at: u64,
-) -> String {
-    let mut disclosures = Vec::new();
-    let mut digests = Vec::new();
-    for name in disclosed {
-        let value = claim_value(name, &fixture.subject);
-        let salt = common::salt_for(name);
-        let disclosure_json = format!(
-            "[{}, {}, {}]",
-            serde_json::to_string(&salt).unwrap(),
-            serde_json::to_string(name).unwrap(),
-            serde_json::to_string(&value).unwrap()
-        );
-        let disclosure = util::base64_url_encode(disclosure_json.as_bytes());
-        digests.push(util::sha256_base64url(disclosure.as_bytes()));
-        disclosures.push(disclosure);
-    }
-    disclosures.sort();
-    digests.sort();
-    let mut extra = HashMap::new();
-    extra.insert(
-        "vct".to_string(),
-        serde_json::Value::String(VCT.to_string()),
-    );
-    extra.insert(
-        "cnf".to_string(),
-        serde_json::json!({ "jwk": common::holder_cnf(&fixture.holder_jwk) }),
-    );
-    extra.insert(
-        "qid_status".to_string(),
-        serde_json::json!({
-            "credential_id": fixture.credential_id,
-            "status_endpoint": fixture.status_endpoint,
-        }),
-    );
-    extra.insert(
-        "_sd_alg".to_string(),
-        serde_json::Value::String("sha-256".to_string()),
-    );
-    extra.insert(
-        "_sd".to_string(),
-        serde_json::Value::Array(
-            digests
-                .iter()
-                .map(|d| serde_json::Value::String(d.clone()))
-                .collect(),
-        ),
-    );
-    let issuer_claims = JwtClaims {
-        iss: Some(ISSUER.to_string()),
-        sub: None,
-        aud: None,
-        exp: Some(expires_at as usize),
-        nbf: Some(issued_at as usize),
-        iat: Some(issued_at as usize),
-        jti: None,
-        extra,
-    };
-    let issuer_jwt = fixture
-        .issuer_signer
-        .sign_with_typ(&issuer_claims, "dc+sd-jwt")
-        .unwrap();
-    let mut sd_part = format!("{issuer_jwt}~");
-    for disclosure in &disclosures {
-        sd_part.push_str(disclosure);
-        sd_part.push('~');
-    }
-    let sd_hash = util::sha256_base64url(sd_part.as_bytes());
-    let mut kb_extra = HashMap::new();
-    kb_extra.insert(
-        "nonce".to_string(),
-        serde_json::Value::String(nonce.to_string()),
-    );
-    kb_extra.insert("sd_hash".to_string(), serde_json::Value::String(sd_hash));
-    let kb_claims = JwtClaims {
-        iss: None,
-        sub: None,
-        aud: Some(Audience::Single(audience.to_string())),
-        exp: None,
-        nbf: None,
-        iat: Some(kb_iat as usize),
-        jti: None,
-        extra: kb_extra,
-    };
-    let signer = holder_signer.unwrap_or(&fixture.holder_signer);
-    let kb_jwt = signer.sign_with_typ(&kb_claims, "kb+jwt").unwrap();
-    format!("{sd_part}{kb_jwt}")
 }
 
 async fn mint_session(

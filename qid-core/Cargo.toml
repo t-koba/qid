@@ -23,7 +23,6 @@ hmac = { workspace = true }
 lru = { workspace = true }
 mime.workspace = true
 jsonwebtoken = { workspace = true }
-p256 = { workspace = true }
 redis = { version = "0.27", optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

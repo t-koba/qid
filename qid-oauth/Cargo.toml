@@ -17,7 +17,6 @@ test-utils = []
 
 [dependencies]
 anyhow = { workspace = true }
-async-trait = { workspace = true }
 axum = { workspace = true }
 qid-core = { workspace = true }
 qid-http = { workspace = true }

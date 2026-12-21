@@ -142,24 +142,9 @@ async fn process_delivery<R: Repository>(
         );
         return;
     };
-    let now = now_seconds();
-    if now >= delivery.expires_at {
-        delete_delivery(state, &delivery, lease_token, "token_expired").await;
-        return;
-    }
-    let Some(realm) = state
-        .config
-        .realms
-        .iter()
-        .find(|realm| realm.id == delivery.realm_id && realm.issuer == delivery.issuer)
-    else {
-        delete_delivery(state, &delivery, lease_token, "realm_changed").await;
+    let Some(realm) = claimable_realm(state, &delivery, lease_token).await else {
         return;
     };
-    if !realm.protocols.oidc.logout.backchannel {
-        delete_delivery(state, &delivery, lease_token, "logout_disabled").await;
-        return;
-    }
     let realm_id = RealmId::from(delivery.realm_id.clone());
     let current_client = match state
         .repo
@@ -180,15 +165,95 @@ async fn process_delivery<R: Repository>(
         delete_delivery(state, &delivery, lease_token, "client_registration_changed").await;
         return;
     };
+    let Some(subject) = delivery_subject(
+        state,
+        &delivery,
+        lease_token,
+        current_client.subject_type.as_deref(),
+    )
+    .await
+    else {
+        return;
+    };
+
+    let destination = match realm
+        .client_callback_destinations
+        .backchannel_logout
+        .authorize(&delivery.callback_uri)
+    {
+        Ok(destination) => destination,
+        Err(_) => {
+            delete_delivery(state, &delivery, lease_token, "destination_denied").await;
+            return;
+        }
+    };
+    let Some(token) = sign_logout_token(state, &delivery, subject, lease_token).await else {
+        return;
+    };
+    let response = client
+        .post(destination)
+        .form(&[("logout_token", token)])
+        .send()
+        .await;
+    match response {
+        Ok(response) if response.status().is_success() => {
+            delete_delivery(state, &delivery, lease_token, "delivered").await;
+        }
+        Ok(response) => {
+            let status = response.status().as_u16();
+            if status == 408 || status == 429 || status >= 500 {
+                retry_or_delete(state, &delivery, lease_token, "endpoint_retryable_status").await;
+            } else {
+                delete_delivery(state, &delivery, lease_token, "endpoint_rejected").await;
+            }
+        }
+        Err(_) => retry_or_delete(state, &delivery, lease_token, "transport_failed").await,
+    }
+}
+
+/// The realm this claimed delivery may still target, or deletion when it no
+/// longer can be delivered.
+async fn claimable_realm<'a, R: Repository>(
+    state: &'a SharedState<R>,
+    delivery: &OidcLogoutDeliveryRecord,
+    lease_token: &str,
+) -> Option<&'a qid_core::config::RealmConfig> {
+    let now = now_seconds();
+    if now >= delivery.expires_at {
+        delete_delivery(state, delivery, lease_token, "token_expired").await;
+        return None;
+    }
+    let Some(realm) = state
+        .config
+        .realms
+        .iter()
+        .find(|realm| realm.id == delivery.realm_id && realm.issuer == delivery.issuer)
+    else {
+        delete_delivery(state, delivery, lease_token, "realm_changed").await;
+        return None;
+    };
+    if !realm.protocols.oidc.logout.backchannel {
+        delete_delivery(state, delivery, lease_token, "logout_disabled").await;
+        return None;
+    }
+    Some(realm)
+}
+
+async fn delivery_subject<R: Repository>(
+    state: &SharedState<R>,
+    delivery: &OidcLogoutDeliveryRecord,
+    lease_token: &str,
+    subject_type: Option<&str>,
+) -> Option<String> {
     let browser_session = match state.repo.get_session(&delivery.session_id).await {
         Ok(Some(session)) if session.realm_id == delivery.realm_id => session,
         Ok(_) => {
-            delete_delivery(state, &delivery, lease_token, "session_missing_or_foreign").await;
-            return;
+            delete_delivery(state, delivery, lease_token, "session_missing_or_foreign").await;
+            return None;
         }
         Err(_) => {
-            retry_or_delete(state, &delivery, lease_token, "session_lookup_failed").await;
-            return;
+            retry_or_delete(state, delivery, lease_token, "session_lookup_failed").await;
+            return None;
         }
     };
     let families = match state
@@ -198,8 +263,8 @@ async fn process_delivery<R: Repository>(
     {
         Ok(families) => families,
         Err(_) => {
-            retry_or_delete(state, &delivery, lease_token, "participant_lookup_failed").await;
-            return;
+            retry_or_delete(state, delivery, lease_token, "participant_lookup_failed").await;
+            return None;
         }
     };
     let family_subjects = families
@@ -214,54 +279,42 @@ async fn process_delivery<R: Repository>(
         })
         .map(|family| match family.pairwise_subject.as_deref() {
             Some(subject) => Some(subject.to_owned()),
-            None if current_client.subject_type.as_deref() != Some("pairwise") => {
-                Some(family.user_id.clone())
-            }
+            None if subject_type != Some("pairwise") => Some(family.user_id.clone()),
             None => None,
         })
         .collect::<Option<Vec<_>>>();
     let Some(mut family_subjects) = family_subjects else {
-        delete_delivery(
-            state,
-            &delivery,
-            lease_token,
-            "participant_identity_missing",
-        )
-        .await;
-        return;
+        delete_delivery(state, delivery, lease_token, "participant_identity_missing").await;
+        return None;
     };
     family_subjects.sort();
     family_subjects.dedup();
     let [subject] = family_subjects.as_slice() else {
         delete_delivery(
             state,
-            &delivery,
+            delivery,
             lease_token,
             "participant_identity_ambiguous",
         )
         .await;
-        return;
+        return None;
     };
-    let subject = subject.clone();
+    Some(subject.clone())
+}
 
-    let destination = match realm
-        .client_callback_destinations
-        .backchannel_logout
-        .authorize(&delivery.callback_uri)
-    {
-        Ok(destination) => destination,
-        Err(_) => {
-            delete_delivery(state, &delivery, lease_token, "destination_denied").await;
-            return;
-        }
-    };
+async fn sign_logout_token<R: Repository>(
+    state: &SharedState<R>,
+    delivery: &OidcLogoutDeliveryRecord,
+    subject: String,
+    lease_token: &str,
+) -> Option<String> {
     let Ok(iat) = usize::try_from(delivery.issued_at) else {
-        delete_delivery(state, &delivery, lease_token, "invalid_claim_time").await;
-        return;
+        delete_delivery(state, delivery, lease_token, "invalid_claim_time").await;
+        return None;
     };
     let Ok(exp) = usize::try_from(delivery.expires_at) else {
-        delete_delivery(state, &delivery, lease_token, "invalid_claim_time").await;
-        return;
+        delete_delivery(state, delivery, lease_token, "invalid_claim_time").await;
+        return None;
     };
     let claims = JwtClaims {
         iss: Some(delivery.issuer.clone()),
@@ -285,29 +338,11 @@ async fn process_delivery<R: Repository>(
     let token = match state.signer.sign(&claims) {
         Ok(token) => token,
         Err(_) => {
-            retry_or_delete(state, &delivery, lease_token, "token_signing_failed").await;
-            return;
+            retry_or_delete(state, delivery, lease_token, "token_signing_failed").await;
+            return None;
         }
     };
-    let response = client
-        .post(destination)
-        .form(&[("logout_token", token)])
-        .send()
-        .await;
-    match response {
-        Ok(response) if response.status().is_success() => {
-            delete_delivery(state, &delivery, lease_token, "delivered").await;
-        }
-        Ok(response) => {
-            let status = response.status().as_u16();
-            if status == 408 || status == 429 || status >= 500 {
-                retry_or_delete(state, &delivery, lease_token, "endpoint_retryable_status").await;
-            } else {
-                delete_delivery(state, &delivery, lease_token, "endpoint_rejected").await;
-            }
-        }
-        Err(_) => retry_or_delete(state, &delivery, lease_token, "transport_failed").await,
-    }
+    Some(token)
 }
 
 async fn retry_or_delete<R: Repository>(

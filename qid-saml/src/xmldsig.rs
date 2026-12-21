@@ -96,12 +96,7 @@ fn bad(message: impl Into<String>) -> QidError {
     }
 }
 
-/// Sign a unique unqualified `ID` on the specified expanded element name.
-/// Returns the complete document, preserving inherited namespace context.
-/// The fixed profile is enveloped signature, exclusive C14N and SHA-256.
-/// Only the supplied private key is loaded; embedded KeyInfo is never trusted.
-/// Existing descendant signatures may be covered by a new outer signature;
-/// re-signing a target or selecting a template behind another signature fails.
+/// Load the private key for the selected signature algorithm.
 fn signing_keys(
     algorithm: SamlXmlSignatureAlgorithm,
     private_key_pem: &[u8],
@@ -126,6 +121,12 @@ fn signing_keys(
     Ok(keys)
 }
 
+/// Sign a unique unqualified `ID` on the specified expanded element name.
+/// Returns the complete document, preserving inherited namespace context.
+/// The fixed profile is enveloped signature, exclusive C14N and SHA-256.
+/// Only the supplied private key is loaded; embedded KeyInfo is never trusted.
+/// Existing descendant signatures may be covered by a new outer signature;
+/// re-signing a target or selecting a template behind another signature fails.
 pub fn sign_saml_document_with_key(
     xml: &str,
     target_kind: SamlSigningElement,

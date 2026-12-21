@@ -88,23 +88,7 @@ pub async fn run_scim_outbound_sync_with_transport<R: Repository, T: OutboundSci
     let users = repo.list_scim_users(&realm).await?;
     let groups = repo.list_scim_groups(&realm).await?;
     let local_users: BTreeMap<_, _> = users.iter().map(|u| (u.id.as_str(), u)).collect();
-    let mut identities = BTreeSet::new();
-    for user in &users {
-        if user.realm_id != config.realm_id
-            || external(user).is_empty()
-            || !identities.insert(external(user))
-        {
-            return Err(invalid("invalid or duplicate source user identity"));
-        }
-    }
-    identities.clear();
-    for group in &groups {
-        let external = group.id.as_str();
-        if group.realm_id != config.realm_id || external.is_empty() || !identities.insert(external)
-        {
-            return Err(invalid("invalid or duplicate source group identity"));
-        }
-    }
+    validate_outbound_inventory(&users, &groups, &config.realm_id)?;
     let mut report = ScimOutboundSyncReport {
         synced: 0,
         skipped: 0,
@@ -130,108 +114,19 @@ pub async fn run_scim_outbound_sync_with_transport<R: Repository, T: OutboundSci
         } else {
             vec![]
         };
-        let mut user_ids = BTreeMap::new();
-        let mut claimed = BTreeSet::new();
-        for user in &users {
-            let remote =
-                lookup_outbound_resource(&client, transport, "Users", external(user)).await?;
-            let plan = plan_outbound_user_provisioning(
-                user,
-                remote.as_ref(),
-                &default_outbound_user_mapping(),
-                config.dry_run,
-            )?;
-            if plan.operation != OutboundOperation::Noop {
-                report.planned += 1;
-            }
-            let result = execute_outbound_user_provisioning(&plan, &client, transport).await?;
-            let resolved = if let Some(remote) = remote {
-                Some(remote)
-            } else if result.sent {
-                // A create response is not evidence of identity uniqueness: resolve again.
-                lookup_outbound_resource(&client, transport, "Users", external(user)).await?
-            } else {
-                None
-            };
-            if let Some(remote) = resolved {
-                let id = remote_id(&remote)?;
-                if !claimed.insert(id.clone()) {
-                    return Err(invalid("remote users share an id"));
-                }
-                user_ids.insert(user.id.clone(), id);
-            } else if !config.dry_run {
-                return Err(invalid("created user could not be resolved"));
-            }
-            if result.sent {
-                report.synced += 1;
-            } else {
-                report.skipped += 1;
-            }
-        }
-        for group in &groups {
-            let external = group.id.as_str();
-            let remote = lookup_outbound_resource(&client, transport, "Groups", external).await?;
-            let mut desired = group.clone();
-            let members = group
-                .members_json
-                .as_array()
-                .ok_or_else(|| invalid("group members must be an array"))?;
-            let mut values = BTreeSet::new();
-            let mut translated = Vec::new();
-            for member in members {
-                let id = member
-                    .get("value")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| invalid("group member missing value"))?;
-                // Never forward a local id, foreign realm reference or unprovisioned member on apply.
-                let local = local_users
-                    .get(id)
-                    .ok_or_else(|| invalid("group member is outside realm SCIM users"))?;
-                if !local.active || local.deprovisioned_at.is_some() {
-                    continue;
-                }
-                let remote_id = user_ids
-                    .get(id)
-                    .map(String::as_str)
-                    .or_else(|| config.dry_run.then_some(id))
-                    .ok_or_else(|| invalid("unresolved group member"))?;
-                if !values.insert(remote_id) {
-                    return Err(invalid("duplicate group member"));
-                }
-                translated.push(serde_json::json!({"value": remote_id}));
-            }
-            desired.members_json = Value::Array(translated);
-            let plan = plan_outbound_group_entitlement_reconciliation(
-                &desired,
-                remote.as_ref(),
-                &client,
-                config.dry_run,
-            )?;
-            if plan.operation != OutboundOperation::Noop {
-                report.planned += 1;
-            }
-            if let Some(request) = plan.request {
-                let response = transport.send(request).await?;
-                if !matches!(response.status, 200 | 201 | 204) {
-                    return Err(invalid("group write failed"));
-                }
-                report.synced += 1;
-            } else {
-                report.skipped += 1;
-            }
-        }
-        for orphan in orphans {
-            report.planned += 1;
-            if let Some(request) = orphan.request {
-                let response = transport.send(request).await?;
-                if !matches!(response.status, 200 | 204) {
-                    return Err(invalid("orphan write failed"));
-                }
-                report.synced += 1;
-            } else {
-                report.skipped += 1;
-            }
-        }
+        let user_ids =
+            reconcile_outbound_users(&client, transport, &users, &config, &mut report).await?;
+        reconcile_outbound_groups(
+            &client,
+            transport,
+            &groups,
+            &local_users,
+            &user_ids,
+            &config,
+            &mut report,
+        )
+        .await?;
+        write_outbound_orphans(transport, orphans, &mut report).await?;
         Ok(())
     }
     .await;
@@ -266,6 +161,161 @@ pub async fn run_scim_outbound_sync_with_transport<R: Repository, T: OutboundSci
     }
     Ok(report)
 }
+fn validate_outbound_inventory(
+    users: &[ScimUser],
+    groups: &[qid_core::models::ScimGroup],
+    realm_id: &str,
+) -> QidResult<()> {
+    let mut identities = BTreeSet::new();
+    for user in users {
+        if user.realm_id != realm_id
+            || external(user).is_empty()
+            || !identities.insert(external(user))
+        {
+            return Err(invalid("invalid or duplicate source user identity"));
+        }
+    }
+    identities.clear();
+    for group in groups {
+        let external = group.id.as_str();
+        if group.realm_id != realm_id || external.is_empty() || !identities.insert(external) {
+            return Err(invalid("invalid or duplicate source group identity"));
+        }
+    }
+    Ok(())
+}
+
+async fn reconcile_outbound_users<T: OutboundScimTransport>(
+    client: &OutboundScimClientConfig,
+    transport: &T,
+    users: &[ScimUser],
+    config: &ScimOutboundSyncConfig,
+    report: &mut ScimOutboundSyncReport,
+) -> QidResult<BTreeMap<String, String>> {
+    let mut user_ids = BTreeMap::new();
+    let mut claimed = BTreeSet::new();
+    for user in users {
+        let remote = lookup_outbound_resource(client, transport, "Users", external(user)).await?;
+        let plan = plan_outbound_user_provisioning(
+            user,
+            remote.as_ref(),
+            &default_outbound_user_mapping(),
+            config.dry_run,
+        )?;
+        if plan.operation != OutboundOperation::Noop {
+            report.planned += 1;
+        }
+        let result = execute_outbound_user_provisioning(&plan, client, transport).await?;
+        let resolved = if let Some(remote) = remote {
+            Some(remote)
+        } else if result.sent {
+            // A create response is not evidence of identity uniqueness: resolve again.
+            lookup_outbound_resource(client, transport, "Users", external(user)).await?
+        } else {
+            None
+        };
+        if let Some(remote) = resolved {
+            let id = remote_id(&remote)?;
+            if !claimed.insert(id.clone()) {
+                return Err(invalid("remote users share an id"));
+            }
+            user_ids.insert(user.id.clone(), id);
+        } else if !config.dry_run {
+            return Err(invalid("created user could not be resolved"));
+        }
+        if result.sent {
+            report.synced += 1;
+        } else {
+            report.skipped += 1;
+        }
+    }
+    Ok(user_ids)
+}
+
+async fn reconcile_outbound_groups<T: OutboundScimTransport>(
+    client: &OutboundScimClientConfig,
+    transport: &T,
+    groups: &[qid_core::models::ScimGroup],
+    local_users: &BTreeMap<&str, &ScimUser>,
+    user_ids: &BTreeMap<String, String>,
+    config: &ScimOutboundSyncConfig,
+    report: &mut ScimOutboundSyncReport,
+) -> QidResult<()> {
+    for group in groups {
+        let external = group.id.as_str();
+        let remote = lookup_outbound_resource(client, transport, "Groups", external).await?;
+        let mut desired = group.clone();
+        let members = group
+            .members_json
+            .as_array()
+            .ok_or_else(|| invalid("group members must be an array"))?;
+        let mut values = BTreeSet::new();
+        let mut translated = Vec::new();
+        for member in members {
+            let id = member
+                .get("value")
+                .and_then(Value::as_str)
+                .ok_or_else(|| invalid("group member missing value"))?;
+            // Never forward a local id, foreign realm reference or unprovisioned member on apply.
+            let local = local_users
+                .get(id)
+                .ok_or_else(|| invalid("group member is outside realm SCIM users"))?;
+            if !local.active || local.deprovisioned_at.is_some() {
+                continue;
+            }
+            let remote_id = user_ids
+                .get(id)
+                .map(String::as_str)
+                .or_else(|| config.dry_run.then_some(id))
+                .ok_or_else(|| invalid("unresolved group member"))?;
+            if !values.insert(remote_id) {
+                return Err(invalid("duplicate group member"));
+            }
+            translated.push(serde_json::json!({"value": remote_id}));
+        }
+        desired.members_json = Value::Array(translated);
+        let plan = plan_outbound_group_entitlement_reconciliation(
+            &desired,
+            remote.as_ref(),
+            client,
+            config.dry_run,
+        )?;
+        if plan.operation != OutboundOperation::Noop {
+            report.planned += 1;
+        }
+        if let Some(request) = plan.request {
+            let response = transport.send(request).await?;
+            if !matches!(response.status, 200 | 201 | 204) {
+                return Err(invalid("group write failed"));
+            }
+            report.synced += 1;
+        } else {
+            report.skipped += 1;
+        }
+    }
+    Ok(())
+}
+
+async fn write_outbound_orphans<T: OutboundScimTransport>(
+    transport: &T,
+    orphans: Vec<OutboundOrphanCleanupPlan>,
+    report: &mut ScimOutboundSyncReport,
+) -> QidResult<()> {
+    for orphan in orphans {
+        report.planned += 1;
+        if let Some(request) = orphan.request {
+            let response = transport.send(request).await?;
+            if !matches!(response.status, 200 | 204) {
+                return Err(invalid("orphan write failed"));
+            }
+            report.synced += 1;
+        } else {
+            report.skipped += 1;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests;
 

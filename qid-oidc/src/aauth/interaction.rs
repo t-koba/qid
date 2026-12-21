@@ -530,11 +530,7 @@ where
     let Some((realm, _issuer, _realm_id)) = person_token_scope(&state, &headers) else {
         return problem(StatusCode::NOT_FOUND, "not_found", None);
     };
-    let target = fields
-        .get("return_to")
-        .filter(|candidate| is_safe_return_path(candidate))
-        .cloned()
-        .unwrap_or_else(|| PERSON_TOKEN_INTERACTION_PATH.to_owned());
+    let target = interaction_target(&fields);
     let (email, password) = match (fields.get("email"), fields.get("password")) {
         (Some(email), Some(password)) if !email.is_empty() && !password.is_empty() => {
             (email.clone(), password.clone())
@@ -783,28 +779,10 @@ pub(super) async fn post_person_token_interaction_push<R>(
 where
     R: qid_storage::prelude::Repository,
 {
-    use qid_core::models::PushDecision;
-
     let Some((realm, _issuer, realm_id)) = person_token_scope(&state, &headers) else {
         return problem(StatusCode::NOT_FOUND, "not_found", None);
     };
-    let target = fields
-        .get("return_to")
-        .filter(|candidate| is_safe_return_path(candidate))
-        .cloned()
-        .unwrap_or_else(|| PERSON_TOKEN_INTERACTION_PATH.to_owned());
-    let unauthorized = || {
-        html_response(
-            StatusCode::UNAUTHORIZED,
-            html_error_page("unauthorized", None),
-        )
-    };
-    let server_error = || {
-        html_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            html_error_page("server_error", None),
-        )
-    };
+    let target = interaction_target(&fields);
     let (challenge_id, user_id) = match (fields.get("challenge_id"), fields.get("user_id")) {
         (Some(challenge_id), Some(user_id)) if !challenge_id.is_empty() && !user_id.is_empty() => {
             (challenge_id.clone(), user_id.clone())
@@ -823,83 +801,25 @@ where
         .iter()
         .any(|r| r.browser_session.cookie_name == qid_session::push::PASSWORD_PUSH_COOKIE)
     {
-        return server_error();
+        return interaction_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error");
     }
-    let binding = qid_http::extract_cookie(&headers, qid_session::push::PASSWORD_PUSH_COOKIE)
-        .filter(|value| qid_session::push::valid_binding_format(value));
-    let Some(binding) = binding else {
-        return unauthorized();
-    };
-    let challenge = match state
-        .repo
-        .get_push_login(&realm_id, &user_id, &challenge_id)
-        .await
+    let (challenge, verifier) = match load_bound_push_challenge(
+        &state,
+        &headers,
+        &realm,
+        &realm_id,
+        &user_id,
+        &challenge_id,
+    )
+    .await
     {
-        Ok(Some(challenge)) => challenge,
-        Ok(None) => return unauthorized(),
-        Err(_) => return server_error(),
+        Ok(bound) => bound,
+        Err(response) => return response,
     };
-    // The storage key already scopes by realm and user, but the loaded
-    // record must still name this realm and user: a swapped hidden field
-    // must not complete another user's challenge.
-    if challenge.realm_id != realm.id || challenge.user_id != user_id {
-        return unauthorized();
-    }
-    let verifier = qid_session::push::password_push_verifier(&binding);
-    if !qid_core::util::constant_time_eq(
-        verifier.as_bytes(),
-        challenge.browser_binding_verifier.as_bytes(),
-    ) {
-        return unauthorized();
-    }
     let transaction = qid_session::push::transaction_number(&challenge);
     let now = qid_core::util::now_seconds();
-    if challenge.consumed_at.is_some() {
-        return html_response(
-            StatusCode::GONE,
-            push_terminal_page(
-                &transaction,
-                challenge.expires_at,
-                "This approval has already been used.",
-            ),
-        );
-    }
-    if now >= challenge.expires_at {
-        return html_response(
-            StatusCode::GONE,
-            push_terminal_page(
-                &transaction,
-                challenge.expires_at,
-                "This approval has expired.",
-            ),
-        );
-    }
-    if challenge.decision == Some(PushDecision::Deny) {
-        return html_response(
-            StatusCode::FORBIDDEN,
-            push_terminal_page(
-                &transaction,
-                challenge.expires_at,
-                "The sign-in was denied on your device.",
-            ),
-        );
-    }
-    if challenge.decision != Some(PushDecision::Approve) {
-        // Still pending (no decision yet): no session cookie, keep the
-        // push binding cookie the browser already holds.
-        return html_response(
-            StatusCode::ACCEPTED,
-            push_pending_page(
-                &target,
-                &challenge.id,
-                &challenge.user_id,
-                &transaction,
-                challenge.expires_at,
-                Some(
-                    "Still waiting for your approval. Approve on your device, then press the button again.",
-                ),
-            ),
-        );
+    if let Some(response) = push_challenge_page(&challenge, &transaction, &target, now) {
+        return response;
     }
     // Approved: the same atomic redeem as the JSON API (owner, expiry,
     // decision, browser binding, and one-use checked in storage). Only
@@ -910,7 +830,7 @@ where
             Ok(auth_result) => auth_result,
             Err(error) => {
                 if error.status_code() >= 500 {
-                    return server_error();
+                    return interaction_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error");
                 }
                 return html_response(
                     StatusCode::GONE,
@@ -931,7 +851,7 @@ where
     .await
     {
         Ok(response) => response,
-        Err(_) => return server_error(),
+        Err(_) => return interaction_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error"),
     };
     let set_cookie = established.headers().get(header::SET_COOKIE).cloned();
     let mut headers_out = no_store_headers();
@@ -949,6 +869,122 @@ where
         .unwrap_or_else(|_| HeaderValue::from_static(PERSON_TOKEN_INTERACTION_PATH));
     headers_out.insert(header::LOCATION, location);
     (StatusCode::SEE_OTHER, headers_out).into_response()
+}
+
+fn interaction_target(fields: &HashMap<String, String>) -> String {
+    fields
+        .get("return_to")
+        .filter(|candidate| is_safe_return_path(candidate))
+        .cloned()
+        .unwrap_or_else(|| PERSON_TOKEN_INTERACTION_PATH.to_owned())
+}
+
+fn interaction_error(status: StatusCode, code: &str) -> Response {
+    html_response(status, html_error_page(code, None))
+}
+
+async fn load_bound_push_challenge<R>(
+    state: &Arc<SharedState<R>>,
+    headers: &HeaderMap,
+    realm: &qid_core::config::RealmConfig,
+    realm_id: &qid_core::tenant::RealmId,
+    user_id: &str,
+    challenge_id: &str,
+) -> Result<(qid_core::models::PushLoginChallenge, String), Response>
+where
+    R: qid_storage::prelude::Repository,
+{
+    let binding = qid_http::extract_cookie(headers, qid_session::push::PASSWORD_PUSH_COOKIE)
+        .filter(|value| qid_session::push::valid_binding_format(value));
+    let Some(binding) = binding else {
+        return Err(interaction_error(StatusCode::UNAUTHORIZED, "unauthorized"));
+    };
+    let challenge = match state
+        .repo
+        .get_push_login(realm_id, user_id, challenge_id)
+        .await
+    {
+        Ok(Some(challenge)) => challenge,
+        Ok(None) => return Err(interaction_error(StatusCode::UNAUTHORIZED, "unauthorized")),
+        Err(_) => {
+            return Err(interaction_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+            ));
+        }
+    };
+    // The storage key already scopes by realm and user, but the loaded
+    // record must still name this realm and user: a swapped hidden field
+    // must not complete another user's challenge.
+    if challenge.realm_id != realm.id || challenge.user_id != user_id {
+        return Err(interaction_error(StatusCode::UNAUTHORIZED, "unauthorized"));
+    }
+    let verifier = qid_session::push::password_push_verifier(&binding);
+    if !qid_core::util::constant_time_eq(
+        verifier.as_bytes(),
+        challenge.browser_binding_verifier.as_bytes(),
+    ) {
+        return Err(interaction_error(StatusCode::UNAUTHORIZED, "unauthorized"));
+    }
+    Ok((challenge, verifier))
+}
+
+fn push_challenge_page(
+    challenge: &qid_core::models::PushLoginChallenge,
+    transaction: &str,
+    target: &str,
+    now: u64,
+) -> Option<Response> {
+    use qid_core::models::PushDecision;
+
+    if challenge.consumed_at.is_some() {
+        return Some(html_response(
+            StatusCode::GONE,
+            push_terminal_page(
+                transaction,
+                challenge.expires_at,
+                "This approval has already been used.",
+            ),
+        ));
+    }
+    if now >= challenge.expires_at {
+        return Some(html_response(
+            StatusCode::GONE,
+            push_terminal_page(
+                transaction,
+                challenge.expires_at,
+                "This approval has expired.",
+            ),
+        ));
+    }
+    if challenge.decision == Some(PushDecision::Deny) {
+        return Some(html_response(
+            StatusCode::FORBIDDEN,
+            push_terminal_page(
+                transaction,
+                challenge.expires_at,
+                "The sign-in was denied on your device.",
+            ),
+        ));
+    }
+    if challenge.decision != Some(PushDecision::Approve) {
+        // Still pending (no decision yet): no session cookie, keep the
+        // push binding cookie the browser already holds.
+        return Some(html_response(
+            StatusCode::ACCEPTED,
+            push_pending_page(
+                target,
+                &challenge.id,
+                &challenge.user_id,
+                transaction,
+                challenge.expires_at,
+                Some(
+                    "Still waiting for your approval. Approve on your device, then press the button again.",
+                ),
+            ),
+        ));
+    }
+    None
 }
 
 /// No-JS consent decision form endpoint: plain `POST` with form-encoded

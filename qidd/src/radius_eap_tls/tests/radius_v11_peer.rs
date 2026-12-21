@@ -25,7 +25,7 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-use super::support::write_identity;
+use super::support::{configure_peer_realm, write_identity};
 use super::*;
 
 const UDP_SECRET: &str = "radius-v11-peer-udp-test";
@@ -50,40 +50,7 @@ async fn independent_radius_v11_peer() -> anyhow::Result<()> {
     config.profile = crate::DeploymentProfile::NetworkAaa;
     let realm = &mut config.realms[0];
 
-    // Inner EAP-TLS PKI. Both supplicants claim `alice`; only the inner leaves differ.
-    let inner = issue_pki("localhost")?;
-    configure_realm(dir, realm, &inner, true)?;
-    realm
-        .protocols
-        .network_aaa
-        .eap_tls_session_limits
-        .max_sessions = 4;
-    let [Identity(ca, ca_key), _, mapped] = &inner;
-    let unmapped = issue_leaf(
-        ca,
-        ca_key,
-        "unmapped-user",
-        ExtendedKeyUsagePurpose::ClientAuth,
-    )?;
-    for (name, cert) in [("mapped", mapped), ("unmapped", &unmapped)] {
-        write_identity(dir, name, cert)?;
-        // Inner EAP-TLS negotiates TLS 1.3 by default; no phase1 override.
-        fs::write(
-            dir.join(format!("{name}.conf")),
-            format!(
-                r#"network={{
-    key_mgmt=IEEE8021X
-    eap=TLS
-    identity="alice"
-    ca_cert="ca.pem"
-    domain_match="localhost"
-    client_cert="{name}.pem"
-    private_key="{name}-key.pem"
-}}
-"#,
-            ),
-        )?;
-    }
+    configure_peer_realm(dir, realm, None)?;
 
     // Outer RADIUS/TLS PKI, independent of the inner EAP-TLS PKI.
     let outer = issue_pki("127.0.0.1")?;

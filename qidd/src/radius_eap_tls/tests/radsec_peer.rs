@@ -11,7 +11,7 @@ use tokio::{
 };
 use tokio_rustls::{TlsAcceptor, TlsConnector, server::TlsStream};
 
-use super::support::write_identity;
+use super::support::{configure_peer_realm, write_identity};
 use super::*;
 
 const UDP_SECRET: &str = "radsec-peer-udp-test";
@@ -33,40 +33,7 @@ async fn independent_radsec_peer() -> anyhow::Result<()> {
     config.profile = crate::DeploymentProfile::NetworkAaa;
     let realm = &mut config.realms[0];
 
-    let inner = issue_pki("localhost")?;
-    configure_realm(dir, realm, &inner, true)?;
-    realm
-        .protocols
-        .network_aaa
-        .eap_tls_session_limits
-        .max_sessions = 4;
-    let [Identity(ca, ca_key), _, mapped] = &inner;
-    let unmapped = issue_leaf(
-        ca,
-        ca_key,
-        "unmapped-user",
-        ExtendedKeyUsagePurpose::ClientAuth,
-    )?;
-    for (name, cert) in [("mapped", mapped), ("unmapped", &unmapped)] {
-        write_identity(dir, name, cert)?;
-        // Both supplicants claim the mapped identity; only their inner leaves differ.
-        fs::write(
-            dir.join(format!("{name}.conf")),
-            format!(
-                r#"network={{
-    key_mgmt=IEEE8021X
-    eap=TLS
-    identity="alice"
-    ca_cert="ca.pem"
-    domain_match="localhost"
-    client_cert="{name}.pem"
-    private_key="{name}-key.pem"
-    phase1="tls_disable_tlsv1_3=1"
-}}
-"#
-            ),
-        )?;
-    }
+    configure_peer_realm(dir, realm, Some("tls_disable_tlsv1_3=1"))?;
 
     // The outer CA, listener leaf, and both proxy leaves are independent of the inner PKI.
     let outer = issue_pki("127.0.0.1")?;

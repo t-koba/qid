@@ -408,28 +408,14 @@ async fn decide_interaction_core<R>(
     session: &qid_core::models::Session,
     code_raw: &str,
     decision_raw: &str,
-) -> Result<DecideSuccess, (StatusCode, &'static str, Option<String>)>
+) -> Result<DecideSuccess, DecideError>
 where
     R: qid_storage::prelude::Repository,
 {
-    use qid_core::aauth::{
-        PersonTokenConsentDecision, PersonTokenConsentDecisionOutcome, PersonTokenInteractionStatus,
-    };
-    let invalid_code = || (StatusCode::GONE, "invalid_code", None::<String>);
     let Some(normalized) = normalize_interaction_code(code_raw) else {
         return Err(invalid_code());
     };
-    let decision = match decision_raw {
-        "approve" => PersonTokenConsentDecision::Approve,
-        "deny" => PersonTokenConsentDecision::Deny,
-        _ => {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                "invalid_request",
-                Some("decision must be approve or deny".to_string()),
-            ));
-        }
-    };
+    let decision = parse_consent_decision(decision_raw)?;
     let now = qid_core::util::now_seconds();
     let code_hash = interaction_code_hash(&normalized);
     let interaction = match state
@@ -439,26 +425,79 @@ where
     {
         Ok(Some(interaction)) => interaction,
         Ok(None) => return Err(invalid_code()),
-        Err(_) => {
-            return Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "server_error",
-                None::<String>,
-            ));
-        }
+        Err(_) => return Err(server_error()),
     };
     if interaction.user_id != session.user_id {
-        return Err((
-            StatusCode::FORBIDDEN,
-            "invalid_code",
-            Some("code is not bound to this session".to_string()),
-        ));
+        return Err(not_bound_to_session());
     }
+    let audit = consent_audit_event(realm, session, interaction, &decision, now);
+    match state
+        .repo
+        .decide_aauth_person_token_interaction(
+            realm_id,
+            issuer,
+            &code_hash,
+            &session.user_id,
+            decision,
+            now,
+            &audit,
+        )
+        .await
+    {
+        Err(_) => Err(server_error()),
+        Ok(outcome) => decide_success(outcome, code_raw),
+    }
+}
+
+/// A decide error as the endpoints render it: status, code and optional detail.
+type DecideError = (StatusCode, &'static str, Option<String>);
+
+fn invalid_code() -> DecideError {
+    (StatusCode::GONE, "invalid_code", None)
+}
+
+fn server_error() -> DecideError {
+    (StatusCode::INTERNAL_SERVER_ERROR, "server_error", None)
+}
+
+fn not_bound_to_session() -> DecideError {
+    (
+        StatusCode::FORBIDDEN,
+        "invalid_code",
+        Some("code is not bound to this session".to_string()),
+    )
+}
+
+fn parse_consent_decision(
+    decision_raw: &str,
+) -> Result<qid_core::aauth::PersonTokenConsentDecision, DecideError> {
+    use qid_core::aauth::PersonTokenConsentDecision;
+
+    match decision_raw {
+        "approve" => Ok(PersonTokenConsentDecision::Approve),
+        "deny" => Ok(PersonTokenConsentDecision::Deny),
+        _ => Err((
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            Some("decision must be approve or deny".to_string()),
+        )),
+    }
+}
+
+fn consent_audit_event(
+    realm: &qid_core::config::RealmConfig,
+    session: &qid_core::models::Session,
+    interaction: qid_core::aauth::PersonTokenInteraction,
+    decision: &qid_core::aauth::PersonTokenConsentDecision,
+    now: u64,
+) -> qid_core::models::AuditEvent {
+    use qid_core::aauth::PersonTokenConsentDecision;
+
     let action = match decision {
         PersonTokenConsentDecision::Approve => "aauth.person_token_consent.granted",
         PersonTokenConsentDecision::Deny => "aauth.person_token_consent.denied",
     };
-    let audit = qid_core::models::AuditEvent {
+    qid_core::models::AuditEvent {
         id: ulid::Ulid::new().to_string(),
         realm_id: Some(realm.id.clone()),
         actor: session.user_id.clone(),
@@ -474,26 +513,17 @@ where
         created_at: now,
         previous_hash: None,
         event_hash: None,
-    };
-    match state
-        .repo
-        .decide_aauth_person_token_interaction(
-            realm_id,
-            issuer,
-            &code_hash,
-            &session.user_id,
-            decision,
-            now,
-            &audit,
-        )
-        .await
-    {
-        Err(_) => Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "server_error",
-            None::<String>,
-        )),
-        Ok(PersonTokenConsentDecisionOutcome::Decided { interaction, grant }) => {
+    }
+}
+
+fn decide_success(
+    outcome: qid_core::aauth::PersonTokenConsentDecisionOutcome,
+    code_raw: &str,
+) -> Result<DecideSuccess, DecideError> {
+    use qid_core::aauth::{PersonTokenConsentDecisionOutcome, PersonTokenInteractionStatus};
+
+    match outcome {
+        PersonTokenConsentDecisionOutcome::Decided { interaction, grant } => {
             let approved = interaction.status == PersonTokenInteractionStatus::Approved;
             Ok(DecideSuccess {
                 interaction_id: interaction.id.clone(),
@@ -505,13 +535,9 @@ where
                 code_raw: code_raw.to_owned(),
             })
         }
-        Ok(PersonTokenConsentDecisionOutcome::UserMismatch) => Err((
-            StatusCode::FORBIDDEN,
-            "invalid_code",
-            Some("code is not bound to this session".to_string()),
-        )),
-        Ok(PersonTokenConsentDecisionOutcome::NotFound) => Err(invalid_code()),
-        Ok(PersonTokenConsentDecisionOutcome::Unavailable(existing)) => match existing.status {
+        PersonTokenConsentDecisionOutcome::UserMismatch => Err(not_bound_to_session()),
+        PersonTokenConsentDecisionOutcome::NotFound => Err(invalid_code()),
+        PersonTokenConsentDecisionOutcome::Unavailable(existing) => match existing.status {
             PersonTokenInteractionStatus::Approved
             | PersonTokenInteractionStatus::Denied
             | PersonTokenInteractionStatus::Superseded => Err(invalid_code()),

@@ -256,28 +256,11 @@ where
         }
     };
     let now = qid_core::util::now_seconds();
-    let invalid_code = || {
-        if html {
-            html_response(StatusCode::GONE, html_error_page("invalid_code", None))
-        } else {
-            problem(StatusCode::GONE, "invalid_code", None)
-        }
-    };
-    let server_error = || {
-        if html {
-            html_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                html_error_page("server_error", None),
-            )
-        } else {
-            problem(StatusCode::INTERNAL_SERVER_ERROR, "server_error", None)
-        }
-    };
     let Some(code_raw) = query.get("code") else {
-        return invalid_code();
+        return invalid_code_response(html);
     };
     let Some(normalized) = normalize_interaction_code(code_raw) else {
-        return invalid_code();
+        return invalid_code_response(html);
     };
     let interaction = match state
         .repo
@@ -289,56 +272,89 @@ where
         .await
     {
         Ok(Some(interaction)) => interaction,
-        Ok(None) => return invalid_code(),
-        Err(_) => return server_error(),
+        Ok(None) => return invalid_code_response(html),
+        Err(_) => return server_error_response(html),
     };
     if interaction.user_id != session.user_id {
-        return invalid_code();
+        return invalid_code_response(html);
     }
     if interaction.status != qid_core::aauth::PersonTokenInteractionStatus::Pending {
         if html {
-            use qid_core::aauth::PersonTokenInteractionStatus as Status;
-            match interaction.status {
-                Status::Approved => {
-                    return html_response(
-                        StatusCode::OK,
-                        decided_page(
-                            &interaction.agent_id,
-                            &interaction.resource,
-                            &interaction.id,
-                            true,
-                        ),
-                    );
-                }
-                Status::Denied => {
-                    return html_response(
-                        StatusCode::OK,
-                        decided_page(
-                            &interaction.agent_id,
-                            &interaction.resource,
-                            &interaction.id,
-                            false,
-                        ),
-                    );
-                }
-                _ => return invalid_code(),
-            }
+            return decided_interaction_response(&interaction);
         }
-        return invalid_code();
+        return invalid_code_response(html);
     }
     if now >= interaction.expires_at {
-        if html {
-            return html_response(
-                StatusCode::REQUEST_TIMEOUT,
-                html_error_page("expired", Some("interaction expired")),
-            );
-        }
-        return problem(
+        return expired_interaction_response(html);
+    }
+    pending_interaction_response(html, &interaction, code_raw)
+}
+
+fn invalid_code_response(html: bool) -> Response {
+    if html {
+        html_response(StatusCode::GONE, html_error_page("invalid_code", None))
+    } else {
+        problem(StatusCode::GONE, "invalid_code", None)
+    }
+}
+
+fn server_error_response(html: bool) -> Response {
+    if html {
+        html_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            html_error_page("server_error", None),
+        )
+    } else {
+        problem(StatusCode::INTERNAL_SERVER_ERROR, "server_error", None)
+    }
+}
+
+fn decided_interaction_response(interaction: &qid_core::aauth::PersonTokenInteraction) -> Response {
+    use qid_core::aauth::PersonTokenInteractionStatus as Status;
+
+    match interaction.status {
+        Status::Approved => html_response(
+            StatusCode::OK,
+            decided_page(
+                &interaction.agent_id,
+                &interaction.resource,
+                &interaction.id,
+                true,
+            ),
+        ),
+        Status::Denied => html_response(
+            StatusCode::OK,
+            decided_page(
+                &interaction.agent_id,
+                &interaction.resource,
+                &interaction.id,
+                false,
+            ),
+        ),
+        _ => invalid_code_response(true),
+    }
+}
+
+fn expired_interaction_response(html: bool) -> Response {
+    if html {
+        html_response(
+            StatusCode::REQUEST_TIMEOUT,
+            html_error_page("expired", Some("interaction expired")),
+        )
+    } else {
+        problem(
             StatusCode::REQUEST_TIMEOUT,
             "expired",
             Some("interaction expired"),
-        );
+        )
     }
+}
+
+fn pending_interaction_response(
+    html: bool,
+    interaction: &qid_core::aauth::PersonTokenInteraction,
+    code_raw: &str,
+) -> Response {
     if html {
         return html_response(
             StatusCode::OK,

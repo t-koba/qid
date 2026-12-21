@@ -1737,11 +1737,10 @@ always the configured identifier byte for byte.
 | `GET` | `/.well-known/aauth-person.json` | Person Server Metadata for the realm mapped from the request `Host`. Always returns `issuer` (exactly the configured origin) and `jwks_uri` on that origin, plus `person_token_endpoint` (`{issuer}/person-token`) only when person-token issuance is operational (a subject secret is configured for the realm and the signer holds a key). No authorization/token endpoints are advertised. `404` on a wrong host or when the realm disables the surface. |
 | `GET` | `/.well-known/jwks.json` | Person Server JWKS for the realm mapped from the request `Host`, served through the existing JWKS machinery. `404` on a wrong host or when the realm disables the surface. |
 
-Pairwise subjects (`qid_core::aauth::pairwise_subject_for_issuer`, legacy
-`qid_core::aauth::pairwise_subject`) are HMAC-SHA256 over a
-domain-separated, length-prefixed message keyed by the Person Server-held
-secret; production issuance must use the issuer-scoped form, which binds the
-Person Server issuer as well as the person and resource. The secret is
+Pairwise subjects (`qid_core::aauth::pairwise_subject_for_issuer`) are
+HMAC-SHA256 over a domain-separated, length-prefixed message keyed by the
+Person Server-held secret, binding the Person Server issuer as well as the
+person and resource. The secret is
 independent of signing keys: rotating signing keys does not change subjects,
 while rotating the secret changes every `sub` and requires operator action.
 Discovery advertises `issuer` and `jwks_uri`, plus `person_token_endpoint` only when issuance is operational; the consent endpoints below exist internally but are not advertised.

@@ -528,21 +528,7 @@ where
     let realm = config.realm_id.as_ref().map(|id| RealmId(id.clone()));
     let events = repo.list_audit_events(realm.as_ref(), config.limit).await?;
     if events.is_empty() {
-        return Ok(AuditSiemDeliveryReport {
-            status: AuditSiemDeliveryStatus::SkippedNoEvents,
-            delivery_id: None,
-            realm_id: config.realm_id,
-            event_count: 0,
-            endpoint_url: config.endpoint_url,
-            http_status: None,
-            retry: AuditSiemRetryDecision {
-                retry: false,
-                attempt: config.completed_attempts + 1,
-                delay_ms: None,
-                first_error: None,
-            },
-            audit_event_id: None,
-        });
+        return Ok(skipped_siem_delivery_report(config));
     }
 
     let export_options = AuditExportOptions {
@@ -589,60 +575,9 @@ where
         })
         .await;
 
-    let (status, http_status, retry) = match response {
-        Ok(response) if !response.sent => (
-            AuditSiemDeliveryStatus::SkippedDryRun,
-            None,
-            AuditSiemRetryDecision {
-                retry: false,
-                attempt: config.completed_attempts,
-                delay_ms: None,
-                first_error: None,
-            },
-        ),
-        Ok(response) if (200..300).contains(&response.status) => (
-            AuditSiemDeliveryStatus::Delivered,
-            Some(response.status),
-            AuditSiemRetryDecision {
-                retry: false,
-                attempt: config.completed_attempts + 1,
-                delay_ms: None,
-                first_error: None,
-            },
-        ),
-        Ok(response) => {
-            let retry = plan_siem_retry(
-                config.retry_policy,
-                config.completed_attempts,
-                response.status,
-            );
-            let status = if retry.retry {
-                AuditSiemDeliveryStatus::FailedRetryable
-            } else {
-                AuditSiemDeliveryStatus::FailedPermanent
-            };
-            (status, Some(response.status), retry)
-        }
-        Err(e) => {
-            let first_error = Some(e.to_string());
-            let mut retry = plan_siem_retry(config.retry_policy, config.completed_attempts, 503);
-            retry.first_error = first_error;
-            let status = if retry.retry {
-                AuditSiemDeliveryStatus::FailedRetryable
-            } else {
-                AuditSiemDeliveryStatus::FailedPermanent
-            };
-            (status, None, retry)
-        }
-    };
-    let queue_status = match status {
-        AuditSiemDeliveryStatus::Delivered => SiemDeliveryStatus::Delivered,
-        AuditSiemDeliveryStatus::FailedRetryable => SiemDeliveryStatus::Pending,
-        AuditSiemDeliveryStatus::FailedPermanent => SiemDeliveryStatus::Dead,
-        AuditSiemDeliveryStatus::SkippedNoEvents | AuditSiemDeliveryStatus::SkippedDryRun => {
-            SiemDeliveryStatus::Pending
-        }
-    };
+    let (status, http_status, retry) =
+        classify_siem_response(response, config.retry_policy, config.completed_attempts);
+    let queue_status = siem_queue_status(&status);
     let next_retry_at = retry
         .delay_ms
         .map(|delay_ms| config.now_epoch.saturating_add(delay_ms.div_ceil(1_000)));
@@ -698,6 +633,83 @@ where
     })
 }
 
+fn skipped_siem_delivery_report(config: AuditSiemDeliveryConfig) -> AuditSiemDeliveryReport {
+    AuditSiemDeliveryReport {
+        status: AuditSiemDeliveryStatus::SkippedNoEvents,
+        delivery_id: None,
+        realm_id: config.realm_id,
+        event_count: 0,
+        endpoint_url: config.endpoint_url,
+        http_status: None,
+        retry: AuditSiemRetryDecision {
+            retry: false,
+            attempt: config.completed_attempts + 1,
+            delay_ms: None,
+            first_error: None,
+        },
+        audit_event_id: None,
+    }
+}
+
+fn classify_siem_response(
+    response: Result<AuditSiemHttpResponse, String>,
+    retry_policy: AuditSiemRetryPolicy,
+    completed_attempts: u32,
+) -> (AuditSiemDeliveryStatus, Option<u16>, AuditSiemRetryDecision) {
+    match response {
+        Ok(response) if !response.sent => (
+            AuditSiemDeliveryStatus::SkippedDryRun,
+            None,
+            AuditSiemRetryDecision {
+                retry: false,
+                attempt: completed_attempts,
+                delay_ms: None,
+                first_error: None,
+            },
+        ),
+        Ok(response) if (200..300).contains(&response.status) => (
+            AuditSiemDeliveryStatus::Delivered,
+            Some(response.status),
+            AuditSiemRetryDecision {
+                retry: false,
+                attempt: completed_attempts + 1,
+                delay_ms: None,
+                first_error: None,
+            },
+        ),
+        Ok(response) => {
+            let retry = plan_siem_retry(retry_policy, completed_attempts, response.status);
+            let status = if retry.retry {
+                AuditSiemDeliveryStatus::FailedRetryable
+            } else {
+                AuditSiemDeliveryStatus::FailedPermanent
+            };
+            (status, Some(response.status), retry)
+        }
+        Err(e) => {
+            let mut retry = plan_siem_retry(retry_policy, completed_attempts, 503);
+            retry.first_error = Some(e);
+            let status = if retry.retry {
+                AuditSiemDeliveryStatus::FailedRetryable
+            } else {
+                AuditSiemDeliveryStatus::FailedPermanent
+            };
+            (status, None, retry)
+        }
+    }
+}
+
+fn siem_queue_status(status: &AuditSiemDeliveryStatus) -> SiemDeliveryStatus {
+    match status {
+        AuditSiemDeliveryStatus::Delivered => SiemDeliveryStatus::Delivered,
+        AuditSiemDeliveryStatus::FailedRetryable => SiemDeliveryStatus::Pending,
+        AuditSiemDeliveryStatus::FailedPermanent => SiemDeliveryStatus::Dead,
+        AuditSiemDeliveryStatus::SkippedNoEvents | AuditSiemDeliveryStatus::SkippedDryRun => {
+            SiemDeliveryStatus::Pending
+        }
+    }
+}
+
 pub async fn run_audit_siem_redrive_job<R, T>(
     repo: &R,
     transport: &T,
@@ -739,55 +751,9 @@ where
             body,
         })
         .await;
-    let (status, http_status, retry) = match response {
-        Ok(response) if !response.sent => (
-            AuditSiemDeliveryStatus::SkippedDryRun,
-            None,
-            AuditSiemRetryDecision {
-                retry: false,
-                attempt: delivery.attempts,
-                delay_ms: None,
-                first_error: None,
-            },
-        ),
-        Ok(response) if (200..300).contains(&response.status) => (
-            AuditSiemDeliveryStatus::Delivered,
-            Some(response.status),
-            AuditSiemRetryDecision {
-                retry: false,
-                attempt: delivery.attempts + 1,
-                delay_ms: None,
-                first_error: None,
-            },
-        ),
-        Ok(response) => {
-            let retry = plan_siem_retry(config.retry_policy, delivery.attempts, response.status);
-            let status = if retry.retry {
-                AuditSiemDeliveryStatus::FailedRetryable
-            } else {
-                AuditSiemDeliveryStatus::FailedPermanent
-            };
-            (status, Some(response.status), retry)
-        }
-        Err(e) => {
-            let mut retry = plan_siem_retry(config.retry_policy, delivery.attempts, 503);
-            retry.first_error = Some(e);
-            let status = if retry.retry {
-                AuditSiemDeliveryStatus::FailedRetryable
-            } else {
-                AuditSiemDeliveryStatus::FailedPermanent
-            };
-            (status, None, retry)
-        }
-    };
-    let queue_status = match status {
-        AuditSiemDeliveryStatus::Delivered => SiemDeliveryStatus::Delivered,
-        AuditSiemDeliveryStatus::FailedRetryable => SiemDeliveryStatus::Pending,
-        AuditSiemDeliveryStatus::FailedPermanent => SiemDeliveryStatus::Dead,
-        AuditSiemDeliveryStatus::SkippedNoEvents | AuditSiemDeliveryStatus::SkippedDryRun => {
-            SiemDeliveryStatus::Pending
-        }
-    };
+    let (status, http_status, retry) =
+        classify_siem_response(response, config.retry_policy, delivery.attempts);
+    let queue_status = siem_queue_status(&status);
     let next_retry_at = retry
         .delay_ms
         .map(|delay_ms| config.now_epoch.saturating_add(delay_ms.div_ceil(1_000)));

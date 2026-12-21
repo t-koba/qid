@@ -12,10 +12,6 @@ pub struct SignatureScheme(pub u16);
 impl SignatureScheme {
     pub const RSA_PSS_RSAE_SHA256: Self = Self(0x0804);
     pub const ECDSA_SECP256R1_SHA256: Self = Self(0x0403);
-    pub const ECDSA_SECP384R1_SHA384: Self = Self(0x0503);
-    pub const ECDSA_SECP521R1_SHA512: Self = Self(0x0603);
-    pub const ED25519: Self = Self(0x0807);
-    pub const ED448: Self = Self(0x0808);
 }
 
 /// Which side produced a CertificateVerify message.

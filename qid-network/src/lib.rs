@@ -244,11 +244,8 @@ fn radius_message_authenticator(
 /// RADIUS attribute numbers used by qid-network.
 pub mod attrs {
     pub const USER_NAME: u8 = 1;
-    pub const USER_PASSWORD: u8 = 2;
-    pub const CHAP_PASSWORD: u8 = 3;
     pub const NAS_IP_ADDRESS: u8 = 4;
     pub const NAS_PORT: u8 = 5;
-    pub const SERVICE_TYPE: u8 = 6;
     pub const REPLY_MESSAGE: u8 = 18;
     pub const STATE: u8 = 24;
     pub const PROXY_STATE: u8 = 33;
@@ -416,12 +413,8 @@ pub fn parse_nai(input: &str) -> Nai<'_> {
 pub mod radius_attrs {
     // RFC 2865 (base attributes)
     pub const USER_NAME: u8 = 1;
-    pub const USER_PASSWORD: u8 = 2;
-    pub const CHAP_PASSWORD: u8 = 3;
     pub const NAS_IP_ADDRESS: u8 = 4;
     pub const NAS_PORT: u8 = 5;
-    pub const SERVICE_TYPE: u8 = 6;
-    pub const FRAMED_PROTOCOL: u8 = 7;
     pub const NAS_PORT_TYPE: u8 = 61;
     pub const TUNNEL_TYPE: u8 = 64;
     pub const TUNNEL_MEDIUM_TYPE: u8 = 65;
@@ -429,12 +422,6 @@ pub mod radius_attrs {
     pub const MESSAGE_AUTHENTICATOR: u8 = 80;
 
     // RFC 8044 (extended attributes for network-AAA)
-    pub const OPERATOR_NAME: u8 = 126;
-    pub const LOCATION_DATA: u8 = 128;
-    pub const LOCATION_CAPABLE: u8 = 131;
-    pub const NAS_ACCESS_GROUP: u8 = 135;
-    pub const OPERATOR_ID: u8 = 137;
-    pub const OPERATOR_REALM: u8 = 138;
 
     // RFC 2866 (accounting)
     pub const FRAMED_IP_ADDRESS: u8 = 8;

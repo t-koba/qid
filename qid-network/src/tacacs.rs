@@ -4,32 +4,18 @@ use md5::{Digest, Md5};
 use qid_core::error::{QidError, QidResult};
 
 /// Authentication types (`authen_type` in the START body, §4.5.1).
-pub const AUTHEN_TYPE_NOT_SET: u8 = 0x00;
 pub const AUTHEN_TYPE_ASCII: u8 = 0x01;
 pub const AUTHEN_TYPE_PAP: u8 = 0x02;
 pub const AUTHEN_TYPE_CHAP: u8 = 0x03;
-pub const AUTHEN_TYPE_ARAP: u8 = 0x04;
-pub const AUTHEN_TYPE_MSCHAP: u8 = 0x05;
-pub const AUTHEN_TYPE_MSCHAPV2: u8 = 0x06;
 
 /// Authentication actions (`action` in the START body, §4.5.1).
 pub const AUTHEN_ACTION_LOGIN: u8 = 0x01;
 pub const AUTHEN_ACTION_CHPASS: u8 = 0x02;
-pub const AUTHEN_ACTION_SENDPASS: u8 = 0x03;
-pub const AUTHEN_ACTION_SENDAUTH: u8 = 0x04;
 
 /// Authentication services (`authen_service` in the AUTHORIZATION and
 /// ACCOUNTING request bodies, §§4.5.3, 4.6.1).
-pub const AUTHEN_SVC_NONE: u8 = 0x00;
 pub const AUTHEN_SVC_LOGIN: u8 = 0x01;
-pub const AUTHEN_SVC_ENABLE: u8 = 0x02;
 pub const AUTHEN_SVC_PPP: u8 = 0x03;
-pub const AUTHEN_SVC_ARAP: u8 = 0x04;
-pub const AUTHEN_SVC_PT: u8 = 0x05;
-pub const AUTHEN_SVC_RCMD: u8 = 0x06;
-pub const AUTHEN_SVC_X25: u8 = 0x07;
-pub const AUTHEN_SVC_NASI: u8 = 0x08;
-pub const AUTHEN_SVC_FWPROXY: u8 = 0x09;
 
 /// Authentication reply statuses (`status` in the REPLY body, §4.5.4).
 pub const AUTHEN_STATUS_PASS: u8 = 0x01;
@@ -37,9 +23,6 @@ pub const AUTHEN_STATUS_FAIL: u8 = 0x02;
 pub const AUTHEN_STATUS_GETDATA: u8 = 0x03;
 pub const AUTHEN_STATUS_GETUSER: u8 = 0x04;
 pub const AUTHEN_STATUS_GETPASS: u8 = 0x05;
-pub const AUTHEN_STATUS_RESTART: u8 = 0x06;
-pub const AUTHEN_STATUS_ERROR: u8 = 0x07;
-pub const AUTHEN_STATUS_FOLLOW: u8 = 0x21;
 
 /// Authentication reply flags (`flags` in the REPLY body, §4.5.4).
 pub const AUTHEN_FLAG_NOECHO: u8 = 0x01;
@@ -48,41 +31,23 @@ pub const AUTHEN_FLAG_NOECHO: u8 = 0x01;
 pub const CONTINUE_FLAG_ABORT: u8 = 0x01;
 
 /// Authorization methods (`authen_method` in the REQUEST body, §4.5.3).
-pub const AUTHOR_METH_NOT_SET: u8 = 0x00;
-pub const AUTHOR_METH_NONE: u8 = 0x01;
-pub const AUTHOR_METH_KRB5: u8 = 0x02;
-pub const AUTHOR_METH_LINE: u8 = 0x03;
-pub const AUTHOR_METH_ENABLE: u8 = 0x04;
-pub const AUTHOR_METH_LOCAL: u8 = 0x05;
 pub const AUTHOR_METH_TACACSPLUS: u8 = 0x06;
-pub const AUTHOR_METH_GUEST: u8 = 0x08;
-pub const AUTHOR_METH_RADIUS: u8 = 0x10;
-pub const AUTHOR_METH_KRB4: u8 = 0x11;
-pub const AUTHOR_METH_RCMD: u8 = 0x20;
 
 /// Authorization response statuses (`status` in the RESPONSE body, §4.5.5).
 pub const AUTHOR_STATUS_PASS_ADD: u8 = 0x01;
 pub const AUTHOR_STATUS_PASS_REPL: u8 = 0x02;
 pub const AUTHOR_STATUS_FAIL: u8 = 0x10;
-pub const AUTHOR_STATUS_ERROR: u8 = 0x11;
-pub const AUTHOR_STATUS_FOLLOW: u8 = 0x21;
 
 /// Accounting flags (`flags` in the REQUEST body, §4.6.1).
-pub const ACCT_FLAG_MORE: u8 = 0x01;
 pub const ACCT_FLAG_START: u8 = 0x02;
-pub const ACCT_FLAG_STOP: u8 = 0x04;
-pub const ACCT_FLAG_WATCHDOG: u8 = 0x08;
 
 /// Accounting reply statuses (`status` in the REPLY body, §7.2).
 pub const ACCT_STATUS_SUCCESS: u8 = 0x01;
 pub const ACCT_STATUS_ERROR: u8 = 0x02;
-pub const ACCT_STATUS_FOLLOW: u8 = 0x21;
 
 /// Privilege levels shared by the request bodies.
-pub const PRIV_LVL_MIN: u8 = 0x00;
 pub const PRIV_LVL_USER: u8 = 0x01;
 pub const PRIV_LVL_ROOT: u8 = 0x0f;
-pub const PRIV_LVL_MAX: u8 = 0x0f;
 
 /// Header flags (see [`crate::TacacsHeader::flags`]).
 pub const FLAG_UNENCRYPTED: u8 = 0x01;

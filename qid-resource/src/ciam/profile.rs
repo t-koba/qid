@@ -90,12 +90,6 @@ pub struct ProgressiveProfileSubmitResponse {
     pub plan: ProgressiveProfilePlan,
 }
 
-#[derive(Debug, Serialize)]
-pub struct PasswordlessCampaignStats {
-    pub total_migrated: usize,
-    pub migrated_user_ids: Vec<String>,
-}
-
 // The byte length makes the realm/user boundary unambiguous, even with delimiters
 // or non-ASCII characters in either component.
 fn progressive_profile_id(realm: &str, user: &str) -> String {

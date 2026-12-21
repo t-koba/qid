@@ -1,10 +1,12 @@
 use super::*;
+use crate::verification::{ASSERTION_NS, attribute, children_named};
 use aes_gcm::{
     Aes256Gcm, KeyInit, Nonce,
     aead::{Aead, Payload},
 };
 use rand::RngCore;
 use sha2::{Digest, Sha256};
+use uppsala::{Document, NodeId};
 
 fn session_index_cipher(private_key_pem: &[u8]) -> Aes256Gcm {
     let mut hash = Sha256::new();
@@ -283,6 +285,49 @@ pub fn validate_saml_bearer_assertion(
             message: "SAML bearer Assertion has no configured signing certificate trust".into(),
         });
     }
+    let verified = verify_bearer_assertion_signature(xml, trusted_signing_certificates)?;
+    let doc = verified.document();
+    let assertion = verified.target();
+    if doc.document_element() != Some(assertion) {
+        return Err(QidError::BadRequest {
+            message: "SAML bearer grant requires a bare Assertion, not a Response".into(),
+        });
+    }
+    let assertion_id = attribute(doc, assertion, "ID")
+        .ok_or_else(|| QidError::BadRequest {
+            message: "verified SAML ID is missing".into(),
+        })?
+        .to_string();
+    let issuer = assertion_text(doc, assertion_child(doc, assertion, "Issuer")?);
+    if issuer.is_empty() {
+        return Err(QidError::BadRequest {
+            message: "SAML bearer Assertion Issuer must not be empty".into(),
+        });
+    }
+    let (subject_node, name_id) = bearer_subject(doc, assertion)?;
+    let conditions_node = bearer_conditions(doc, assertion, expected_audiences)?;
+    let data = bearer_confirmation(doc, subject_node, expected_recipient)?;
+    let expires_at = bearer_validity(doc, data, conditions_node, now_epoch, clock_skew_seconds)?;
+    let auth_time = children_named(doc, assertion, ASSERTION_NS, "AuthnStatement")
+        .first()
+        .copied()
+        .map(|node| assertion_epoch(doc, node, "AuthnInstant"))
+        .transpose()?
+        .flatten();
+    Ok(SamlBearerAssertion {
+        assertion_id,
+        issuer,
+        name_id,
+        audience: expected_recipient.to_string(),
+        expires_at,
+        auth_time,
+    })
+}
+
+fn verify_bearer_assertion_signature<'a>(
+    xml: &'a str,
+    trusted_signing_certificates: &[String],
+) -> QidResult<crate::verification::VerifiedSamlDocument<'a>> {
     let profile = inspect_xml_signature_profile(xml, "Assertion")?;
     let algorithm = profile
         .signature_method
@@ -320,43 +365,41 @@ pub fn validate_saml_bearer_assertion(
             Err(error) => last_error = Some(error),
         }
     }
-    let verified = verified.ok_or_else(|| {
+    verified.ok_or_else(|| {
         last_error.unwrap_or_else(|| QidError::Unauthorized {
             message: "SAML XML signature verification failed".into(),
         })
-    })?;
-    use crate::verification::{ASSERTION_NS, attribute, children_named};
-    let doc = verified.document();
-    let assertion = verified.target();
-    if doc.document_element() != Some(assertion) {
+    })
+}
+
+fn assertion_child(doc: &Document<'_>, parent: NodeId, name: &str) -> QidResult<NodeId> {
+    let children = children_named(doc, parent, ASSERTION_NS, name);
+    if children.len() != 1 {
         return Err(QidError::BadRequest {
-            message: "SAML bearer grant requires a bare Assertion, not a Response".into(),
+            message: format!("SAML bearer Assertion requires exactly one {name}"),
         });
     }
-    let required_child = |parent, name: &str| {
-        let children = children_named(doc, parent, ASSERTION_NS, name);
-        if children.len() != 1 {
-            return Err(QidError::BadRequest {
-                message: format!("SAML bearer Assertion requires exactly one {name}"),
-            });
-        }
-        Ok(children[0])
-    };
-    let text = |node| doc.text_content_deep(node).trim().to_string();
-    let assertion_id = attribute(doc, assertion, "ID")
-        .ok_or_else(|| QidError::BadRequest {
-            message: "verified SAML ID is missing".into(),
-        })?
-        .to_string();
-    let issuer = text(required_child(assertion, "Issuer")?);
-    if issuer.is_empty() {
-        return Err(QidError::BadRequest {
-            message: "SAML bearer Assertion Issuer must not be empty".into(),
-        });
-    }
-    let subject_node = required_child(assertion, "Subject")?;
-    let name_id_node = required_child(subject_node, "NameID")?;
-    let name_id_value = text(name_id_node);
+    Ok(children[0])
+}
+
+fn assertion_text(doc: &Document<'_>, node: NodeId) -> String {
+    doc.text_content_deep(node).trim().to_string()
+}
+
+fn assertion_epoch(doc: &Document<'_>, node: NodeId, name: &str) -> QidResult<Option<u64>> {
+    attribute(doc, node, name)
+        .map(|s| {
+            s.parse::<u64>().map_err(|_| QidError::BadRequest {
+                message: format!("SAML {name} must be epoch seconds"),
+            })
+        })
+        .transpose()
+}
+
+fn bearer_subject(doc: &Document<'_>, assertion: NodeId) -> QidResult<(NodeId, SamlNameId)> {
+    let subject_node = assertion_child(doc, assertion, "Subject")?;
+    let name_id_node = assertion_child(doc, subject_node, "NameID")?;
+    let name_id_value = assertion_text(doc, name_id_node);
     if name_id_value.is_empty() {
         return Err(QidError::BadRequest {
             message: "SAML bearer Assertion NameID must not be empty".into(),
@@ -369,6 +412,14 @@ pub fn validate_saml_bearer_assertion(
         sp_name_qualifier: attribute(doc, name_id_node, "SPNameQualifier").map(ToOwned::to_owned),
         sp_provided_id: attribute(doc, name_id_node, "SPProvidedID").map(ToOwned::to_owned),
     };
+    Ok((subject_node, name_id))
+}
+
+fn bearer_conditions(
+    doc: &Document<'_>,
+    assertion: NodeId,
+    expected_audiences: &[&str],
+) -> QidResult<NodeId> {
     let conditions = children_named(doc, assertion, ASSERTION_NS, "Conditions");
     if conditions.len() != 1 {
         return Err(QidError::BadRequest {
@@ -405,19 +456,27 @@ pub fn validate_saml_bearer_assertion(
             || !audiences.iter().any(|audience| {
                 expected_audiences
                     .iter()
-                    .any(|expected| text(*audience) == *expected)
+                    .any(|expected| assertion_text(doc, *audience) == *expected)
             })
         {
             return Err(audience_mismatch());
         }
     }
-    let confirmation = required_child(subject_node, "SubjectConfirmation")?;
+    Ok(conditions_node)
+}
+
+fn bearer_confirmation(
+    doc: &Document<'_>,
+    subject_node: NodeId,
+    expected_recipient: &str,
+) -> QidResult<NodeId> {
+    let confirmation = assertion_child(doc, subject_node, "SubjectConfirmation")?;
     if attribute(doc, confirmation, "Method") != Some(BEARER_CONFIRMATION_METHOD) {
         return Err(QidError::BadRequest {
             message: "SAML bearer Assertion SubjectConfirmation Method must be bearer".into(),
         });
     }
-    let data = required_child(confirmation, "SubjectConfirmationData")?;
+    let data = assertion_child(doc, confirmation, "SubjectConfirmationData")?;
     if attribute(doc, data, "NotBefore").is_some() {
         return Err(QidError::BadRequest {
             message: "SAML bearer Assertion SubjectConfirmationData NotBefore is unsupported"
@@ -429,53 +488,43 @@ pub fn validate_saml_bearer_assertion(
             message: "SAML bearer Assertion recipient does not match token endpoint".into(),
         });
     }
+    Ok(data)
+}
+
+fn bearer_validity(
+    doc: &Document<'_>,
+    data: NodeId,
+    conditions_node: NodeId,
+    now_epoch: u64,
+    clock_skew_seconds: u64,
+) -> QidResult<u64> {
     // Retain the existing epoch-seconds Conditions subset; no date/time or
     // additional condition interpretation is introduced by the verifier swap.
-    let epoch = |node, name: &str| -> QidResult<Option<u64>> {
-        attribute(doc, node, name)
-            .map(|s| {
-                s.parse::<u64>().map_err(|_| QidError::BadRequest {
-                    message: format!("SAML {name} must be epoch seconds"),
-                })
-            })
-            .transpose()
-    };
-    let expires_at = epoch(data, "NotOnOrAfter")?.ok_or_else(|| QidError::BadRequest {
-        message: "SAML bearer Assertion SubjectConfirmationData NotOnOrAfter is required".into(),
-    })?;
+    let expires_at =
+        assertion_epoch(doc, data, "NotOnOrAfter")?.ok_or_else(|| QidError::BadRequest {
+            message: "SAML bearer Assertion SubjectConfirmationData NotOnOrAfter is required"
+                .into(),
+        })?;
     if expires_at <= now_epoch.saturating_sub(clock_skew_seconds) {
         return Err(QidError::BadRequest {
             message: "SAML bearer Assertion has expired".into(),
         });
     }
-    if let Some(not_before) = epoch(conditions_node, "NotBefore")?
+    if let Some(not_before) = assertion_epoch(doc, conditions_node, "NotBefore")?
         && not_before > now_epoch.saturating_add(clock_skew_seconds)
     {
         return Err(QidError::BadRequest {
             message: "SAML bearer Assertion is not yet valid".into(),
         });
     }
-    if let Some(expiry) = epoch(conditions_node, "NotOnOrAfter")?
+    if let Some(expiry) = assertion_epoch(doc, conditions_node, "NotOnOrAfter")?
         && expiry <= now_epoch.saturating_sub(clock_skew_seconds)
     {
         return Err(QidError::BadRequest {
             message: "SAML bearer Assertion conditions have expired".into(),
         });
     }
-    let auth_time = children_named(doc, assertion, ASSERTION_NS, "AuthnStatement")
-        .first()
-        .copied()
-        .map(|node| epoch(node, "AuthnInstant"))
-        .transpose()?
-        .flatten();
-    Ok(SamlBearerAssertion {
-        assertion_id,
-        issuer,
-        name_id,
-        audience: expected_recipient.to_string(),
-        expires_at,
-        auth_time,
-    })
+    Ok(expires_at)
 }
 
 pub fn select_name_id_format(sp: &SamlServiceProviderMetadata, preferred: Option<&str>) -> String {

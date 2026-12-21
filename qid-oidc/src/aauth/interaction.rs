@@ -497,23 +497,17 @@ fn consent_audit_event(
         PersonTokenConsentDecision::Approve => "aauth.person_token_consent.granted",
         PersonTokenConsentDecision::Deny => "aauth.person_token_consent.denied",
     };
-    qid_core::models::AuditEvent {
-        id: ulid::Ulid::new().to_string(),
-        realm_id: Some(realm.id.clone()),
-        actor: session.user_id.clone(),
-        action: action.to_owned(),
-        target_type: "user".to_owned(),
-        target_id: session.user_id.clone(),
-        reason: String::new(),
-        metadata_json: serde_json::json!({
+    person_token_audit_event(
+        realm,
+        session,
+        action,
+        serde_json::json!({
             "agent_id": interaction.agent_id,
             "resource": interaction.resource,
             "interaction_id": interaction.id,
         }),
-        created_at: now,
-        previous_hash: None,
-        event_hash: None,
-    }
+        now,
+    )
 }
 
 fn decide_success(
@@ -1424,56 +1418,27 @@ where
     };
     let now = qid_core::util::now_seconds();
     let invalid = |detail: &str| problem(StatusCode::BAD_REQUEST, "invalid_request", Some(detail));
-    let value: serde_json::Value = match serde_json::from_slice(&body) {
-        Ok(value) => value,
-        Err(_) => return invalid("invalid JSON body"),
+    let (agent_id, agent_key_thumbprint, resource) = match parse_consent_revocation(&body) {
+        Ok(parsed) => parsed,
+        Err(detail) => return invalid(detail),
     };
-    let Some(object) = value.as_object() else {
-        return invalid("body must be a JSON object");
-    };
-    let Some(agent_id) = object
-        .get("agent_id")
-        .and_then(|value| value.as_str())
-        .filter(|value| !value.is_empty())
-    else {
-        return invalid("agent_id is required");
-    };
-    let Some(agent_key_thumbprint) = object
-        .get("agent_key_thumbprint")
-        .and_then(|value| value.as_str())
-        .filter(|value| !value.is_empty())
-    else {
-        return invalid("agent_key_thumbprint is required");
-    };
-    let Some(resource_raw) = object.get("resource").and_then(|value| value.as_str()) else {
-        return invalid("resource is required");
-    };
-    let Some(resource) = normalize_person_server_origin(resource_raw) else {
-        return invalid("invalid resource origin");
-    };
-    let audit = qid_core::models::AuditEvent {
-        id: ulid::Ulid::new().to_string(),
-        realm_id: Some(realm.id.clone()),
-        actor: session.user_id.clone(),
-        action: "aauth.person_token_consent.revoked".to_owned(),
-        target_type: "user".to_owned(),
-        target_id: session.user_id.clone(),
-        reason: String::new(),
-        metadata_json: serde_json::json!({
+    let audit = person_token_audit_event(
+        &realm,
+        &session,
+        "aauth.person_token_consent.revoked",
+        serde_json::json!({
             "agent_id": agent_id,
             "resource": resource,
         }),
-        created_at: now,
-        previous_hash: None,
-        event_hash: None,
-    };
+        now,
+    );
     match state
         .repo
         .revoke_aauth_person_token_consent_grant(
             &realm_id,
             &issuer,
-            agent_id,
-            agent_key_thumbprint,
+            &agent_id,
+            &agent_key_thumbprint,
             &session.user_id,
             &resource,
             now,
@@ -1493,5 +1458,59 @@ where
             })),
         )
             .into_response(),
+    }
+}
+
+fn parse_consent_revocation(body: &[u8]) -> Result<(String, String, String), &'static str> {
+    let value: serde_json::Value = serde_json::from_slice(body).map_err(|_| "invalid JSON body")?;
+    let Some(object) = value.as_object() else {
+        return Err("body must be a JSON object");
+    };
+    let Some(agent_id) = object
+        .get("agent_id")
+        .and_then(|value| value.as_str())
+        .filter(|value| !value.is_empty())
+    else {
+        return Err("agent_id is required");
+    };
+    let Some(agent_key_thumbprint) = object
+        .get("agent_key_thumbprint")
+        .and_then(|value| value.as_str())
+        .filter(|value| !value.is_empty())
+    else {
+        return Err("agent_key_thumbprint is required");
+    };
+    let Some(resource_raw) = object.get("resource").and_then(|value| value.as_str()) else {
+        return Err("resource is required");
+    };
+    let Some(resource) = normalize_person_server_origin(resource_raw) else {
+        return Err("invalid resource origin");
+    };
+    Ok((
+        agent_id.to_owned(),
+        agent_key_thumbprint.to_owned(),
+        resource,
+    ))
+}
+
+fn person_token_audit_event(
+    realm: &qid_core::config::RealmConfig,
+    session: &qid_core::models::Session,
+    action: &str,
+    metadata_json: serde_json::Value,
+    now: u64,
+) -> qid_core::models::AuditEvent {
+    qid_core::models::AuditEvent {
+        id: ulid::Ulid::new().to_string(),
+        realm_id: Some(realm.id.clone()),
+        actor: session.user_id.clone(),
+        action: action.to_owned(),
+        target_type: "user".to_owned(),
+        target_id: session.user_id.clone(),
+        reason: String::new(),
+        metadata_json,
+        created_at: now,
+        previous_hash: None,
+        event_hash: None,
     }
 }

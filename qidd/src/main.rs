@@ -8,7 +8,7 @@ use qid_crypto::jwk::generate_es256;
 #[cfg(test)]
 use qid_crypto::serialize_encrypted_key;
 use qid_crypto::{KeyProtector, PassphraseProtector, parse_encrypted_key};
-use qid_diagnostics::{CheckItem, CheckStatus, build_check_report, check_storage_saas_with_repo};
+use qid_diagnostics::{CheckItem, CheckStatus, build_check_report};
 use qid_policy::NativePolicyEngine;
 use qid_proxy::{issue_assertion, pep_decision_routes};
 use qid_storage::AnyRepository;
@@ -34,9 +34,11 @@ mod radius_eap_tls_policy;
 mod scim_auth;
 mod shared_cache;
 mod signing_material;
+mod startup;
 mod tacacs;
 mod tls;
 mod workload_ca;
+#[cfg(test)]
 use configured_state::seed_configured_realms_and_clients;
 #[cfg(test)]
 use http_middleware::with_http_middleware;
@@ -54,15 +56,15 @@ use qid_oauth::routes as oauth_routes;
 use quic_listener::start_quic_listener;
 #[cfg(test)]
 use scim_auth::{ScimScopeDenial, scim_scope_denial};
-use shared_cache::{
-    build_shared_cache, file_flush_mode, warn_when_file_storage_uses_distributed_cache,
-};
+#[cfg(test)]
+use signing_material::initialize_signing_material;
 #[cfg(test)]
 use signing_material::key_protector_from_config;
 use signing_material::{
-    backup_key_path, encrypted_key_path, initialize_signing_material,
-    load_or_generate_local_keyring, safe_keyring_file_component, signing_key_paths,
+    backup_key_path, encrypted_key_path, load_or_generate_local_keyring,
+    safe_keyring_file_component, signing_key_paths,
 };
+use startup::{build_shared_state, initialize_signing_keys, initialize_storage, listen_address};
 #[cfg(test)]
 use tokio::sync::oneshot;
 #[cfg(test)]
@@ -226,83 +228,6 @@ fn start_metrics_exporter(config: &QidConfig) {
     if let Err(e) = qid_observability::metrics::init_metrics(&config.observability.metrics.listen) {
         tracing::warn!(error = %e, "failed to start metrics exporter");
     }
-}
-
-async fn initialize_storage(
-    config: &QidConfig,
-    primary_config_path: &Path,
-) -> anyhow::Result<Arc<AnyRepository>> {
-    let storage_url = config
-        .storage
-        .primary
-        .resolve_url_or("sqlite:qid.db")
-        .context("failed to resolve storage URL")?;
-    warn_when_file_storage_uses_distributed_cache(config, &storage_url);
-    let repo = Arc::new(
-        AnyRepository::connect_with_file_flush_mode(&storage_url, file_flush_mode(config)?)
-            .await
-            .context("failed to connect to storage")?,
-    );
-    seed_configured_realms_and_clients(&repo, config, primary_config_path)
-        .await
-        .context("failed to seed configured realms and clients")?;
-    let storage_diagnostics = match check_storage_saas_with_repo(config, repo.as_ref()).await {
-        Ok(checks) => checks,
-        Err(message) => vec![CheckItem {
-            name: "storage.saas".to_string(),
-            status: CheckStatus::Error,
-            message,
-        }],
-    };
-    log_and_reject_diagnostic_checks(&storage_diagnostics, "storage")?;
-    Ok(repo)
-}
-
-fn initialize_signing_keys(
-    config: &QidConfig,
-    primary_config_path: &Path,
-) -> anyhow::Result<signing_material::SigningMaterial> {
-    let state_dir = state_dir(primary_config_path);
-    initialize_signing_material(config, &state_dir).context("failed to initialize signing key")
-}
-
-fn build_shared_state(
-    config: &QidConfig,
-    repo: Arc<AnyRepository>,
-    signing_material: signing_material::SigningMaterial,
-    password_contexts: BTreeMap<String, Arc<dyn qid_core::state::PasswordCredentials>>,
-) -> anyhow::Result<AppState> {
-    let mut shared_state = SharedState::new_with_pep_assertion_signers(
-        config.clone(),
-        repo,
-        signing_material.signer.clone(),
-        signing_material.pep_assertion_signers,
-        signing_material.jwks,
-    )?;
-    shared_state.vc_issuer_signers = signing_material.vc_issuer_signers;
-    shared_state.vc_verifier_signers = signing_material.vc_verifier_signers;
-    shared_state.password_credentials = password_contexts;
-    shared_state = shared_state.with_shared_cache(
-        build_shared_cache(config).context("failed to initialize shared cache")?,
-    );
-    shared_state.workload_cas = signing_material.workload_cas;
-    if let Some(transport) =
-        compose_notification_transport(config).context("invalid server.notification")?
-    {
-        shared_state = shared_state.with_notification_transport(transport);
-    }
-    Ok(Arc::new(shared_state))
-}
-
-fn listen_address(state: &AppState) -> anyhow::Result<std::net::SocketAddr> {
-    let addr = state
-        .plan
-        .listen
-        .parse()
-        .map_err(|e| qid_core::error::QidError::Config {
-            message: format!("invalid listen address {}: {e}", state.plan.listen),
-        })?;
-    Ok(addr)
 }
 
 /// Stop background workers, join network-AAA tasks, then drop the application

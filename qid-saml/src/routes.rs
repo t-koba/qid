@@ -1104,102 +1104,193 @@ async fn slo_initiate<R: Repository>(
     headers: HeaderMap,
     Query(query): Query<SloInitiateQuery>,
 ) -> Response {
+    let realm_config = match slo_realm_config(&state, &realm) {
+        Ok(realm_config) => realm_config,
+        Err(response) => return response,
+    };
+    if let Err(response) = require_saml_enabled(realm_config) {
+        return response;
+    }
+    let runtime_realm = match slo_runtime_realm(&state, &realm) {
+        Ok(runtime_realm) => runtime_realm,
+        Err(response) => return response,
+    };
+    let session_id = match slo_session_cookie_id(&headers, runtime_realm) {
+        Ok(session_id) => session_id,
+        Err(response) => return response,
+    };
+    if let Err(response) =
+        validate_slo_redirect_uri(state.repo.as_ref(), &realm, query.redirect_uri.as_deref()).await
+    {
+        return response;
+    }
+    let session = match slo_session(state.repo.as_ref(), &session_id, &realm).await {
+        Ok(session) => session,
+        Err(response) => return response,
+    };
+    if let Err(response) = revoke_slo_session(state.repo.as_ref(), &session.id, &realm).await {
+        return response;
+    }
+    if let Some(response) = slo_requested_redirect(query.redirect_uri.as_deref()) {
+        return response;
+    }
+    if let Some(response) = slo_sp_redirect(realm_config) {
+        return response;
+    }
+    slo_logged_out_response(session)
+}
+
+/// Finds the configured realm for a SAML SLO initiation, or the 404 response.
+#[allow(clippy::result_large_err)]
+fn slo_realm_config<'a, R: Repository>(
+    state: &'a SharedState<R>,
+    realm: &str,
+) -> Result<&'a RealmConfig, Response> {
     let Some(realm_config) = state.config.realms.iter().find(|r| r.id == realm) else {
-        return (StatusCode::NOT_FOUND, "realm not found").into_response();
+        return Err((StatusCode::NOT_FOUND, "realm not found").into_response());
     };
+    Ok(realm_config)
+}
+
+/// Rejects SLO initiation in a realm where SAML is disabled.
+#[allow(clippy::result_large_err)]
+fn require_saml_enabled(realm_config: &RealmConfig) -> Result<(), Response> {
     if !realm_config.protocols.saml.enabled {
-        return (StatusCode::NOT_FOUND, "saml disabled").into_response();
+        return Err((StatusCode::NOT_FOUND, "saml disabled").into_response());
     }
-    let Some(runtime_realm) = state.realm(&realm) else {
-        return (StatusCode::NOT_FOUND, "realm not found").into_response();
+    Ok(())
+}
+
+/// Resolves the runtime realm, or the 404 response.
+#[allow(clippy::result_large_err)]
+fn slo_runtime_realm<'a, R: Repository>(
+    state: &'a SharedState<R>,
+    realm: &str,
+) -> Result<&'a RuntimeRealm, Response> {
+    let Some(runtime_realm) = state.realm(realm) else {
+        return Err((StatusCode::NOT_FOUND, "realm not found").into_response());
     };
-    let session_id = match extract_cookie(&headers, &runtime_realm.browser_session.cookie_name) {
-        Some(cookie_session_id) => cookie_session_id,
-        None => {
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(serde_json::json!({
-                    "error": "saml_logout_required",
-                    "message": "SAML SLO initiation requires an authenticated browser session",
-                })),
-            )
-                .into_response();
-        }
-    };
-    if let Some(redirect_uri) = &query.redirect_uri {
-        match state.repo.list_clients(&realm.clone().into()).await {
-            Ok(clients)
-                if clients.iter().any(|client| {
-                    client
-                        .post_logout_redirect_uris
-                        .iter()
-                        .any(|registered| registered == redirect_uri)
-                }) => {}
-            Ok(_) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!({
-                        "error": "invalid_redirect_uri",
-                        "message": "post logout redirect_uri is not registered",
-                    })),
-                )
-                    .into_response();
-            }
-            Err(err) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({
-                        "error": "saml_client_lookup_failed",
-                        "message": err.to_string(),
-                    })),
-                )
-                    .into_response();
-            }
-        }
+    Ok(runtime_realm)
+}
+
+/// Reads the browser session cookie, or the 401 response when it is absent.
+#[allow(clippy::result_large_err)]
+fn slo_session_cookie_id(
+    headers: &HeaderMap,
+    runtime_realm: &RuntimeRealm,
+) -> Result<String, Response> {
+    match extract_cookie(headers, &runtime_realm.browser_session.cookie_name) {
+        Some(cookie_session_id) => Ok(cookie_session_id),
+        None => Err((
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({
+                "error": "saml_logout_required",
+                "message": "SAML SLO initiation requires an authenticated browser session",
+            })),
+        )
+            .into_response()),
     }
-    let session = match state.repo.get_session(&session_id).await {
+}
+
+/// Checks a requested post logout redirect_uri against the realm's registered clients.
+async fn validate_slo_redirect_uri<R: Repository>(
+    repo: &R,
+    realm: &str,
+    redirect_uri: Option<&str>,
+) -> Result<(), Response> {
+    let Some(redirect_uri) = redirect_uri else {
+        return Ok(());
+    };
+    match repo.list_clients(&realm.to_owned().into()).await {
+        Ok(clients)
+            if clients.iter().any(|client| {
+                client
+                    .post_logout_redirect_uris
+                    .iter()
+                    .any(|registered| registered == redirect_uri)
+            }) =>
+        {
+            Ok(())
+        }
+        Ok(_) => Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "invalid_redirect_uri",
+                "message": "post logout redirect_uri is not registered",
+            })),
+        )
+            .into_response()),
+        Err(err) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "error": "saml_client_lookup_failed",
+                "message": err.to_string(),
+            })),
+        )
+            .into_response()),
+    }
+}
+
+/// Loads an unrevoked, unexpired session belonging to the realm, or the 401/500 response.
+async fn slo_session<R: SessionRepository>(
+    repo: &R,
+    session_id: &str,
+    realm: &str,
+) -> Result<Session, Response> {
+    match repo.get_session(session_id).await {
         Ok(Some(session))
             if session.realm_id == realm
                 && !session.revoked
                 && session.idle_expires_at > qid_core::util::now_seconds()
                 && session.absolute_expires_at > qid_core::util::now_seconds() =>
         {
-            session
+            Ok(session)
         }
-        Ok(_) => {
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(serde_json::json!({
-                    "error": "saml_logout_required",
-                    "message": "session is invalid or expired",
-                })),
-            )
-                .into_response();
-        }
-        Err(err) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({
-                    "error": "saml_session_lookup_failed",
-                    "message": err.to_string(),
-                })),
-            )
-                .into_response();
-        }
-    };
-    if let Err(err) = revoke_logout_session(state.repo.as_ref(), &session.id, &realm).await {
-        return (
+        Ok(_) => Err((
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({
+                "error": "saml_logout_required",
+                "message": "session is invalid or expired",
+            })),
+        )
+            .into_response()),
+        Err(err) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "error": "saml_session_lookup_failed",
+                "message": err.to_string(),
+            })),
+        )
+            .into_response()),
+    }
+}
+
+/// Revokes the SLO session, or returns the 500 response on failure.
+async fn revoke_slo_session<R: SessionRepository>(
+    repo: &R,
+    session_id: &str,
+    realm: &str,
+) -> Result<(), Response> {
+    if let Err(err) = revoke_logout_session(repo, session_id, realm).await {
+        return Err((
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({
                 "error": "saml_logout_failed",
                 "message": err.to_string(),
             })),
         )
-            .into_response();
+            .into_response());
     }
-    if let Some(redirect_uri) = &query.redirect_uri {
-        return Redirect::to(redirect_uri).into_response();
-    }
+    Ok(())
+}
+
+/// Redirects to the caller's redirect_uri when one was supplied.
+fn slo_requested_redirect(redirect_uri: Option<&str>) -> Option<Response> {
+    redirect_uri.map(|redirect_uri| Redirect::to(redirect_uri).into_response())
+}
+
+/// Redirects to the first service provider SLO URL, when one is configured.
+fn slo_sp_redirect(realm_config: &RealmConfig) -> Option<Response> {
     let slo_sp = realm_config
         .protocols
         .saml
@@ -1209,8 +1300,13 @@ async fn slo_initiate<R: Repository>(
     if let Some(sp) = slo_sp
         && let Some(slo_url) = &sp.slo_url
     {
-        return Redirect::to(slo_url).into_response();
+        return Some(Redirect::to(slo_url).into_response());
     }
+    None
+}
+
+/// Reports the completed logout.
+fn slo_logged_out_response(session: Session) -> Response {
     Json(serde_json::json!({
         "result": "logged_out",
         "session_id": session.id,

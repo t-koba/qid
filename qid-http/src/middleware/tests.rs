@@ -1077,6 +1077,42 @@ fn http_signature_requires_a_freshness_bound() {
 }
 
 #[test]
+fn http_signature_expires_only_is_bounded_by_max_age() {
+    let body = b"{}";
+    let now = qid_core::util::now_seconds();
+    let verify = |expires: u64| {
+        let mut req = Request::builder()
+            .method("POST")
+            .uri("https://example.com/path")
+            .body(Body::from(body.to_vec()))
+            .unwrap();
+        sign_test_request_with(&mut req, body, &format!("expires={expires}"));
+        let input = req
+            .headers()
+            .get("signature-input")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let signature = req
+            .headers()
+            .get("signature")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        verify_http_message_signature(&req, &input, &signature, &hmac_only_config())
+    };
+    verify(now + 60).expect("an expires-only signature inside the age window must verify");
+    let error =
+        verify(now + 400).expect_err("an expires-only signature beyond max_age must fail closed");
+    assert!(
+        error.contains("outside the allowed window"),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
 fn http_signature_rejects_non_utf8_authority_host() {
     let req = axum::http::Request::builder()
         .method("GET")
@@ -1345,6 +1381,11 @@ fn signed_route_config() -> HttpMessageSignatureConfig {
 /// `content-digest` over the raw bytes plus an HMAC-SHA256 signature
 /// covering `@method`, `@path` and `content-digest`.
 fn sign_test_request(req: &mut Request, body: &[u8]) {
+    let timestamp = format!("created={}", qid_core::util::now_seconds());
+    sign_test_request_with(req, body, &timestamp);
+}
+
+fn sign_test_request_with(req: &mut Request, body: &[u8], timestamp: &str) {
     use hmac::{Hmac, Mac};
     use sha2::{Digest, Sha256};
 
@@ -1357,10 +1398,8 @@ fn sign_test_request(req: &mut Request, body: &[u8]) {
         "content-digest",
         HeaderValue::from_str(&content_digest).unwrap(),
     );
-    let created = qid_core::util::now_seconds();
-    let input = format!(
-        "sig1=(\"@method\" \"@path\" \"content-digest\");alg=\"hmac-sha256\";created={created}"
-    );
+    let input =
+        format!("sig1=(\"@method\" \"@path\" \"content-digest\");alg=\"hmac-sha256\";{timestamp}");
     let parsed = parse_signature_input(&input).unwrap();
     let base = build_signature_base(req, &parsed).unwrap();
     let mut mac = Hmac::<Sha256>::new_from_slice(&signing_secret()).unwrap();

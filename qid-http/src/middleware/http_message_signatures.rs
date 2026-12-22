@@ -243,21 +243,30 @@ pub(super) fn verify_http_message_signature(
             }
         }
     }
-    // Without a timestamp the configured age window cannot apply, so a
-    // captured signature would verify forever.
-    if parsed.created.is_none() && parsed.expires.is_none() {
-        return Err("HTTP message signature must carry created or expires".to_string());
+    let now = qid_core::util::now_seconds();
+    match (parsed.created, parsed.expires) {
+        // Without a timestamp the configured age window cannot apply, so a
+        // captured signature would verify forever.
+        (None, None) => {
+            return Err("HTTP message signature must carry created or expires".to_string());
+        }
+        (Some(created), _) => {
+            if created > now + 5 || now.saturating_sub(created) > config.max_age_seconds {
+                return Err("HTTP message signature is outside the allowed window".to_string());
+            }
+        }
+        // Without `created` the age window would be whatever the signer put
+        // in `expires`, so an expires-only signature is bounded from now.
+        (None, Some(expires)) => {
+            if expires > now.saturating_add(config.max_age_seconds).saturating_add(5) {
+                return Err("HTTP message signature is outside the allowed window".to_string());
+            }
+        }
     }
     if let Some(expires) = parsed.expires
-        && expires < qid_core::util::now_seconds()
+        && expires < now
     {
         return Err("HTTP message signature has expired".to_string());
-    }
-    if let Some(created) = parsed.created {
-        let now = qid_core::util::now_seconds();
-        if created > now + 5 || now.saturating_sub(created) > config.max_age_seconds {
-            return Err("HTTP message signature is outside the allowed window".to_string());
-        }
     }
     let signature_bytes = parse_signature_header(signature, &parsed.label)?;
     let canonical = build_signature_base(req, &parsed)?;

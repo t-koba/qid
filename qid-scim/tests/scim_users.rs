@@ -12,7 +12,7 @@ mod bulk;
 #[path = "scim_users/custom_schema.rs"]
 mod custom_schema;
 
-#[path = "scim_users/discovery.rs"]
+#[path = "scim_users/discovery/mod.rs"]
 mod discovery;
 
 #[path = "scim_users/group.rs"]

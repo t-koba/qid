@@ -1,3 +1,4 @@
+use super::super::process_lock::acquire_process_lock;
 use super::super::*;
 use qid_core::aauth::AgentEnrollment;
 use qid_core::models::AuditRetentionConfig;

@@ -6,7 +6,7 @@ mod support;
 #[path = "scim_users/auxiliary/mod.rs"]
 mod auxiliary;
 
-#[path = "scim_users/bulk.rs"]
+#[path = "scim_users/bulk/mod.rs"]
 mod bulk;
 
 #[path = "scim_users/custom_schema/mod.rs"]

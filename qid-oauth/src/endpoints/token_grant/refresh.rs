@@ -609,3 +609,13 @@ fn build_refresh_response(
         issued_token_type: None,
     }
 }
+
+async fn revoke_reused_family(repo: &impl TokenRepository, family: &TokenFamily) -> QidError {
+    metrics::counter!("qid_refresh_reuse_detected_total").increment(1);
+    if let Err(err) = repo.revoke_token_family(&family.id, &family.realm_id).await {
+        tracing::warn!(error = %err, family_id = %family.id, "revoke_token_family failed after refresh reuse detection");
+    }
+    QidError::Unauthorized {
+        message: "invalid refresh token".to_string(),
+    }
+}

@@ -1,3 +1,5 @@
+use super::*;
+
 thread_local! {
     static SERVICE_ACCOUNT_PROBE: std::cell::RefCell<Option<ServiceAccountProbe>> = const {
         std::cell::RefCell::new(None)
@@ -19,7 +21,7 @@ impl Drop for ServiceAccountProbeGuard {
     }
 }
 
-pub(super) struct ObservedServiceAccount<'a, R>(pub &'a R);
+pub(crate) struct ObservedServiceAccount<'a, R>(pub &'a R);
 
 impl<R: ServiceAccountRepository> ObservedServiceAccount<'_, R> {
     pub async fn create_service_account(&self, sa: &ServiceAccount) -> QidResult<()> {
@@ -67,12 +69,7 @@ async fn service_account_race_setup() -> (
 
     let (state, repo) = state_with_config(config).await;
     create_test_realm(&repo, "test", "https://id.example.com").await;
-    create_test_realm(
-        &repo,
-        "realm-b",
-        "https://id.example.com/realms/realm-b",
-    )
-    .await;
+    create_test_realm(&repo, "realm-b", "https://id.example.com/realms/realm-b").await;
 
     let legacy = ServiceAccount {
         id: format!("service:{client_id}"),
@@ -189,21 +186,23 @@ async fn unrelated_fallback_id_conflict_is_preserved() {
         client_credentials_grant(&state, &req, &client, None).await,
         Err(QidError::Conflict { .. })
     ));
-    assert!(repo
-        .get_service_account_by_client_id("realm-b", "same-client")
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        repo.get_service_account_by_client_id("realm-b", "same-client")
+            .await
+            .unwrap()
+            .is_none()
+    );
     let legacy = repo
         .get_service_account_by_client_id("test", "same-client")
         .await
         .unwrap()
         .unwrap();
     assert_eq!(legacy.id, legacy_id);
-    assert!(repo
-        .list_service_accounts("test")
-        .await
-        .unwrap()
-        .iter()
-        .any(|account| account.id == fallback_id && account.client_id == "unrelated-client"));
+    assert!(
+        repo.list_service_accounts("test")
+            .await
+            .unwrap()
+            .iter()
+            .any(|account| account.id == fallback_id && account.client_id == "unrelated-client")
+    );
 }

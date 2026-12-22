@@ -1,3 +1,5 @@
+use super::*;
+
 // Observe the actual grant's storage write, without replacing the grant logic.
 thread_local! {
     static ROTATION_PROBE: std::cell::RefCell<Option<RotationProbe>> = const {
@@ -16,7 +18,7 @@ struct RotationProbe {
     calls: Vec<(String, String)>,
 }
 
-pub(super) struct ObservedRotation<'a, R>(pub &'a R);
+pub(crate) struct ObservedRotation<'a, R>(pub &'a R);
 impl<R: TokenRepository> ObservedRotation<'_, R> {
     pub async fn update_token_family_refresh_hash(
         &self,

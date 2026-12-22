@@ -1,3 +1,5 @@
+use super::*;
+
 // Use-side binding of grants to the live client registration: deletion plus
 // public-ID reuse must not let the new registration redeem the old one, and
 // document rows without a registration fail closed.
@@ -67,9 +69,14 @@ async fn reregistered_client_cannot_redeem_deleted_client_code() {
     ))
     .await
     .unwrap();
-    authorization_code_grant(&state, &code_request(control_code, verifier), &client_a, None)
-        .await
-        .unwrap();
+    authorization_code_grant(
+        &state,
+        &code_request(control_code, verifier),
+        &client_a,
+        None,
+    )
+    .await
+    .unwrap();
 
     // The deleted client's surviving code (by public id) must not redeem
     // under the recreated registration, even though the public client id
@@ -148,15 +155,20 @@ async fn document_code_without_registration_is_refused_for_original_client() {
         let repo = std::sync::Arc::new(FileRepository::new(&path_str).await.unwrap());
         repo.migrate().await.unwrap();
         create_test_realm(&repo, "test", "https://id.example.com").await;
-        let client =
-            refresh_test_client("document-id", client_id, ClientType::Public, "none");
+        let client = refresh_test_client("document-id", client_id, ClientType::Public, "none");
         repo.create_client(&client).await.unwrap();
         let user = refresh_test_user("document-user");
         repo.create_user(&user).await.unwrap();
         let now = util::now_seconds();
-        repo.create_authorization_code(&reuse_code(code_hash.clone(), &client, &user, verifier, now))
-            .await
-            .unwrap();
+        repo.create_authorization_code(&reuse_code(
+            code_hash.clone(),
+            &client,
+            &user,
+            verifier,
+            now,
+        ))
+        .await
+        .unwrap();
     }
     // A document identity must not match the registered client.
     let raw = std::fs::read_to_string(&path).unwrap();

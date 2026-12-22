@@ -1,7 +1,3 @@
-include!("../token_grant_rotation_tests.rs");
-include!("../token_grant_auth_code_tests.rs");
-include!("../token_grant_service_account_tests.rs");
-include!("../token_grant_registration_tests.rs");
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -285,9 +281,16 @@ fn refresh_req(token: String, scope: Option<String>) -> TokenRequest {
     }
 }
 
+mod auth_code;
 mod concurrency;
 mod dpop;
 mod issuance;
 mod lifetime;
 mod refresh;
+mod registration;
+mod rotation;
+mod service_account;
 mod session;
+pub(super) use auth_code::ObservedAuthCode;
+pub(super) use rotation::ObservedRotation;
+pub(super) use service_account::ObservedServiceAccount;

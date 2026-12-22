@@ -44,7 +44,6 @@ mod refresh;
 pub use authorization_code::authorization_code_grant;
 pub(super) use authorization_code::redeem_code;
 pub use client_credentials::client_credentials_grant;
-pub(super) use client_credentials::revoke_reused_family;
 pub use refresh::refresh_token_grant;
 
 #[cfg(test)]

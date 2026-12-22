@@ -1,3 +1,5 @@
+use super::*;
+
 // Observe the actual authorization-code grant's storage write, without
 // replacing the grant logic.
 thread_local! {
@@ -20,7 +22,7 @@ struct AuthCodeProbe {
     calls: Vec<(String, String, String, String)>,
 }
 
-pub(super) struct ObservedAuthCode<'a, R>(pub &'a R);
+pub(crate) struct ObservedAuthCode<'a, R>(pub &'a R);
 impl<R: TokenRepository> ObservedAuthCode<'_, R> {
     pub async fn mark_authorization_code_used(&self, code: &AuthorizationCode) -> QidResult<()> {
         let action = AUTH_CODE_PROBE.with(|probe| {
@@ -89,9 +91,9 @@ async fn authorization_code_grant_observes_validated_owner_and_rejects_stale_wri
         let code = "auth-code-value";
         let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
         let mut expected = AuthorizationCode {
-client_registration_id: Some(client.id.clone()),
-id_token_verified_claims: None,
-userinfo_verified_claims: None,
+            client_registration_id: Some(client.id.clone()),
+            id_token_verified_claims: None,
+            userinfo_verified_claims: None,
             code_hash: util::sha256_base64url(code),
             client_id: client.client_id.clone(),
             user_id: user.id.clone(),
@@ -190,9 +192,9 @@ async fn failed_verifier_spends_the_authorization_code() {
     let code = "pkce-spend-code";
     let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
     let auth_code = AuthorizationCode {
-client_registration_id: Some(client.id.clone()),
-id_token_verified_claims: None,
-userinfo_verified_claims: None,
+        client_registration_id: Some(client.id.clone()),
+        id_token_verified_claims: None,
+        userinfo_verified_claims: None,
         code_hash: util::sha256_base64url(code),
         client_id: client.client_id.clone(),
         user_id: user.id.clone(),
@@ -297,8 +299,8 @@ async fn cimd_rejects_stale_grants_and_registration_transitions() {
     let code = format!("{}test", client_metadata::CODE_PREFIX);
     let mut grant = AuthorizationCode {
         client_registration_id: None,
-id_token_verified_claims: None,
-userinfo_verified_claims: None,
+        id_token_verified_claims: None,
+        userinfo_verified_claims: None,
         code_hash: util::sha256_base64url(&code),
         client_id: ID.into(),
         user_id: user.id,

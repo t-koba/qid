@@ -2,7 +2,7 @@
 
 #[path = "token_flows/client_credentials/mod.rs"]
 mod client_credentials;
-#[path = "token_flows/code_refresh.rs"]
+#[path = "token_flows/code_refresh/mod.rs"]
 mod code_refresh;
 #[path = "token_flows/common.rs"]
 mod common;

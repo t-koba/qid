@@ -3,7 +3,7 @@
 #[path = "scim_users/support.rs"]
 mod support;
 
-#[path = "scim_users/auxiliary.rs"]
+#[path = "scim_users/auxiliary/mod.rs"]
 mod auxiliary;
 
 #[path = "scim_users/bulk.rs"]

@@ -1049,7 +1049,7 @@ fn named_authorize_query(
 mod authorize;
 #[path = "authorize_par/discovery.rs"]
 mod discovery;
-#[path = "authorize_par/logout.rs"]
+#[path = "authorize_par/logout/mod.rs"]
 mod logout;
 #[path = "authorize_par/par.rs"]
 mod par;

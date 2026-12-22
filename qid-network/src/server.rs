@@ -1279,5 +1279,5 @@ pub async fn run_radius_coa_server_with_socket(
 }
 
 #[cfg(test)]
-#[path = "server/tests.rs"]
+#[path = "server/tests/mod.rs"]
 mod tests;

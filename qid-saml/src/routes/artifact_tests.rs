@@ -1,4 +1,5 @@
 //! ArtifactResolve regressions using only the existing public test key.
+use super::slo_initiate::artifact_error_soap;
 use super::*;
 use crate::test_support::{TEST_SP_CERT_PEM, sign_test_document};
 use crate::xml::xml_escape_preserving_whitespace as escape;

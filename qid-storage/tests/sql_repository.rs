@@ -60,7 +60,7 @@ mod client;
 mod connection;
 #[path = "sql_repository/credentials_grants_tokens.rs"]
 mod credentials_grants_tokens;
-#[path = "sql_repository/governance_tenancy.rs"]
+#[path = "sql_repository/governance_tenancy/mod.rs"]
 mod governance_tenancy;
 #[path = "sql_repository/identity.rs"]
 mod identity;

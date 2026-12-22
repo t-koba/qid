@@ -1,5 +1,6 @@
 //! OIDC logout and session-termination handlers.
 
+use super::metadata::realm_by_issuer;
 use super::*;
 use qid_core::models::{Client, Session, TokenFamily};
 use qid_core::util::html_escape;

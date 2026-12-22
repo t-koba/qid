@@ -8,7 +8,7 @@ mod code_refresh;
 mod common;
 #[path = "token_flows/dcr.rs"]
 mod dcr;
-#[path = "token_flows/device.rs"]
+#[path = "token_flows/device/mod.rs"]
 mod device;
 #[path = "token_flows/introspection_revocation.rs"]
 mod introspection_revocation;

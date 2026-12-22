@@ -38,5 +38,5 @@ pub(crate) use args::*;
 pub(crate) use dispatch::*;
 
 #[cfg(test)]
-#[path = "../cli_tests.rs"]
+#[path = "../cli_tests/mod.rs"]
 mod tests;

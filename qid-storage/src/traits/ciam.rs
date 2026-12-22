@@ -51,15 +51,9 @@ pub trait CiamRepository: Send + Sync + 'static {
     /// usability.
     ///
     /// SQL rows written before the thumbprint column existed carry NULL.
-    /// Startup migration backfills every pending row across all bindings,
-    /// so steady-state lookup never pages. Lookup still repairs one bounded
-    /// page of 1000 pending rows on a miss; when that page is full and more
-    /// pending rows remain for the binding it returns a transient storage
-    /// error (`aauth enrollment thumbprint repair incomplete`) instead of
-    /// `None`, and the caller retries after the backfill or the next repair
-    /// pass. When no pending rows remain it re-runs the indexed lookup once,
-    /// so a concurrent backfill that thumbprinted the match between the
-    /// first lookup and the legacy page cannot turn a hit into a miss.
+    /// Startup migration backfills every pending row across all bindings, so
+    /// this lookup is a single indexed read of the current form; a NULL row
+    /// stays invisible to it until that backfill runs.
     /// The file backend derives the same lookup on load, excluding rows
     /// that fail current enrollment validation: such legacy rows stay
     /// persisted and listable/revocable but never authenticate.

@@ -818,9 +818,9 @@ impl CiamRepository for SqlRepository {
             serde_json::to_string(&enrollment.public_key_jwk).map_err(|_| QidError::Internal {
                 message: "aauth enrollment serialization failed".into(),
             })?;
-        // Rows written before the thumbprint column existed carry NULL and
-        // stay invisible to thumbprint lookup until repair or a re-put
-        // refreshes them. Fresh puts are recorded as checked.
+        // A row written before the thumbprint column existed carries NULL
+        // until startup migration backfills it; a re-put also records the
+        // current thumbprint. Fresh puts are recorded as checked.
         let thumbprint = qid_core::aauth::jwk_thumbprint(&enrollment.public_key_jwk);
         // Prevent deletion and ID reuse between checking ownership and replacement.
         let mut tx = self

@@ -1,4 +1,6 @@
 use super::external_id::assert_external_id_search;
+use super::mixed_contract::assert_mixed_contract;
+use super::over_cap::assert_over_cap;
 use super::*;
 
 #[tokio::test]

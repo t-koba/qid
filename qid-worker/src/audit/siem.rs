@@ -235,13 +235,7 @@ where
     let body = serde_json::to_vec(&delivery.payload_json).map_err(|e| QidError::Internal {
         message: e.to_string(),
     })?;
-    let mut headers = BTreeMap::new();
-    headers.insert("content-type".to_string(), "application/json".to_string());
-    headers.insert("content-length".to_string(), body.len().to_string());
-    headers.insert(
-        "x-qid-event-type".to_string(),
-        "qid.audit.webhook.v1".to_string(),
-    );
+    let headers = siem_base_headers(body.len());
     let response = transport
         .send(AuditSiemHttpRequest {
             method: "POST".to_string(),
@@ -342,10 +336,7 @@ pub fn plan_siem_retry(
     }
 }
 
-fn siem_delivery_headers(
-    config: &AuditSiemDeliveryConfig,
-    content_length: usize,
-) -> BTreeMap<String, String> {
+fn siem_base_headers(content_length: usize) -> BTreeMap<String, String> {
     let mut headers = BTreeMap::new();
     headers.insert("content-type".to_string(), "application/json".to_string());
     headers.insert("content-length".to_string(), content_length.to_string());
@@ -353,6 +344,14 @@ fn siem_delivery_headers(
         "x-qid-event-type".to_string(),
         "qid.audit.webhook.v1".to_string(),
     );
+    headers
+}
+
+fn siem_delivery_headers(
+    config: &AuditSiemDeliveryConfig,
+    content_length: usize,
+) -> BTreeMap<String, String> {
+    let mut headers = siem_base_headers(content_length);
     if let Some(traceparent) = &config.traceparent {
         headers.insert("traceparent".to_string(), traceparent.clone());
     }

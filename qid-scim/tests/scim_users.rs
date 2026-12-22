@@ -18,7 +18,7 @@ mod discovery;
 #[path = "scim_users/group.rs"]
 mod group;
 
-#[path = "scim_users/patch.rs"]
+#[path = "scim_users/patch/mod.rs"]
 mod patch;
 
 #[path = "scim_users/query/mod.rs"]

@@ -239,7 +239,6 @@ async fn person_server_jwks<R: qid_storage::prelude::Repository>(
 }
 
 #[cfg(test)]
-#[path = "aauth/tests.rs"]
 mod tests;
 
 mod interaction;

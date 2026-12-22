@@ -9,7 +9,7 @@ mod auxiliary;
 #[path = "scim_users/bulk.rs"]
 mod bulk;
 
-#[path = "scim_users/custom_schema.rs"]
+#[path = "scim_users/custom_schema/mod.rs"]
 mod custom_schema;
 
 #[path = "scim_users/discovery/mod.rs"]

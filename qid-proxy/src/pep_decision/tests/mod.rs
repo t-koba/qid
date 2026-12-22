@@ -1,3 +1,4 @@
+use super::pep::normalize_string_capabilities;
 use super::*;
 use qid_ops::{CacheBackendConfig, CacheBackendKind};
 use qid_policy::{DecisionDetails, PepPolicyActions};

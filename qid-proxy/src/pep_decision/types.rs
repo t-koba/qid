@@ -1,5 +1,6 @@
 //! Wire types for AuthZEN and PEP decision requests and responses.
 
+use super::pep::normalize_wire_capabilities;
 use super::*;
 
 #[derive(Debug, Clone, Serialize)]

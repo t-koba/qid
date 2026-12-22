@@ -1,3 +1,4 @@
+use super::super::policy::{fallback_bundle_for_realm, load_policy_engine, rebac_scope_for_realm};
 use super::*;
 
 pub(super) fn rebac_test_config() -> QidConfig {

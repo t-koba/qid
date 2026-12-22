@@ -24,5 +24,5 @@ mod patch;
 #[path = "scim_users/query/mod.rs"]
 mod query;
 
-#[path = "scim_users/user.rs"]
+#[path = "scim_users/user/mod.rs"]
 mod user;

@@ -1,12 +1,99 @@
 //! Repository traits for SSF, logout and SIEM delivery.
 
 use async_trait::async_trait;
-use qid_core::error::{QidError, QidResult};
-
-use super::{
-    OidcLogoutDeliveryRecord, OidcLogoutRevocationResult, SiemDeliveryRecord, SiemDeliveryStatus,
-    SsfStreamRecord,
+use qid_core::{
+    error::{QidError, QidResult},
+    models::*,
 };
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SsfStreamRecord {
+    pub realm_id: String,
+    pub stream_id: String,
+    pub delivery_json: serde_json::Value,
+    pub events_requested: Vec<String>,
+    pub outbound_transmission: bool,
+    pub transmitter_issuer: String,
+    pub transmitter_jwks_json: serde_json::Value,
+    pub transmitter_alg: String,
+    pub audience: String,
+    pub status: String,
+    pub created_at: u64,
+    pub updated_at: u64,
+}
+
+/// One realm-scoped OIDC back-channel logout notification awaiting delivery.
+/// The signed JWT is deliberately not stored; the dispatcher signs these fixed
+/// claims on each attempt and never extends the original expiration.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OidcLogoutDeliveryRecord {
+    pub id: String,
+    pub realm_id: String,
+    pub session_id: String,
+    pub client_registration_id: String,
+    pub client_id: String,
+    pub callback_uri: String,
+    pub issuer: String,
+    pub jti: String,
+    pub issued_at: u64,
+    pub expires_at: u64,
+    /// Next retry time, or the lease expiry while claimed.
+    pub available_at: u64,
+    pub attempts: u32,
+    pub lease_until: Option<u64>,
+    pub lease_token: Option<String>,
+}
+
+/// Outcome of atomically admitting an OIDC logout for a browser session.
+#[derive(Debug, Clone)]
+pub enum OidcLogoutRevocationResult {
+    /// The live session was revoked and its callback intents were committed.
+    Revoked(Box<Session>),
+    /// The live session was revoked, but the back-channel callback batch was
+    /// not admitted because it would exceed the realm queue limit. None of the
+    /// batch was queued and the existing queue is unchanged.
+    RevokedDeliveriesNotAdmitted(Box<Session>),
+    /// The session was missing, foreign, or already revoked.
+    SessionUnavailable,
+    /// Token-family membership changed since the caller built the recipients.
+    ParticipantsChanged,
+}
+
+impl OidcLogoutRevocationResult {
+    pub fn is_revoked(&self) -> bool {
+        matches!(
+            self,
+            Self::Revoked(_) | Self::RevokedDeliveriesNotAdmitted(_)
+        )
+    }
+
+    pub fn is_session_unavailable(&self) -> bool {
+        matches!(self, Self::SessionUnavailable)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SiemDeliveryStatus {
+    Pending,
+    Delivered,
+    Dead,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SiemDeliveryRecord {
+    pub id: String,
+    pub realm_id: Option<String>,
+    pub endpoint_url: String,
+    pub payload_json: serde_json::Value,
+    pub attempts: u32,
+    pub next_retry_at: Option<u64>,
+    pub status: SiemDeliveryStatus,
+    pub last_error: Option<String>,
+    pub created_at: u64,
+    pub updated_at: u64,
+}
 
 #[async_trait]
 pub trait SsfRepository: Send + Sync + 'static {

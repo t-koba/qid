@@ -6,8 +6,39 @@ use qid_core::{
     models::*,
     tenant::RealmId,
 };
+use serde::{Deserialize, Serialize};
 
-use super::{ScimDeviceRecord, ScimEventSubscriptionRecord};
+fn default_scim_device_active() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ScimDeviceRecord {
+    pub id: String,
+    pub realm_id: String,
+    #[serde(default = "default_scim_device_active")]
+    pub active: bool,
+    #[serde(default)]
+    pub external_id: Option<String>,
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub mud_url: Option<String>,
+    pub manufacturer: Option<String>,
+    pub model: Option<String>,
+    pub os: Option<String>,
+    pub os_version: Option<String>,
+    pub last_seen: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ScimEventSubscriptionRecord {
+    pub id: String,
+    pub realm_id: String,
+    pub callback_url: String,
+    pub event_types: Vec<String>,
+    pub enabled: bool,
+    pub created_at: u64,
+}
 
 /// A Boolean expression over typed SCIM list predicates.
 #[derive(Debug)]

@@ -1,5 +1,11 @@
-use super::worm::{invalid_evidence_report, linked_export_bounds, parse_audit_export_jsonl};
-use super::*;
+use super::types::*;
+use crate::hex_sha256;
+use qid_core::error::{QidError, QidResult};
+use qid_core::models::ComplianceEvidencePack;
+use qid_observability::audit::AuditExportRecord;
+use sigstore_tsa::VerifyOpts;
+use sigstore_tsa::verify::verify_timestamp_response;
+use std::collections::HashMap;
 
 pub fn compliance_evidence_pack_from_audit_archive(
     tenant_id: &str,
@@ -153,4 +159,99 @@ pub fn verify_audit_timestamp_evidence(
         });
     }
     Ok(())
+}
+
+fn parse_audit_export_jsonl(body: &[u8]) -> Result<Vec<AuditExportRecord>, String> {
+    let raw = std::str::from_utf8(body).map_err(|e| format!("audit body is not UTF-8: {e}"))?;
+    raw.lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            serde_json::from_str::<AuditExportRecord>(line)
+                .map_err(|e| format!("invalid audit export record: {e}"))
+        })
+        .collect()
+}
+
+fn linked_export_bounds<'a>(
+    records: &'a [AuditExportRecord],
+    manifest: &AuditEvidenceManifest,
+) -> Option<(&'a AuditExportRecord, &'a AuditExportRecord)> {
+    let (head, tail) = records.first().zip(records.last())?;
+    let mut by_hash = HashMap::with_capacity(records.len());
+    let mut successors = HashMap::new();
+    for record in records {
+        let hash = record
+            .event_hash
+            .as_deref()
+            .filter(|hash| !hash.is_empty())?;
+        if by_hash.insert(hash, record).is_some() {
+            return None;
+        }
+        if let Some(previous) = record.previous_hash.as_deref()
+            && (previous.is_empty() || successors.insert(previous, record).is_some())
+        {
+            return None;
+        }
+    }
+
+    let mut roots = HashMap::new();
+    for record in records {
+        let previous = record
+            .previous_hash
+            .as_deref()
+            .and_then(|hash| by_hash.get(hash));
+        if let Some(previous) = previous {
+            if previous.realm_id != record.realm_id {
+                return None;
+            }
+        } else if roots.insert(record.realm_id.as_deref(), record).is_some() {
+            return None;
+        }
+    }
+
+    let multiple_streams = roots.len() > 1;
+    let mut bounds = (head, tail);
+    let mut checked = 0;
+    for root in roots.into_values() {
+        let mut tip = root;
+        checked += 1;
+        while let Some(next) = successors.remove(tip.event_hash.as_deref()?) {
+            tip = next;
+            checked += 1;
+        }
+        if !multiple_streams {
+            bounds = (root, tip);
+        }
+    }
+    // A cycle has no root, so its records are not reached by the walks above.
+    if checked != records.len() {
+        return None;
+    }
+    // A single segment has link-derived bounds. For multiple streams, the
+    // manifest's bounds describe the endpoints of the body in archive order.
+    if multiple_streams && manifest.matches_bounds(tail, head) {
+        bounds = (tail, head);
+    }
+    Some(bounds)
+}
+
+fn invalid_evidence_report(
+    manifest: &AuditEvidenceManifest,
+    body_sha256: String,
+    event_count: usize,
+    broken_event_id: Option<String>,
+    error: Option<String>,
+) -> AuditEvidenceVerificationReport {
+    AuditEvidenceVerificationReport {
+        valid: false,
+        event_count,
+        body_sha256,
+        expected_body_sha256: manifest.body_sha256.clone(),
+        first_event_id: None,
+        last_event_id: None,
+        first_event_hash: None,
+        last_event_hash: None,
+        broken_event_id,
+        error,
+    }
 }

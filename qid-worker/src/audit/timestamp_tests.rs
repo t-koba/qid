@@ -1,4 +1,5 @@
-use super::worm::request_and_verify_timestamp;
+use super::super::evidence::verify_audit_timestamp_evidence;
+use super::request_and_verify_timestamp;
 use super::*;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 

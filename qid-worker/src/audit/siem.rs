@@ -1,5 +1,11 @@
-use super::worm::siem_delivery_headers;
-use super::*;
+use super::types::*;
+use qid_core::error::{QidError, QidResult};
+use qid_core::models::AuditEvent;
+use qid_core::tenant::RealmId;
+use qid_observability::audit::{AuditExportOptions, siem_webhook_payload};
+use qid_storage::prelude::*;
+use std::collections::BTreeMap;
+use ulid::Ulid;
 
 pub async fn run_audit_siem_delivery_job<R, T>(
     repo: &R,
@@ -305,4 +311,56 @@ where
         retry,
         audit_event_id,
     })
+}
+
+pub fn plan_siem_retry(
+    policy: AuditSiemRetryPolicy,
+    completed_attempts: u32,
+    status: u16,
+) -> AuditSiemRetryDecision {
+    let attempt = completed_attempts + 1;
+    let retryable_status = status == 429 || (500..600).contains(&status);
+    if !retryable_status || attempt >= policy.max_attempts {
+        return AuditSiemRetryDecision {
+            retry: false,
+            attempt,
+            delay_ms: None,
+            first_error: None,
+        };
+    }
+
+    let multiplier = 1_u64.checked_shl(completed_attempts).unwrap_or(u64::MAX);
+    let delay_ms = policy
+        .base_delay_ms
+        .saturating_mul(multiplier)
+        .min(policy.max_delay_ms);
+    AuditSiemRetryDecision {
+        retry: true,
+        attempt,
+        delay_ms: Some(delay_ms),
+        first_error: None,
+    }
+}
+
+fn siem_delivery_headers(
+    config: &AuditSiemDeliveryConfig,
+    content_length: usize,
+) -> BTreeMap<String, String> {
+    let mut headers = BTreeMap::new();
+    headers.insert("content-type".to_string(), "application/json".to_string());
+    headers.insert("content-length".to_string(), content_length.to_string());
+    headers.insert(
+        "x-qid-event-type".to_string(),
+        "qid.audit.webhook.v1".to_string(),
+    );
+    if let Some(traceparent) = &config.traceparent {
+        headers.insert("traceparent".to_string(), traceparent.clone());
+    }
+    if let Some(correlation_id) = &config.audit_correlation_id {
+        headers.insert(
+            "x-qid-audit-correlation-id".to_string(),
+            correlation_id.clone(),
+        );
+    }
+    headers
 }

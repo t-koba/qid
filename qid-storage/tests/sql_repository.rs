@@ -52,7 +52,7 @@ async fn realm_and_user(repo: &SqlRepository, realm: &str, user: &str, email: Op
 
 #[path = "sql_repository/audit.rs"]
 mod audit;
-#[path = "sql_repository/ciam.rs"]
+#[path = "sql_repository/ciam/mod.rs"]
 mod ciam;
 #[path = "sql_repository/client.rs"]
 mod client;

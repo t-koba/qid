@@ -1045,7 +1045,7 @@ fn named_authorize_query(
     )
 }
 
-#[path = "authorize_par/authorize.rs"]
+#[path = "authorize_par/authorize/mod.rs"]
 mod authorize;
 #[path = "authorize_par/discovery/mod.rs"]
 mod discovery;

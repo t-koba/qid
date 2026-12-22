@@ -28,7 +28,7 @@ mod common;
 
 use common::TestDb;
 
-#[path = "credential_endpoint/dc_sd_jwt.rs"]
+#[path = "credential_endpoint/dc_sd_jwt/mod.rs"]
 mod dc_sd_jwt;
 #[path = "credential_endpoint/oid4vci_jwt_nonce.rs"]
 mod oid4vci_jwt_nonce;

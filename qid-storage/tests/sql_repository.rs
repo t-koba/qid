@@ -56,7 +56,7 @@ mod audit;
 mod ciam;
 #[path = "sql_repository/client.rs"]
 mod client;
-#[path = "sql_repository/connection.rs"]
+#[path = "sql_repository/connection/mod.rs"]
 mod connection;
 #[path = "sql_repository/credentials_grants_tokens.rs"]
 mod credentials_grants_tokens;

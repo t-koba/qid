@@ -32,7 +32,7 @@ pub(crate) use error_response_or_return;
 /// The binding key is the immutable client record ID (`Client.id`), never the
 /// caller-chosen public `client_id`: public IDs are reusable across DCR
 /// records, so a name match must not transfer sector membership.
-fn trusted_pairwise_sector<'a>(
+pub(crate) fn trusted_pairwise_sector<'a>(
     realm: &'a RealmConfig,
     client: &Client,
 ) -> Result<Option<&'a str>, &'static str> {

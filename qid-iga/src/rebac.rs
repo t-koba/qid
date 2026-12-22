@@ -484,5 +484,5 @@ pub fn tenant_scoped_rebac_evaluator<R: RebacRepository + Send + Sync + 'static>
 }
 
 #[cfg(test)]
-#[path = "rebac_tests.rs"]
+#[path = "rebac_tests/mod.rs"]
 mod tests;

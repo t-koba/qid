@@ -6,7 +6,7 @@ mod client_credentials;
 mod code_refresh;
 #[path = "token_flows/common.rs"]
 mod common;
-#[path = "token_flows/dcr.rs"]
+#[path = "token_flows/dcr/mod.rs"]
 mod dcr;
 #[path = "token_flows/device/mod.rs"]
 mod device;

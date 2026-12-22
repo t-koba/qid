@@ -1,4 +1,10 @@
-use super::*;
+use crate::gate::{GateSuite, gate_plan};
+use crate::source_size::{is_test_rs_file, write_source_size_report};
+use crate::{Args, Command};
+use clap::Parser;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
 
 struct Fixture(PathBuf);
 

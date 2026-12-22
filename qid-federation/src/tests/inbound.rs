@@ -514,3 +514,179 @@ fn inbound_broker_rejects_unstable_social_aliases_and_keeps_case_insensitive_rou
     assert_eq!(route.provider_id, "google-social");
     assert_eq!(route.reason, "social_provider");
 }
+
+#[test]
+fn inbound_broker_routes_by_signal_or_rejects_invalid_input() {
+    use InboundProviderKind::{EntraId, Oidc, Saml, Social};
+
+    fn idp_hint(hint: &str) -> HomeRealmDiscoveryRequest {
+        HomeRealmDiscoveryRequest {
+            idp_hint: Some(hint.to_string()),
+            ..Default::default()
+        }
+    }
+    fn social_hint(provider: &str) -> HomeRealmDiscoveryRequest {
+        HomeRealmDiscoveryRequest {
+            social_provider: Some(provider.to_string()),
+            ..Default::default()
+        }
+    }
+    fn login_hint(hint: &str) -> HomeRealmDiscoveryRequest {
+        HomeRealmDiscoveryRequest {
+            login_hint: Some(hint.to_string()),
+            ..Default::default()
+        }
+    }
+
+    type Providers = Vec<InboundIdentityProvider>;
+    type Setup = fn(&mut Providers);
+    fn unchanged(_: &mut Providers) {}
+    fn duplicate_domain(providers: &mut Providers) {
+        let base = providers[0].clone();
+        providers.push(InboundIdentityProvider {
+            id: "corp-entra".to_string(),
+            kind: EntraId,
+            issuer: "https://login.microsoftonline.com/corp/v2.0".to_string(),
+            domains: vec!["corp.example".to_string()],
+            ..base
+        });
+    }
+    fn second_social(providers: &mut Providers) {
+        let mut second = providers[2].clone();
+        second.id = "google-social-2".to_string();
+        second.social_provider = Some("GOOGLE".to_string());
+        providers.push(second);
+    }
+    fn unstable_id(providers: &mut Providers) {
+        providers[0].id = "%2E%2e".to_string();
+    }
+
+    type Expected = Result<(&'static str, InboundProviderKind, &'static str), &'static str>;
+    #[rustfmt::skip]
+    let cases: [(Setup, HomeRealmDiscoveryRequest, Expected); 10] = [
+        // idp hint selects the exact provider
+        (unchanged, idp_hint("partner-saml"), Ok(("partner-saml", Saml, "idp_hint"))),
+        // idp hint keeps exact selection beside a case-insensitive social alias
+        (second_social, idp_hint("google-social-2"), Ok(("google-social-2", Social, "idp_hint"))),
+        // idp hint is byte-exact: surrounding whitespace is not trimmed
+        (unchanged, idp_hint(" partner-saml"), Err("unknown_idp_hint")),
+        (unchanged, idp_hint("partner-saml "), Err("unknown_idp_hint")),
+        // social hints match case-insensitively and must be unique
+        (unchanged, social_hint("Google"), Ok(("google-social", Social, "social_provider"))),
+        (unchanged, social_hint("github"), Err("unknown_social_provider")),
+        (second_social, social_hint("Google"), Err("ambiguous_social_provider")),
+        // login hints route by domain, which must be unambiguous
+        (unchanged, login_hint("alice@corp.example"), Ok(("corp-oidc", Oidc, "domain_discovery"))),
+        (duplicate_domain, login_hint("alice@corp.example"), Err("duplicate_domain")),
+        // provider ids must be canonical and callback-safe
+        (unstable_id, idp_hint("partner-saml"), Err("invalid_provider")),
+    ];
+
+    for (index, (setup, request, expected)) in cases.into_iter().enumerate() {
+        let mut providers = inbound_providers();
+        setup(&mut providers);
+        let actual = route_inbound_provider(&providers, &request)
+            .map(|route| (route.provider_id, route.provider_kind, route.reason))
+            .map_err(|error| federation_error_code(&error).to_string());
+        let expected = expected
+            .map(|(id, kind, reason)| (id.to_string(), kind, reason.to_string()))
+            .map_err(str::to_string);
+        assert_eq!(actual, expected, "case {index}");
+    }
+}
+
+#[test]
+fn inbound_login_plan_normalizes_claims_and_uses_jit_or_account_linking() {
+    let providers = inbound_providers();
+    let external = ExternalIdentityClaims {
+        issuer: "https://login.corp.example".to_string(),
+        subject: "external-alice".to_string(),
+        claims: BTreeMap::from([
+            (
+                "email".to_string(),
+                serde_json::Value::String("alice@corp.example".to_string()),
+            ),
+            (
+                "groups".to_string(),
+                serde_json::json!(["engineering", "admins"]),
+            ),
+        ]),
+    };
+
+    let plan = plan_inbound_login(
+        &providers,
+        &HomeRealmDiscoveryRequest {
+            domain: Some("corp.example".to_string()),
+            ..Default::default()
+        },
+        &external,
+        &[],
+    )
+    .unwrap();
+
+    assert_eq!(plan.route.provider_id, "corp-oidc");
+    assert!(plan.create_subject);
+    assert_eq!(plan.linked_subject, None);
+    assert_eq!(
+        plan.normalized_claims["email"],
+        serde_json::Value::String("alice@corp.example".to_string())
+    );
+    assert_eq!(plan.normalized_claims["provider_id"], "corp-oidc");
+}
+
+#[test]
+fn inbound_login_plan_requires_existing_link_when_jit_is_disabled() {
+    let providers = inbound_providers();
+    let external = ExternalIdentityClaims {
+        issuer: "https://idp.partner.example/metadata".to_string(),
+        subject: "partner-bob".to_string(),
+        claims: BTreeMap::from([(
+            "NameID".to_string(),
+            serde_json::Value::String("partner-bob".to_string()),
+        )]),
+    };
+    let request = HomeRealmDiscoveryRequest {
+        domain: Some("partner.example".to_string()),
+        ..Default::default()
+    };
+
+    let err = plan_inbound_login(&providers, &request, &external, &[]).unwrap_err();
+    assert_eq!(federation_error_code(&err), "jit_disabled");
+
+    let plan = plan_inbound_login(
+        &providers,
+        &request,
+        &external,
+        &[BrokerAccountLink {
+            provider_id: "partner-saml".to_string(),
+            external_subject: "partner-bob".to_string(),
+            local_subject: "user-bob".to_string(),
+        }],
+    )
+    .unwrap();
+
+    assert!(!plan.create_subject);
+    assert_eq!(plan.linked_subject.as_deref(), Some("user-bob"));
+    assert_eq!(plan.normalized_claims["name_id"], "partner-bob");
+}
+
+#[test]
+fn inbound_login_plan_fails_closed_on_issuer_or_required_claim_mismatch() {
+    let providers = inbound_providers();
+    let request = HomeRealmDiscoveryRequest {
+        domain: Some("corp.example".to_string()),
+        ..Default::default()
+    };
+    let external = |issuer: &str| ExternalIdentityClaims {
+        issuer: issuer.to_string(),
+        subject: "external-alice".to_string(),
+        claims: BTreeMap::new(),
+    };
+    for (issuer, expected) in [
+        ("https://evil.example", "issuer_mismatch"),
+        ("https://login.corp.example", "required_claim_missing"),
+    ] {
+        let err = plan_inbound_login(&providers, &request, &external(issuer), &[]).unwrap_err();
+        assert_eq!(federation_error_code(&err), expected);
+    }
+}

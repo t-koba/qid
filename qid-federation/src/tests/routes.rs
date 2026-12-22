@@ -1,3 +1,4 @@
+use super::fixtures::*;
 use super::*;
 
 #[tokio::test]

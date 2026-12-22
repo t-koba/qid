@@ -147,5 +147,6 @@ fn repository_url(options: &PgConnectOptions, app: &str, isolation: &str) -> Str
 
 mod provisioning;
 mod push_quota;
+#[path = "scim/mod.rs"]
 mod scim;
 mod tenancy;

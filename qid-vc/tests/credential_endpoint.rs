@@ -32,7 +32,7 @@ use common::TestDb;
 mod dc_sd_jwt;
 #[path = "credential_endpoint/oid4vci_jwt_nonce.rs"]
 mod oid4vci_jwt_nonce;
-#[path = "credential_endpoint/standard_credential.rs"]
+#[path = "credential_endpoint/standard_credential/mod.rs"]
 mod standard_credential;
 #[path = "credential_endpoint/token_status_list.rs"]
 mod token_status_list;

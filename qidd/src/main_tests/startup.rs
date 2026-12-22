@@ -1,0 +1,409 @@
+use super::*;
+
+#[tokio::test]
+async fn configured_realms_and_static_clients_are_seeded() {
+    let mut config = minimal_config();
+    config.realms[0].clients = vec![StaticClientConfig {
+        client_id: "web".to_string(),
+        id: Some("client-web".to_string()),
+        client_type: ClientType::Public,
+        token_endpoint_auth_method: "none".to_string(),
+        client_secret: None,
+        client_secret_hash: None,
+        mtls_certificate_thumbprints: Vec::new(),
+        jwks: qid_core::models::default_client_jwks(),
+        redirect_uris: vec!["https://app.example.com/callback".to_string()],
+        grant_types: vec!["authorization_code".to_string()],
+    }];
+    let state_dir = test_state_dir("seed");
+    let store_path = state_dir.path().join("store.json");
+    let repo = AnyRepository::connect(store_path.to_str().expect("valid store path"))
+        .await
+        .expect("repository should initialize");
+
+    let config_path = state_dir.path().join("qid.yaml");
+    seed_configured_realms_and_clients(&repo, &config, &config_path)
+        .await
+        .expect("configured seed should succeed");
+    seed_configured_realms_and_clients(&repo, &config, &config_path)
+        .await
+        .expect("configured seed should be idempotent");
+
+    let issuer = repo
+        .get_realm_issuer(&RealmId::from("corp"))
+        .await
+        .expect("realm lookup should succeed");
+    assert_eq!(
+        issuer.as_deref(),
+        Some("https://id.example.com/realms/corp")
+    );
+    let client = repo
+        .get_client_by_client_id(&RealmId::from("corp"), "web")
+        .await
+        .expect("client lookup should succeed")
+        .expect("client should be seeded");
+    assert_eq!(client.id, "client-web");
+    assert_eq!(
+        client.redirect_uris,
+        vec!["https://app.example.com/callback"]
+    );
+}
+
+#[tokio::test]
+async fn a_client_id_two_configured_realms_share_is_refused() {
+    let mut config = minimal_config();
+    let mut other = config.realms[0].clone();
+    other.id = "other".to_string();
+    other.issuer = "https://id.example.com/realms/other".to_string();
+    config.realms.push(other);
+    for realm in &mut config.realms {
+        realm.clients = vec![StaticClientConfig {
+            client_id: "web".to_string(),
+            id: Some(format!("client-{}", realm.id)),
+            client_type: ClientType::Public,
+            token_endpoint_auth_method: "none".to_string(),
+            client_secret: None,
+            client_secret_hash: None,
+            mtls_certificate_thumbprints: Vec::new(),
+            jwks: qid_core::models::default_client_jwks(),
+            redirect_uris: vec!["https://app.example.com/callback".to_string()],
+            grant_types: vec!["authorization_code".to_string()],
+        }];
+    }
+    let state_dir = test_state_dir("seed-ambiguous-client");
+    let store_path = state_dir.path().join("store.json");
+    let repo = AnyRepository::connect(store_path.to_str().expect("valid store path"))
+        .await
+        .expect("repository should initialize");
+    let config_path = state_dir.path().join("qid.yaml");
+
+    // The client id names a client of two realms the deployment
+    // serves, so the daemon refuses to seed it and names the realm
+    // that holds it.
+    let error = seed_configured_realms_and_clients(&repo, &config, &config_path)
+        .await
+        .expect_err("a shared client id must be refused");
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("web"),
+        "the refusal must name the client id, got: {message}"
+    );
+    assert!(
+        message.contains("corp") || message.contains("other"),
+        "the refusal must name the realm that holds the id, got: {message}"
+    );
+}
+
+#[tokio::test]
+async fn configured_policy_bundles_are_seeded_from_config_sources() {
+    let mut config = minimal_config();
+    let state_dir = test_state_dir("policy-seed");
+    configure_policy_bundle(&mut config, state_dir.path(), "enforce");
+
+    let store_path = state_dir.path().join("store.json");
+    let repo = AnyRepository::connect(store_path.to_str().expect("valid store path"))
+        .await
+        .expect("repository should initialize");
+    let config_path = state_dir.path().join("qid.yaml");
+
+    seed_configured_realms_and_clients(&repo, &config, &config_path)
+        .await
+        .expect("configured seed should succeed");
+    seed_configured_realms_and_clients(&repo, &config, &config_path)
+        .await
+        .expect("configured seed should be idempotent");
+
+    let bundle = repo
+        .get_active_policy_bundle(&RealmId::from("corp"))
+        .await
+        .expect("policy lookup should succeed")
+        .expect("policy bundle should be seeded");
+    assert_eq!(bundle.name, "authenticated-read");
+    assert_eq!(bundle.compiled_json["rules"][0]["name"], "allow-qpx-e2e");
+    assert_eq!(bundle.version, 1);
+    assert!(bundle.active);
+}
+
+#[tokio::test]
+async fn configured_policy_bundle_mode_drift_is_rejected_without_mutation() {
+    for (stored_mode, configured_mode) in [("enforce", "monitor"), ("monitor", "enforce")] {
+        let mut config = minimal_config();
+        let state_dir = test_state_dir(&format!("policy-mode-{stored_mode}"));
+        configure_policy_bundle(&mut config, state_dir.path(), stored_mode);
+
+        let store_path = state_dir.path().join("store.json");
+        let repo = AnyRepository::connect(store_path.to_str().expect("valid store path"))
+            .await
+            .expect("repository should initialize");
+        let config_path = state_dir.path().join("qid.yaml");
+        seed_configured_realms_and_clients(&repo, &config, &config_path)
+            .await
+            .expect("initial configured seed should succeed");
+        seed_configured_realms_and_clients(&repo, &config, &config_path)
+            .await
+            .expect("same-mode seed should be idempotent");
+        let before = repo
+            .list_policy_bundles(&RealmId::from("corp"))
+            .await
+            .expect("list incumbent policy bundle");
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].active, stored_mode == "enforce");
+
+        config.realms[0].policy.bundles[0].mode = configured_mode.to_string();
+        let err = seed_configured_realms_and_clients(&repo, &config, &config_path)
+            .await
+            .expect_err("mode drift must fail startup seeding");
+        assert!(err.to_string().contains("enforcement-mode drift"), "{err}");
+
+        let after = repo
+            .list_policy_bundles(&RealmId::from("corp"))
+            .await
+            .expect("list policy bundle after drift refusal");
+        assert_eq!(
+            serde_json::to_value(after).expect("serialize after state"),
+            serde_json::to_value(before).expect("serialize incumbent state"),
+            "mode drift refusal must leave the incumbent record unchanged"
+        );
+    }
+}
+
+#[tokio::test]
+async fn network_aaa_listener_startup_rejects_invalid_configuration() {
+    for (name, bind, configure, expected) in [
+        (
+            "bind-failure",
+            "192.0.2.1:1812".to_string(),
+            (|_config: &mut QidConfig| {}) as fn(&mut QidConfig),
+            "failed to bind RADIUS authentication listener",
+        ),
+        (
+            "missing-shared-secret",
+            "127.0.0.1:0".to_string(),
+            (|config: &mut QidConfig| config.realms[0].protocols.network_aaa.shared_secret = None)
+                as fn(&mut QidConfig),
+            "shared_secret",
+        ),
+        (
+            "eap-tls-material",
+            "127.0.0.1:0".to_string(),
+            (|config: &mut QidConfig| config.realms[0].protocols.network_aaa.eap_tls = true)
+                as fn(&mut QidConfig),
+            "eap_tls_certificate_path",
+        ),
+    ] {
+        let mut config = network_aaa_config(bind);
+        configure(&mut config);
+        let (_state_dir, repo) = test_repo(&format!("network-aaa-{name}")).await;
+        let err = start_network_aaa_listeners(&config, repo)
+            .await
+            .expect_err(name);
+        assert!(format!("{err:#}").contains(expected), "{name}: {err:#}");
+    }
+}
+
+#[tokio::test]
+async fn network_aaa_listener_shutdown_releases_resources() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (_state_dir, repo) = test_repo("network-aaa-shutdown").await;
+
+    // The shutdown helper awaits each listener task before returning.
+    let finished = Arc::new(AtomicBool::new(false));
+    let flag = finished.clone();
+    let (shutdown, receiver) = oneshot::channel();
+    let task = tokio::spawn(async move {
+        let _ = receiver.await;
+        flag.store(true, Ordering::SeqCst);
+    });
+    stop_network_aaa_listeners(vec![NetworkAaaListenerHandle { shutdown, task }]).await;
+    assert!(
+        finished.load(Ordering::SeqCst),
+        "shutdown helper must await the listener task"
+    );
+
+    // A started listener releases its UDP bind and repository clone on shutdown.
+    let Some(bind) = free_udp_bind() else {
+        return;
+    };
+    let config = network_aaa_config(bind.clone());
+    let handles = start_network_aaa_listeners(&config, repo.clone())
+        .await
+        .expect("network-aaa listener should start");
+    assert_eq!(handles.len(), 1);
+    stop_network_aaa_listeners(handles).await;
+    assert_eq!(
+        Arc::strong_count(&repo),
+        1,
+        "listener task must release its repository clone before close"
+    );
+    let mut released = false;
+    for _ in 0..20 {
+        if tokio::net::UdpSocket::bind(&bind).await.is_ok() {
+            released = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(released, "network-aaa shutdown did not release {bind}");
+    let repo = Arc::try_unwrap(repo).unwrap_or_else(|_| panic!("repository is still referenced"));
+    repo.close().await.expect("storage should close cleanly");
+}
+
+const RADIUS_TEST_CONTEXT: RadiusAccessRequestContext =
+    RadiusAccessRequestContext::Udp(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 41812));
+
+#[tokio::test]
+async fn network_aaa_legacy_authorizer_gates_assertions() {
+    let (_state_dir, repo) = test_repo("network-aaa-authorizer").await;
+    let mut user = User {
+        id: "user-alice".to_string(),
+        realm_id: "corp".to_string(),
+        email: Some("alice@example.com".to_string()),
+        email_verified: true,
+        display_name: Some("Alice".to_string()),
+        failed_login_attempts: 0,
+        locked_until: None,
+        org: None,
+    };
+    repo.create_user(&user)
+        .await
+        .expect("user should be stored");
+
+    let authorizer = build_radius_authorizer(repo.clone(), "corp", false);
+    let unauthenticated = qid_network::RadiusPacket {
+        code: qid_network::RadiusCode::AccessRequest,
+        identifier: 1,
+        authenticator: [0u8; 16],
+        attributes: Vec::new(),
+    };
+    assert!(matches!(
+        authorizer(
+            RADIUS_TEST_CONTEXT,
+            "alice@example.com",
+            qid_network::server::RadiusAccessRequest::Legacy(&unauthenticated)
+        )
+        .await,
+        qid_network::server::RadiusAccessDecision::Reject { .. }
+    ));
+
+    let message_authenticator = [0u8; 16];
+    let request_with_message_authenticator = qid_network::RadiusPacket {
+        attributes: vec![qid_network::RadiusAttribute {
+            kind: qid_network::server::attrs::MESSAGE_AUTHENTICATOR,
+            value: &message_authenticator,
+        }],
+        ..unauthenticated
+    };
+    let accepted = async |name: &str| {
+        matches!(
+            authorizer(
+                RADIUS_TEST_CONTEXT,
+                name,
+                qid_network::server::RadiusAccessRequest::Legacy(
+                    &request_with_message_authenticator
+                )
+            )
+            .await,
+            qid_network::server::RadiusAccessDecision::Accept { .. }
+        )
+    };
+    assert!(accepted("alice@example.com").await);
+    assert!(!accepted("Alice@example.com").await);
+    user.email = Some("renamed@example.com".into());
+    repo.update_user(&user, Some("corp")).await.unwrap();
+    assert!(!accepted("alice@example.com").await);
+    assert!(accepted("renamed@example.com").await);
+
+    let message_authenticator = [0u8; 16];
+    let eap_identity = [2u8, 1, 0, 5, b'a'];
+    let request = qid_network::RadiusPacket {
+        code: qid_network::RadiusCode::AccessRequest,
+        identifier: 1,
+        authenticator: [0u8; 16],
+        attributes: vec![
+            qid_network::RadiusAttribute {
+                kind: qid_network::server::attrs::MESSAGE_AUTHENTICATOR,
+                value: &message_authenticator,
+            },
+            qid_network::RadiusAttribute {
+                kind: qid_network::server::attrs::EAP_MESSAGE,
+                value: &eap_identity,
+            },
+        ],
+    };
+    assert!(matches!(
+        authorizer(
+            RADIUS_TEST_CONTEXT,
+            "alice@example.com",
+            qid_network::server::RadiusAccessRequest::Legacy(&request)
+        )
+        .await,
+        qid_network::server::RadiusAccessDecision::Reject { .. }
+    ));
+}
+
+#[cfg(not(feature = "quic"))]
+#[tokio::test]
+async fn quic_listener_enabled_without_feature_is_startup_error() {
+    let mut config = minimal_config();
+    config.server.quic.enabled = true;
+    let err = start_quic_listener(&config).await.unwrap_err();
+    assert!(err.to_string().contains("without the `quic` feature"));
+}
+
+#[cfg(feature = "quic")]
+#[tokio::test]
+async fn quic_listener_enabled_with_missing_material_fails_early() {
+    let mut config = minimal_config();
+    config.server.quic.enabled = true;
+    config.server.quic.certificate_path = Some("/nonexistent/qid-quic-cert.pem".to_string());
+    config.server.quic.private_key_path = Some("/nonexistent/qid-quic-key.pem".to_string());
+    let err = start_quic_listener(&config).await.unwrap_err();
+    assert!(err.to_string().contains("certificate_path"));
+}
+
+#[tokio::test]
+async fn ingress_key_preflight_fails_before_storage_side_effects() {
+    let state_dir = test_state_dir("ingress-preflight");
+    let db_path = state_dir.path().join("qid.db");
+    let config_path = state_dir.path().join("qid.yaml");
+    std::fs::write(&config_path, "server:\n").expect("config path fixture");
+    assert!(!db_path.exists());
+
+    let mut config = minimal_config();
+    config.server.http_message_signatures.enabled = true;
+    config.server.http_message_signatures.keys =
+        vec![qid_core::config::HttpMessageSignatureKeyConfig {
+            key_id: "bad-ingress".to_string(),
+            shared_secret: None,
+            public_key_jwk: Some(
+                serde_json::json!({
+                    "kty": "OKP",
+                    "crv": "Ed25519",
+                    "x": "AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                })
+                .to_string(),
+            ),
+        }];
+    config.storage.primary.url = Some(format!("sqlite:{}", db_path.display()));
+
+    let args = Args {
+        config: vec![config_path],
+    };
+    let err = run(&args, config)
+        .await
+        .expect_err("invalid ingress key must fail");
+    let message = format!("{err:#}");
+    assert!(
+        message.contains("bad-ingress"),
+        "sanitized key-id error expected: {message}"
+    );
+    assert!(
+        !message.contains("AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+        "key material must not leak: {message}"
+    );
+    assert!(
+        !db_path.exists(),
+        "storage side effect must not happen before ingress preflight"
+    );
+}

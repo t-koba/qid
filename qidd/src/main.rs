@@ -440,5 +440,5 @@ fn state_dir(config_path: &Path) -> PathBuf {
 }
 
 #[cfg(test)]
-#[path = "main_tests.rs"]
+#[path = "main_tests/mod.rs"]
 mod tests;

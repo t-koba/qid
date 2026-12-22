@@ -632,3 +632,96 @@ impl Default for RevocationConfig {
 impl<'de> Deserialize<'de> for RevocationConfig {
     enabled_or_object!(enabled = "default_true";);
 }
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TokenTtlConfig {
+    #[serde(default = "default_access_token_ttl")]
+    pub access_token_ttl_seconds: u64,
+    /// Refresh lifetime at issuance. Persisted with each token family as its
+    /// initial expiration; rotation never extends past it, and later TTL
+    /// changes do not extend existing grants.
+    #[serde(default = "default_refresh_token_ttl")]
+    pub refresh_token_ttl_seconds: u64,
+    #[serde(default = "default_id_token_ttl")]
+    pub id_token_ttl_seconds: u64,
+    #[serde(default = "default_auth_code_ttl")]
+    pub auth_code_ttl_seconds: u64,
+    #[serde(default = "default_par_request_ttl")]
+    pub par_request_ttl_seconds: u64,
+    #[serde(default = "default_device_code_ttl")]
+    pub device_code_ttl_seconds: u64,
+    #[serde(default = "default_access_token_format")]
+    pub access_token_format: TokenFormat,
+}
+
+impl Default for TokenTtlConfig {
+    fn default() -> Self {
+        Self {
+            access_token_ttl_seconds: default_access_token_ttl(),
+            refresh_token_ttl_seconds: default_refresh_token_ttl(),
+            id_token_ttl_seconds: default_id_token_ttl(),
+            auth_code_ttl_seconds: default_auth_code_ttl(),
+            par_request_ttl_seconds: default_par_request_ttl(),
+            device_code_ttl_seconds: default_device_code_ttl(),
+            access_token_format: default_access_token_format(),
+        }
+    }
+}
+
+impl TokenTtlConfig {
+    pub(crate) fn validate(&self, realm_id: &str) -> crate::error::QidResult<()> {
+        if self.access_token_ttl_seconds == 0
+            || self.refresh_token_ttl_seconds == 0
+            || self.id_token_ttl_seconds == 0
+            || self.auth_code_ttl_seconds == 0
+            || self.par_request_ttl_seconds == 0
+            || self.device_code_ttl_seconds == 0
+        {
+            return Err(crate::error::QidError::Config {
+                message: format!(
+                    "realm {realm_id} protocols.oauth.tokens requires positive access_token_ttl_seconds, refresh_token_ttl_seconds, id_token_ttl_seconds, auth_code_ttl_seconds, par_request_ttl_seconds and device_code_ttl_seconds"
+                ),
+            });
+        }
+        for (field, ttl_seconds) in [
+            ("access_token_ttl_seconds", self.access_token_ttl_seconds),
+            ("refresh_token_ttl_seconds", self.refresh_token_ttl_seconds),
+            ("id_token_ttl_seconds", self.id_token_ttl_seconds),
+            ("auth_code_ttl_seconds", self.auth_code_ttl_seconds),
+            ("par_request_ttl_seconds", self.par_request_ttl_seconds),
+            ("device_code_ttl_seconds", self.device_code_ttl_seconds),
+        ] {
+            if !ttl_expiry_representable(ttl_seconds) {
+                return Err(crate::error::QidError::Config {
+                    message: format!(
+                        "realm {realm_id} protocols.oauth.tokens.{field} is not representable: stored expiries are i64 epoch seconds; {field} must not exceed i64::MAX"
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+fn default_access_token_ttl() -> u64 {
+    3600
+}
+fn default_refresh_token_ttl() -> u64 {
+    86400
+}
+fn default_id_token_ttl() -> u64 {
+    3600
+}
+fn default_auth_code_ttl() -> u64 {
+    300
+}
+fn default_par_request_ttl() -> u64 {
+    300
+}
+fn default_device_code_ttl() -> u64 {
+    1800
+}
+fn default_access_token_format() -> TokenFormat {
+    TokenFormat::Jwt
+}

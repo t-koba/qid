@@ -65,6 +65,8 @@ mod saml;
 pub use saml::*;
 mod scim;
 pub use scim::*;
+mod directory;
+pub use directory::*;
 mod fedcm;
 pub use fedcm::*;
 mod aauth;

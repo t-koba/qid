@@ -8,6 +8,17 @@ use qid_core::{
 };
 use std::num::NonZeroU32;
 
+/// Metering data from a validated DCR initial access token, never the token itself.
+///
+/// The fingerprint is a domain-separated SHA-256 over the realm, the verified
+/// issuer, and the exact verified `jti`; it alone is the quota key, independent
+/// of `exp`. Neither bearer bytes nor the raw `jti` are persisted. `expires_at`
+/// (the token `exp`) is separate mutable retention metadata extended to the max
+/// observed valid `exp` for the fingerprint, while the registration
+/// count is shared across all `exp` variants. Fresh grants need a unique `jti`,
+/// while equivalent valid JWT header/signature encodings of the same
+/// claims/`jti` share one quota entry. When the per-realm cap is absent there is
+/// no metering and no `jti` is required.
 #[derive(Debug, Clone, Copy)]
 pub struct DcrInitialAccessTokenUse {
     /// Domain-separated digest of realm, verified issuer, and exact verified `jti`.

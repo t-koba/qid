@@ -1,6 +1,7 @@
+#![cfg(any(target_os = "linux", target_os = "macos"))]
+
 use super::*;
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn overwrite_supports_read_only_targets() {
     use std::os::unix::fs::PermissionsExt as _;
@@ -39,7 +40,6 @@ fn overwrite_supports_read_only_targets() {
     cleanup(&root);
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn overwrite_clears_setuid_setgid_mode_bits() {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
@@ -107,7 +107,6 @@ fn overwrite_clears_setuid_setgid_mode_bits() {
     cleanup(&root);
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn overwrite_supports_write_only_targets() {
     use std::os::unix::fs::PermissionsExt as _;
@@ -149,7 +148,6 @@ fn overwrite_supports_write_only_targets() {
     cleanup(&root);
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn overwrite_preserves_ownership_where_supported() {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};

@@ -1,6 +1,6 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-#[path = "token_flows/client_credentials.rs"]
+#[path = "token_flows/client_credentials/mod.rs"]
 mod client_credentials;
 #[path = "token_flows/code_refresh.rs"]
 mod code_refresh;

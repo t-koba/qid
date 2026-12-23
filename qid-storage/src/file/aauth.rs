@@ -43,7 +43,8 @@ pub(super) fn replay_signature_key(
 
 /// RFC 7638 thumbprint of an enrollment's public key, if it has one.
 /// Enrollments without required key members (unknown key types) are stored
-/// but never indexed by thumbprint.
+/// but never indexed by thumbprint. Callers combine this with `validate()`
+/// so legacy rows failing current validation are never auth-indexed.
 pub(super) fn enrollment_thumbprint(enrollment: &AgentEnrollment) -> Option<String> {
     qid_core::aauth::jwk_thumbprint(&enrollment.public_key_jwk)
 }
@@ -72,14 +73,22 @@ impl Store {
             self.unpoint_aauth_thumbprint(key, enrollment);
         }
         if let Some(enrollment) = next {
-            let indexed = enrollment_thumbprint(&enrollment).map(|thumbprint| {
-                (
-                    enrollment.realm_id.clone(),
-                    enrollment.person_server_issuer.clone(),
-                    enrollment.agent_id.clone(),
-                    thumbprint,
-                )
-            });
+            // Auth-facing index only admits currently-valid enrollments;
+            // legacy rows stay in the map (preserved, listable, revocable)
+            // but never resolve by thumbprint, matching the load rebuild.
+            let indexed = enrollment
+                .validate()
+                .is_ok()
+                .then(|| enrollment_thumbprint(&enrollment))
+                .flatten()
+                .map(|thumbprint| {
+                    (
+                        enrollment.realm_id.clone(),
+                        enrollment.person_server_issuer.clone(),
+                        enrollment.agent_id.clone(),
+                        thumbprint,
+                    )
+                });
             self.aauth_enrollment_expiries
                 .insert((enrollment.expires_at_epoch_seconds, key.to_owned()));
             self.aauth_agent_enrollments
@@ -114,6 +123,7 @@ impl Store {
         for (other_key, other) in &self.aauth_agent_enrollments {
             if other.realm_id == removed.realm_id
                 && other.person_server_issuer == removed.person_server_issuer
+                && other.validate().is_ok()
                 && enrollment_thumbprint(other).as_deref() == Some(thumbprint.as_str())
                 && best
                     .as_ref()
@@ -154,11 +164,15 @@ impl Store {
 
     /// Rebuild the thumbprint lookup from the rows. Used on load and after
     /// bulk retains that bypass [`Self::replace_aauth_enrollment`].
+    /// Only currently-valid enrollments are indexed: legacy rows failing
+    /// `validate()` stay persisted and admin-visible but never
+    /// authenticate.
     pub(super) fn rebuild_aauth_thumbprint_index(&mut self) {
         self.aauth_enrollment_thumbprints.clear();
         let mut ordered: Vec<(String, String, String)> = self
             .aauth_agent_enrollments
             .iter()
+            .filter(|(_, enrollment)| enrollment.validate().is_ok())
             .filter_map(|(key, enrollment)| {
                 enrollment_thumbprint(enrollment).map(|thumbprint| {
                     (

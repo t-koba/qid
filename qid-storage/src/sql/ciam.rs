@@ -897,7 +897,7 @@ impl CiamRepository for SqlRepository {
         let Some((user_id, agent_id, public_key, created, expires, revoked)) = row else {
             return Ok(None);
         };
-        Self::agent_enrollment_from_row(
+        let enrollment = Self::agent_enrollment_from_row(
             realm,
             issuer,
             agent_id,
@@ -906,8 +906,8 @@ impl CiamRepository for SqlRepository {
             created,
             expires,
             revoked,
-        )
-        .map(Some)
+        )?;
+        Ok(enrollment.validate().is_ok().then_some(enrollment))
     }
 
     async fn list_aauth_agent_enrollments(
@@ -1697,6 +1697,9 @@ impl CiamRepository for SqlRepository {
 }
 
 impl SqlRepository {
+    /// Build the stored record. Current validity is the caller's decision:
+    /// auth-facing reads filter on [`AgentEnrollment::validate`], while admin
+    /// reads and revocation must keep working for rows older rules accepted.
     #[allow(clippy::too_many_arguments)]
     fn agent_enrollment_from_row(
         realm: &RealmId,
@@ -1720,9 +1723,6 @@ impl SqlRepository {
             expires_at_epoch_seconds: expires.try_into().unwrap_or_default(),
             revoked_at_epoch_seconds: revoked.map(|value| value as u64),
         };
-        enrollment.validate().map_err(|_| QidError::Internal {
-            message: "invalid stored aauth enrollment".into(),
-        })?;
         Ok(enrollment)
     }
 

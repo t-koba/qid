@@ -131,3 +131,57 @@ async fn file_and_sqlite_aauth_enrollment_thumbprint_lookup() {
         }
     }
 }
+
+#[tokio::test]
+async fn sqlite_unservable_stored_key_is_not_served_but_stays_revocable() {
+    // A key an earlier release accepted, rejected by the current rules,
+    // must never authenticate - but it must also stay visible and
+    // revocable, so tightening the rules can never strand a credential.
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite:{}", dir.path().join("unservable.db").display());
+    let repo = AnyRepository::connect(&url).await.unwrap();
+    seed(&repo).await;
+    let realm = RealmId::from("r");
+    let thumbprint = qid_core::aauth::jwk_thumbprint(&enrollment().public_key_jwk).unwrap();
+    let mut conn = sqlx::AnyConnection::connect(&url).await.unwrap();
+    sqlx::query(
+        "UPDATE aauth_agent_enrollments SET public_key_jwk = $1 WHERE realm_id = 'r' AND person_server_issuer = $2 AND agent_id = 'aauth:alice@example.com'",
+    )
+    .bind(r#"{"kty":"RSA","n":"x","e":"AQAB","oth":[]}"#)
+    .bind(ISSUER)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    assert!(
+        repo.aauth_agent_enrollment_by_thumbprint(&realm, ISSUER, &thumbprint)
+            .await
+            .unwrap()
+            .is_none(),
+        "unservable stored key must not authenticate"
+    );
+    assert!(
+        repo.aauth_agent_enrollment(&realm, ISSUER, "aauth:alice@example.com")
+            .await
+            .unwrap()
+            .is_some(),
+        "unservable stored key stays admin-visible"
+    );
+    assert!(
+        repo.revoke_aauth_agent_enrollment(
+            &realm,
+            ISSUER,
+            "aauth:alice@example.com",
+            15,
+            &audit("revoke-unservable", "revoke"),
+        )
+        .await
+        .unwrap()
+    );
+    assert_eq!(
+        repo.aauth_agent_enrollment(&realm, ISSUER, "aauth:alice@example.com")
+            .await
+            .unwrap()
+            .and_then(|enrollment| enrollment.revoked_at_epoch_seconds),
+        Some(15)
+    );
+}

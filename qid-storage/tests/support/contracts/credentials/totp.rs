@@ -228,4 +228,14 @@ where
             .expect("replayed later TOTP step claim failed"),
         "a stale update must not reopen an already-consumed TOTP step"
     );
+
+    // Two claims for one step race; exactly one wins.
+    let first = repo.consume_totp_step(&credential, 200);
+    let second = repo.consume_totp_step(&credential, 200);
+    let (first, second) = tokio::join!(first, second);
+    assert!(
+        first.expect("first racing TOTP claim failed")
+            ^ second.expect("second racing TOTP claim failed"),
+        "exactly one racing TOTP step claim must win"
+    );
 }

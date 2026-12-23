@@ -357,3 +357,62 @@ async fn password_reset_token_identity_ownership_holds_in_both_backends() {
     let file = support::file_repo("ownership-contract-password-reset").await;
     support::assert_password_reset_token_identity_ownership(&file).await;
 }
+
+#[tokio::test]
+async fn ciam_identity_link_concurrent_subject_holds_in_both_backends() {
+    let file = support::file_repo("ownership-contract-ciam-link-race").await;
+    support::assert_ciam_identity_link_concurrent_subject(&file).await;
+    let sql = support::sql_repo().await;
+    support::assert_ciam_identity_link_concurrent_subject(&sql).await;
+    sql.close().await;
+}
+
+#[tokio::test]
+async fn webauthn_duplicate_record_id_counter_update_fails_without_changes() {
+    use qid_core::{error::QidError, models::WebAuthnCredential};
+    use qid_storage::{CredentialRepository, FileRepository};
+
+    let dir = std::env::temp_dir().join(format!("qid-webauthn-record-id-{}", ulid::Ulid::new()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("store.json");
+    let repo = FileRepository::new(path.to_str().unwrap()).await.unwrap();
+    let first = WebAuthnCredential {
+        id: "shared-record".into(),
+        user_id: "alice".into(),
+        credential_id: vec![1],
+        public_key: vec![2],
+        counter: 7,
+        aaguid: vec![3; 16],
+        device_name: Some("first key".into()),
+        created_at: 1,
+    };
+    repo.store_webauthn_credential(&first).await.unwrap();
+    drop(repo);
+
+    let second = WebAuthnCredential {
+        credential_id: vec![4],
+        public_key: vec![5],
+        counter: 9,
+        device_name: Some("second key".into()),
+        created_at: 2,
+        ..first.clone()
+    };
+    let mut fixture: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    fixture["store"]["webauthn_credentials"]["alice"] = serde_json::json!([first, second]);
+    let before = serde_json::to_vec_pretty(&fixture).unwrap();
+    std::fs::write(&path, &before).unwrap();
+
+    let repo = FileRepository::new(path.to_str().unwrap()).await.unwrap();
+    assert!(matches!(
+        repo.accept_webauthn_credential_counter("alice", "shared-record", &[1], 11)
+            .await,
+        Err(QidError::Conflict { .. })
+    ));
+    let stored = repo.get_webauthn_credentials("alice").await.unwrap();
+    assert_eq!(stored.iter().map(|c| c.counter).collect::<Vec<_>>(), [7, 9]);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    drop(repo);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    std::fs::remove_dir_all(dir).unwrap();
+}

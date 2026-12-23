@@ -155,35 +155,35 @@ async fn current_documents_reject_unknown_nested_and_incomplete_data() {
     let mut cases = Vec::new();
     let mut unknown_top = current_store_document(&store);
     unknown_top["store"]["unexpected"] = serde_json::json!(true);
-    cases.push(unknown_top);
+    cases.push((
+        unknown_top,
+        "unknown fields or is not in canonical current format",
+    ));
     let mut unknown_nested = current_store_document(&store);
     unknown_nested["store"]["users"]["u"]["unexpected"] = serde_json::json!(true);
-    cases.push(unknown_nested);
+    cases.push((
+        unknown_nested,
+        "unknown fields or is not in canonical current format",
+    ));
     let mut incomplete = current_store_document(&store);
     incomplete["store"]
         .as_object_mut()
         .unwrap()
         .remove("saml_persistent_name_ids");
-    cases.push(incomplete);
+    cases.push((incomplete, "missing field `saml_persistent_name_ids`"));
 
-    for document in cases {
+    for (document, expected) in cases {
         let bytes = serde_json::to_vec(&document).unwrap();
         std::fs::write(&path, &bytes).unwrap();
         let error = FileRepository::new(path.to_str().unwrap())
             .await
             .unwrap_err();
-        assert!(
-            error
-                .message()
-                .contains("unknown fields or is not in canonical current format"),
-            "{}",
-            error.message()
-        );
+        assert!(error.message().contains(expected), "{}", error.message());
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
         let error = FileRepository::open_read_only(path.to_str().unwrap())
             .await
             .unwrap_err();
-        assert!(error.message().contains("unknown fields"));
+        assert!(error.message().contains(expected), "{}", error.message());
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
     }
 }

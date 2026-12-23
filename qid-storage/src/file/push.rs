@@ -10,9 +10,7 @@ pub(super) struct PushStore {
     /// replaces the pending row so quotas still count the first issuance.
     /// `try_issue_push_registration` writes it; activation and revocation preserve it; user/realm
     /// deletion and expiry cleanup remove it with its row.
-    #[serde(default)]
     pub registration_issued_at: HashMap<String, u64>,
-    #[serde(default)]
     pub login_issued_at: HashMap<String, u64>,
 }
 

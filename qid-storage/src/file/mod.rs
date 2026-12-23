@@ -131,14 +131,10 @@ impl Store {
 struct Store {
     #[serde(skip)]
     selectors: token::SelectorExpiry,
-    #[serde(default)]
     saml_persistent_name_ids: HashMap<String, SamlPersistentNameIdBinding>,
-    #[serde(default)]
     oidc_continuations: HashMap<String, oidc_continuation::StoredContinuation>,
-    #[serde(default)]
     push: push::PushStore,
     realm_issuers: HashMap<String, String>,
-    #[serde(default)]
     realm_tenants: HashMap<String, String>,
     #[serde(skip)]
     user_index: IdentityIndex,
@@ -163,7 +159,6 @@ struct Store {
     service_accounts: BTreeMap<String, ServiceAccount>,
     policy_bundles: HashMap<String, PolicyBundle>,
     totp_credentials: HashMap<String, TotpCredential>,
-    #[serde(default)]
     vc_credential_statuses: HashMap<String, VcCredentialStatusRecord>,
     devices: HashMap<String, Device>,
     par_requests: HashMap<String, ParRequest>,
@@ -171,23 +166,15 @@ struct Store {
     backchannel_authentication_grants: HashMap<String, BackchannelAuthenticationGrant>,
     // Keep ID order plus a derived per-realm username-order index for paging.
     scim_users: scim::ScimRows<ScimUser>,
-    #[serde(default)]
     hr_receipts: HashMap<String, HashMap<String, crate::HrReceipt>>,
     scim_groups: scim::ScimRows<ScimGroup>,
-    #[serde(default)]
     scim_devices: scim::AuxScimRows<ScimDeviceRecord>,
-    #[serde(default)]
     scim_event_subscriptions: scim::AuxScimRows<ScimEventSubscriptionRecord>,
     fedcm_identities: HashMap<String, FedCmIdentity>,
-    #[serde(default)]
     ciam_consent_grants: HashMap<String, CiamConsentGrant>,
-    #[serde(default)]
     ciam_verification_challenges: HashMap<String, CiamVerificationChallengeRecord>,
-    #[serde(default)]
     ciam_identity_links: HashMap<String, CiamIdentityLink>,
-    #[serde(default)]
     password_reset_tokens: HashMap<String, PasswordResetToken>,
-    #[serde(default)]
     ciam_attestations: HashMap<String, qid_core::identity_assurance::Attestation>,
     #[serde(skip)]
     attestation_expiries: BTreeSet<(u64, String)>,
@@ -196,7 +183,6 @@ struct Store {
     // preserved across saves and stay listable/revocable, but derived
     // auth state (thumbprint index) and auth-facing reads only admit rows
     // passing current validation; new writes stay strict via `put`.
-    #[serde(default)]
     aauth_agent_enrollments: HashMap<String, qid_core::aauth::AgentEnrollment>,
     // Derived on load and maintained with the rows under the store lock.
     #[serde(skip)]
@@ -206,73 +192,51 @@ struct Store {
     /// when agents share key material.
     #[serde(skip)]
     aauth_enrollment_thumbprints: HashMap<String, String>,
-    #[serde(default)]
     aauth_person_token_interactions: HashMap<String, qid_core::aauth::PersonTokenInteraction>,
-    #[serde(default)]
     aauth_person_token_grants: HashMap<String, qid_core::aauth::PersonTokenConsentGrant>,
     /// Observed agent signatures for replay protection: length-prefixed
     /// (realm, issuer, key thumbprint, signature-digest hex) key to
-    /// `created + freshness window`. `serde(default)` keeps old files
-    /// loadable; entries prune opportunistically on each record.
-    #[serde(default)]
+    /// `created + freshness window`. Entries prune opportunistically on
+    /// each record.
     aauth_replay_signatures: HashMap<String, u64>,
     /// Derived on load and maintained with the rows under the store lock:
     /// code binding key -> interaction key.
     #[serde(skip)]
     aauth_person_token_code_index: HashMap<String, String>,
-    #[serde(default)]
     ciam_profiles: HashMap<String, CiamProgressiveProfile>,
     workload_identities: HashMap<String, WorkloadIdentity>,
-    #[serde(default)]
     workload_certificates: HashMap<String, WorkloadCertificate>,
     custom_domains: HashMap<String, CustomDomain>,
-    #[serde(default)]
     ciam_brands: HashMap<String, CiamBrand>,
     app_catalog_entries: HashMap<String, AppCatalogEntry>,
     marketplace_connectors: HashMap<String, MarketplaceConnector>,
     usage_billing_events: HashMap<String, UsageBillingEvent>,
     compliance_evidence_packs: HashMap<String, ComplianceEvidencePack>,
-    #[serde(default)]
     delegated_tenant_admins: HashMap<String, DelegatedTenantAdmin>,
-    #[serde(default)]
     iga_entitlements: HashMap<String, IgaEntitlementRecord>,
-    #[serde(default)]
     iga_access_packages: HashMap<String, IgaAccessPackageRecord>,
     iga_access_requests: HashMap<String, IgaAccessRequestRecord>,
     iga_approvals: HashMap<String, IgaApprovalRecord>,
     iga_access_grants: HashMap<String, IgaAccessGrantRecord>,
-    #[serde(default)]
     iga_jit_privilege_grants: HashMap<String, IgaJitPrivilegeGrantRecord>,
-    #[serde(default)]
     iga_access_review_campaigns: HashMap<String, IgaAccessReviewCampaignRecord>,
-    #[serde(default)]
     iga_access_review_decisions: HashMap<String, IgaAccessReviewDecisionRecord>,
-    #[serde(default)]
     iga_certifications: HashMap<String, IgaCertificationRecord>,
-    #[serde(default)]
     iga_findings: HashMap<String, IgaFindingRecord>,
-    #[serde(default)]
     admins: HashMap<String, Admin>,
-    #[serde(default)]
     admin_elevations: HashMap<String, AdminElevation>,
     // Derived on load and maintained with the rows under the store lock.
     #[serde(skip)]
     admin_elevation_expiries: BTreeSet<(u64, String)>,
-    #[serde(default)]
     admin_approvals: HashMap<String, AdminApproval>,
-    #[serde(default)]
     ssf_streams: HashMap<String, SsfStreamRecord>,
-    #[serde(default)]
     ssf_set_replay: HashMap<String, u64>,
-    #[serde(default)]
     siem_deliveries: HashMap<String, SiemDeliveryRecord>,
-    #[serde(default)]
     oidc_logout_deliveries: HashMap<String, OidcLogoutDeliveryRecord>,
     #[serde(skip)]
     oidc_logout_delivery_due: BTreeSet<(u64, String)>,
     #[serde(skip)]
     oidc_logout_delivery_expiries: BTreeSet<(u64, String)>,
-    #[serde(default)]
     relationship_tuples: Vec<RelationshipTuple>,
     audit_events: Vec<AuditEvent>,
     audit_retention_configs: HashMap<String, AuditRetentionConfig>,

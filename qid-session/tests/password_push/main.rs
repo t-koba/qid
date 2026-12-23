@@ -489,7 +489,7 @@ async fn account_cookie(f: &Fixture, user: &str) -> String {
     )
 }
 
-#[path = "../support/push_enrollment.rs"]
+#[path = "../support/push_enrollment/mod.rs"]
 mod enrollment;
 
 async fn resend(f: &Fixture, cookie: Option<&str>, d: &NotificationRequest) -> Response {

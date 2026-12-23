@@ -248,7 +248,7 @@ async fn eudi_wallet_presentation_round_trip() {
     let holder = ephemeral_holder();
     let holder_private_jwk = holder_private_jwk(&holder);
 
-    let config = verifier_config(verifier_x5c);
+    let config = verifier_config(verifier_x5c, common::VerifierLimits::default());
     // The verifier is configured for exactly the email claim; the EUDI
     // harness independently requires the resolved DCQL to ask only for it.
     assert_eq!(

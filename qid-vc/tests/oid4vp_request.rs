@@ -6,7 +6,7 @@ use axum::{
     http::{Method, Request, StatusCode},
 };
 use http_body_util::BodyExt;
-use qid_core::{models::User, state::SharedState, test_helpers, util};
+use qid_core::{models::User, state::SharedState, util};
 use qid_crypto::{LocalSigner, jwk::generate_es256};
 use qid_oauth::endpoints::{TokenIssueClaims, issue_access_token};
 use qid_storage::{SqlRepository, prelude::*};
@@ -24,59 +24,6 @@ const REQUEST_URI_BASE: &str = "https://id.example.com/vc/v1/verifier/request";
 const CLIENT_ID: &str = "x509_san_dns:verifier.example.com";
 const RESPONSE_URI: &str = "https://verifier.example.com/direct_post";
 const VCT: &str = "https://id.example.com/vc/v1/types/qid_identity/v1";
-
-fn verifier_config_with_ttl(ttl: u64) -> qid_core::config::QidConfig {
-    let mut config = test_helpers::test_config();
-    config.realms[0].id = "verifier".to_string();
-    config.realms[0].issuer = "https://id.example.com/realms/verifier".to_string();
-    let mut issuer_realm = config.realms[0].clone();
-    issuer_realm.id = "issuer".to_string();
-    issuer_realm.issuer = "https://id.example.com/realms/issuer".to_string();
-    issuer_realm.protocols.vc.verifier = qid_core::config::VcVerifierConfig::default();
-    issuer_realm.protocols.vc.issuer_key_ref = Some("vc-issuer".to_string());
-    config.realms.push(issuer_realm);
-    config.realms[0].protocols.vc.verifier = qid_core::config::VcVerifierConfig {
-        enabled: true,
-        client_id: Some(CLIENT_ID.to_string()),
-        verifier_key_ref: Some("vc-verifier".to_string()),
-        x5c: common::test_x5c(),
-        issuer_realm_id: Some("issuer".to_string()),
-        vct: Some(VCT.to_string()),
-        requested_claims: vec!["email".to_string()],
-        client_metadata: Some(common::test_client_metadata()),
-        request_uri_base: Some(REQUEST_URI_BASE.to_string()),
-        response_uri: Some(RESPONSE_URI.to_string()),
-        session_ttl_seconds: Some(ttl),
-        request_audience: Some(REQUEST_AUDIENCE.to_string()),
-        max_presentation_bytes: Some(65_536),
-        key_binding_max_age_seconds: Some(300),
-        clock_skew_seconds: Some(60),
-    };
-    config.crypto.keyrings = vec![
-        qid_core::config::KeyringConfig {
-            name: "oidc-primary".into(),
-            realm_id: None,
-            purposes: vec!["oidc_token".into()],
-            signer: Default::default(),
-            rotation: Default::default(),
-        },
-        qid_core::config::KeyringConfig {
-            name: "vc-verifier".into(),
-            realm_id: Some("verifier".into()),
-            purposes: vec!["other:vc_verifier".into()],
-            signer: Default::default(),
-            rotation: Default::default(),
-        },
-        qid_core::config::KeyringConfig {
-            name: "vc-issuer".into(),
-            realm_id: Some("issuer".into()),
-            purposes: vec!["other:vc_issuer".into()],
-            signer: Default::default(),
-            rotation: Default::default(),
-        },
-    ];
-    config
-}
 
 async fn setup_with_ttl(ttl: u64) -> (Router, Arc<SharedState<SqlRepository>>, User, User, TestDb) {
     let db = TestDb::new().await;
@@ -117,7 +64,13 @@ async fn setup_with_ttl(ttl: u64) -> (Router, Arc<SharedState<SqlRepository>>, U
     repo.create_user(&issuer_user).await.unwrap();
 
     let signer = Arc::new(LocalSigner::from_secret("test", b"test-secret-for-vc"));
-    let config = verifier_config_with_ttl(ttl);
+    let config = common::verifier_config(
+        common::test_x5c(),
+        common::VerifierLimits {
+            session_ttl_seconds: ttl,
+            ..Default::default()
+        },
+    );
     let mut state = SharedState::new(config, repo, signer, serde_json::json!({})).unwrap();
     let holder = generate_es256("vc-verifier").unwrap();
     state.vc_verifier_signers.insert(

@@ -564,7 +564,11 @@ async fn in_file_wallet_presentation_round_trip() {
         verifier_user,
         holder_user,
         db,
-    } = verifier_fixture(verifier_config(verifier_x5c), &verifier_pem).await;
+    } = verifier_fixture(
+        verifier_config(verifier_x5c, common::VerifierLimits::default()),
+        &verifier_pem,
+    )
+    .await;
 
     let compact = issue_holder_credential(&state, &app, &holder, &holder_user).await;
     // Split the compact credential into its issuer JWT and disclosures.

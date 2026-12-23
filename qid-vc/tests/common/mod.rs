@@ -50,7 +50,23 @@ pub fn test_client_metadata() -> serde_json::Value {
     })
 }
 
-pub fn verifier_config(x5c: Vec<String>) -> qid_core::config::QidConfig {
+/// The verifier settings the OID4VP test binaries vary.
+#[derive(Clone, Copy)]
+pub struct VerifierLimits {
+    pub session_ttl_seconds: u64,
+    pub max_presentation_bytes: usize,
+}
+
+impl Default for VerifierLimits {
+    fn default() -> Self {
+        Self {
+            session_ttl_seconds: 600,
+            max_presentation_bytes: 65_536,
+        }
+    }
+}
+
+pub fn verifier_config(x5c: Vec<String>, limits: VerifierLimits) -> qid_core::config::QidConfig {
     let mut config = test_helpers::test_config();
     config.realms[0].id = "verifier".to_string();
     config.realms[0].issuer = "https://id.example.com/realms/verifier".to_string();
@@ -72,9 +88,9 @@ pub fn verifier_config(x5c: Vec<String>) -> qid_core::config::QidConfig {
         client_metadata: Some(test_client_metadata()),
         request_uri_base: Some(REQUEST_URI_BASE.to_string()),
         response_uri: Some(RESPONSE_URI.to_string()),
-        session_ttl_seconds: Some(600),
+        session_ttl_seconds: Some(limits.session_ttl_seconds),
         request_audience: Some(REQUEST_AUDIENCE.to_string()),
-        max_presentation_bytes: Some(65_536),
+        max_presentation_bytes: Some(limits.max_presentation_bytes),
         key_binding_max_age_seconds: Some(300),
         clock_skew_seconds: Some(60),
     };

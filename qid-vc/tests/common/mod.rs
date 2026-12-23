@@ -569,6 +569,73 @@ pub fn build_presentation(
     format!("{sd_part}{kb_jwt}")
 }
 
+/// Creates the `verifier` and `issuer` realms the OID4VP verifier tests run
+/// against.
+pub async fn create_verifier_realms(repo: &SqlRepository) {
+    let tenant: qid_core::tenant::TenantId = "tenant-1".into();
+    for realm in ["verifier", "issuer"] {
+        let realm_id: qid_core::tenant::RealmId = realm.into();
+        repo.create_realm(
+            &tenant,
+            &realm_id,
+            &format!("https://id.example.com/realms/{realm}"),
+            Some(&format!("{realm} realm")),
+        )
+        .await
+        .unwrap();
+    }
+}
+
+/// Verifier router, state and fresh wallet-facing credential fixture.
+pub struct VerifierApp {
+    pub app: Router,
+    pub state: Arc<SharedState<SqlRepository>>,
+    pub fixture: Fixture,
+}
+
+/// Registers the verifier, issuer and holder signers in shared state, builds
+/// the verifier router with `limits` applied and a fresh credential record.
+pub async fn verifier_app(repo: Arc<SqlRepository>, limits: VerifierLimits) -> VerifierApp {
+    let signer = Arc::new(LocalSigner::from_secret("test", b"test-secret-for-vc"));
+    let config = verifier_config(test_x5c(), limits);
+    let mut state = SharedState::new(config, repo, signer, serde_json::json!({})).unwrap();
+    let verifier_key = generate_es256("vc-verifier").unwrap();
+    state.vc_verifier_signers.insert(
+        "verifier".into(),
+        Arc::new(
+            LocalSigner::from_ec_pem("vc-verifier", verifier_key.private_pem.as_bytes()).unwrap(),
+        ),
+    );
+    let issuer_key = generate_es256("vc-issuer").unwrap();
+    let issuer_signer =
+        Arc::new(LocalSigner::from_ec_pem("vc-issuer", issuer_key.private_pem.as_bytes()).unwrap());
+    state
+        .vc_issuer_signers
+        .insert("issuer".into(), issuer_signer.clone());
+    let holder = generate_es256("test-holder").unwrap();
+    let holder_signer =
+        LocalSigner::from_ec_pem("test-holder", holder.private_pem.as_bytes()).unwrap();
+    let now = util::now_seconds();
+    let credential_id = format!("cred-{}", ulid::Ulid::new());
+    let fixture = Fixture {
+        issuer_signer,
+        holder_signer,
+        holder_jwk: holder.public_jwk,
+        credential_id: credential_id.clone(),
+        status_endpoint: format!("https://id.example.com/vc/v1/status/{credential_id}"),
+        subject: "holder-user".to_string(),
+        issued_at: now,
+        expires_at: now + 3600,
+    };
+    let state = Arc::new(state);
+    let app = qid_vc::vc_routes::<SqlRepository>().with_state(state.clone());
+    VerifierApp {
+        app,
+        state,
+        fixture,
+    }
+}
+
 /// Verifier/issuer realms, users, signers and router shared by the wallet
 /// interop tests. The caller keeps `db` alive for the test's lifetime and
 /// closes it at the end.
@@ -586,18 +653,7 @@ pub async fn verifier_fixture(
 ) -> VerifierFixture {
     let db = TestDb::new().await;
     let repo = Arc::new(db.repo.clone());
-    let tenant: qid_core::tenant::TenantId = "tenant-1".into();
-    for realm in ["verifier", "issuer"] {
-        let realm_id: qid_core::tenant::RealmId = realm.into();
-        repo.create_realm(
-            &tenant,
-            &realm_id,
-            &format!("https://id.example.com/realms/{realm}"),
-            Some(&format!("{realm} realm")),
-        )
-        .await
-        .unwrap();
-    }
+    create_verifier_realms(&repo).await;
     let verifier_user = User {
         id: "verifier-user".to_string(),
         realm_id: "verifier".to_string(),
@@ -702,18 +758,7 @@ pub async fn initiate_verification(
     verifier_user: &User,
 ) -> Initiation {
     let token = issue_request_token(state, verifier_user).await;
-    let initiation = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/vc/v1/verifier/request")
-                .header("authorization", format!("Bearer {token}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let initiation = post_verifier_request(app, &token).await;
     assert_eq!(initiation.status(), StatusCode::OK);
     let body = initiation.into_body().collect().await.unwrap().to_bytes();
     let initiation_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
@@ -733,4 +778,20 @@ pub async fn initiate_verification(
         "request_uri keeps its qid path"
     );
     initiation
+}
+
+/// Posts an empty-body request to the verifier request endpoint with `token`
+/// as the bearer credential.
+pub async fn post_verifier_request(app: &Router, token: &str) -> axum::response::Response {
+    app.clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/vc/v1/verifier/request")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap()
 }

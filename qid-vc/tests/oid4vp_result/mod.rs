@@ -17,7 +17,6 @@ use qid_core::{
     state::SharedState,
     util,
 };
-use qid_crypto::{LocalSigner, jwk::generate_es256};
 use qid_oauth::endpoints::{TokenIssueClaims, issue_access_token};
 use qid_storage::{SqlRepository, prelude::*};
 use std::collections::HashMap;
@@ -30,7 +29,10 @@ use tower::ServiceExt;
 #[path = "../common/mod.rs"]
 mod common;
 
-use common::{Fixture, TestDb, build_presentation};
+use common::{
+    Fixture, TestDb, VerifierApp, build_presentation, create_verifier_realms,
+    post_verifier_request, verifier_app,
+};
 
 const REQUEST_AUDIENCE: &str = "api://qid/vc-verifier-request";
 const OTHER_AUDIENCE: &str = "api://qid/other";
@@ -56,18 +58,7 @@ async fn setup(
 ) {
     let db = TestDb::new().await;
     let repo = Arc::new(db.repo.clone());
-    let tenant: qid_core::tenant::TenantId = "tenant-1".into();
-    for realm in ["verifier", "issuer"] {
-        let realm_id: qid_core::tenant::RealmId = realm.into();
-        repo.create_realm(
-            &tenant,
-            &realm_id,
-            &format!("https://id.example.com/realms/{realm}"),
-            Some(&format!("{realm} realm")),
-        )
-        .await
-        .unwrap();
-    }
+    create_verifier_realms(&repo).await;
     let requester = User {
         id: "requester-user".to_string(),
         realm_id: "verifier".to_string(),
@@ -91,45 +82,18 @@ async fn setup(
     repo.create_user(&requester).await.unwrap();
     repo.create_user(&other_user).await.unwrap();
 
-    let signer = Arc::new(LocalSigner::from_secret("test", b"test-secret-for-vc"));
-    let config = common::verifier_config(
-        common::test_x5c(),
+    let VerifierApp {
+        app,
+        state,
+        fixture,
+    } = verifier_app(
+        repo,
         common::VerifierLimits {
             session_ttl_seconds: ttl,
             ..Default::default()
         },
-    );
-    let mut state = SharedState::new(config, repo, signer, serde_json::json!({})).unwrap();
-    let verifier_key = generate_es256("vc-verifier").unwrap();
-    state.vc_verifier_signers.insert(
-        "verifier".into(),
-        Arc::new(
-            LocalSigner::from_ec_pem("vc-verifier", verifier_key.private_pem.as_bytes()).unwrap(),
-        ),
-    );
-    let issuer_key = generate_es256("vc-issuer").unwrap();
-    let issuer_signer =
-        Arc::new(LocalSigner::from_ec_pem("vc-issuer", issuer_key.private_pem.as_bytes()).unwrap());
-    state
-        .vc_issuer_signers
-        .insert("issuer".into(), issuer_signer.clone());
-    let holder = generate_es256("test-holder").unwrap();
-    let holder_signer =
-        LocalSigner::from_ec_pem("test-holder", holder.private_pem.as_bytes()).unwrap();
-    let now = util::now_seconds();
-    let credential_id = format!("cred-{}", ulid::Ulid::new());
-    let fixture = Fixture {
-        issuer_signer,
-        holder_signer,
-        holder_jwk: holder.public_jwk,
-        credential_id: credential_id.clone(),
-        status_endpoint: format!("https://id.example.com/vc/v1/status/{credential_id}"),
-        subject: "holder-user".to_string(),
-        issued_at: now,
-        expires_at: now + 3600,
-    };
-    let state = Arc::new(state);
-    let app = qid_vc::vc_routes::<SqlRepository>().with_state(state.clone());
+    )
+    .await;
     (app, state, requester, other_user, fixture, db)
 }
 
@@ -172,17 +136,7 @@ async fn issue_token(
 }
 
 async fn post_initiation(app: Router, token: &str) -> (StatusCode, serde_json::Value) {
-    let response = app
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/vc/v1/verifier/request")
-                .header("authorization", format!("Bearer {token}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let response = post_verifier_request(&app, token).await;
     let status = response.status();
     let body = response.into_body().collect().await.unwrap().to_bytes();
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();

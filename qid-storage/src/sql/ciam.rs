@@ -864,18 +864,17 @@ impl CiamRepository for SqlRepository {
         let Some((user_id, public_key, created, expires, revoked)) = row else {
             return Ok(None);
         };
-        Ok(Some(AgentEnrollment {
-            realm_id: realm.0.clone(),
-            person_server_issuer: issuer.into(),
-            agent_id: agent_id.into(),
+        Self::agent_enrollment_from_row(
+            realm,
+            issuer,
+            agent_id.into(),
             user_id,
-            public_key_jwk: serde_json::from_str(&public_key).map_err(|_| QidError::Internal {
-                message: "invalid stored aauth enrollment key".into(),
-            })?,
-            created_at_epoch_seconds: created.try_into().unwrap_or_default(),
-            expires_at_epoch_seconds: expires.try_into().unwrap_or_default(),
-            revoked_at_epoch_seconds: revoked.map(|value| value as u64),
-        }))
+            &public_key,
+            created,
+            expires,
+            revoked,
+        )
+        .map(Some)
     }
 
     async fn aauth_agent_enrollment_by_thumbprint(
@@ -898,18 +897,17 @@ impl CiamRepository for SqlRepository {
         let Some((user_id, agent_id, public_key, created, expires, revoked)) = row else {
             return Ok(None);
         };
-        Ok(Some(AgentEnrollment {
-            realm_id: realm.0.clone(),
-            person_server_issuer: issuer.into(),
+        Self::agent_enrollment_from_row(
+            realm,
+            issuer,
             agent_id,
             user_id,
-            public_key_jwk: serde_json::from_str(&public_key).map_err(|_| QidError::Internal {
-                message: "invalid stored aauth enrollment key".into(),
-            })?,
-            created_at_epoch_seconds: created.try_into().unwrap_or_default(),
-            expires_at_epoch_seconds: expires.try_into().unwrap_or_default(),
-            revoked_at_epoch_seconds: revoked.map(|value| value as u64),
-        }))
+            &public_key,
+            created,
+            expires,
+            revoked,
+        )
+        .map(Some)
     }
 
     async fn list_aauth_agent_enrollments(
@@ -925,20 +923,16 @@ impl CiamRepository for SqlRepository {
         .bind(realm.as_str()).bind(issuer).bind(user_id).fetch_all(&self.pool).await.map_err(storage_to_qid_error)?;
         rows.into_iter()
             .map(|(agent_id, public_key, created, expires, revoked)| {
-                Ok(AgentEnrollment {
-                    realm_id: realm.0.clone(),
-                    person_server_issuer: issuer.into(),
+                Self::agent_enrollment_from_row(
+                    realm,
+                    issuer,
                     agent_id,
-                    user_id: user_id.into(),
-                    public_key_jwk: serde_json::from_str(&public_key).map_err(|_| {
-                        QidError::Internal {
-                            message: "invalid stored aauth enrollment key".into(),
-                        }
-                    })?,
-                    created_at_epoch_seconds: created.try_into().unwrap_or_default(),
-                    expires_at_epoch_seconds: expires.try_into().unwrap_or_default(),
-                    revoked_at_epoch_seconds: revoked.map(|value| value as u64),
-                })
+                    user_id.into(),
+                    &public_key,
+                    created,
+                    expires,
+                    revoked,
+                )
             })
             .collect()
     }
@@ -956,20 +950,16 @@ impl CiamRepository for SqlRepository {
         rows.into_iter()
             .map(
                 |(agent_id, user_id, public_key, created, expires, revoked)| {
-                    Ok(AgentEnrollment {
-                        realm_id: realm.0.clone(),
-                        person_server_issuer: issuer.into(),
+                    Self::agent_enrollment_from_row(
+                        realm,
+                        issuer,
                         agent_id,
                         user_id,
-                        public_key_jwk: serde_json::from_str(&public_key).map_err(|_| {
-                            QidError::Internal {
-                                message: "invalid stored aauth enrollment key".into(),
-                            }
-                        })?,
-                        created_at_epoch_seconds: created.try_into().unwrap_or_default(),
-                        expires_at_epoch_seconds: expires.try_into().unwrap_or_default(),
-                        revoked_at_epoch_seconds: revoked.map(|value| value as u64),
-                    })
+                        &public_key,
+                        created,
+                        expires,
+                        revoked,
+                    )
                 },
             )
             .collect()
@@ -1009,20 +999,18 @@ impl CiamRepository for SqlRepository {
             .await
             .map_err(storage_to_qid_error)?;
             match row {
-                Some((user_id, public_key, created, expires, revoked)) => Some(AgentEnrollment {
-                    realm_id: realm.0.clone(),
-                    person_server_issuer: issuer.into(),
-                    agent_id: agent_id.into(),
-                    user_id,
-                    public_key_jwk: serde_json::from_str(&public_key).map_err(|_| {
-                        QidError::Internal {
-                            message: "invalid stored aauth enrollment key".into(),
-                        }
-                    })?,
-                    created_at_epoch_seconds: created.try_into().unwrap_or_default(),
-                    expires_at_epoch_seconds: expires.try_into().unwrap_or_default(),
-                    revoked_at_epoch_seconds: revoked.map(|value| value as u64),
-                }),
+                Some((user_id, public_key, created, expires, revoked)) => {
+                    Some(Self::agent_enrollment_from_row(
+                        realm,
+                        issuer,
+                        agent_id.into(),
+                        user_id,
+                        &public_key,
+                        created,
+                        expires,
+                        revoked,
+                    )?)
+                }
                 None => None,
             }
         };
@@ -1709,6 +1697,34 @@ impl CiamRepository for SqlRepository {
 }
 
 impl SqlRepository {
+    fn agent_enrollment_from_row(
+        realm: &RealmId,
+        issuer: &str,
+        agent_id: String,
+        user_id: String,
+        public_key: &str,
+        created: i64,
+        expires: i64,
+        revoked: Option<i64>,
+    ) -> QidResult<AgentEnrollment> {
+        let enrollment = AgentEnrollment {
+            realm_id: realm.0.clone(),
+            person_server_issuer: issuer.into(),
+            agent_id,
+            user_id,
+            public_key_jwk: serde_json::from_str(public_key).map_err(|_| QidError::Internal {
+                message: "invalid stored aauth enrollment key".into(),
+            })?,
+            created_at_epoch_seconds: created.try_into().unwrap_or_default(),
+            expires_at_epoch_seconds: expires.try_into().unwrap_or_default(),
+            revoked_at_epoch_seconds: revoked.map(|value| value as u64),
+        };
+        enrollment.validate().map_err(|_| QidError::Internal {
+            message: "invalid stored aauth enrollment".into(),
+        })?;
+        Ok(enrollment)
+    }
+
     pub(super) async fn backfill_aauth_enrollment_thumbprints(
         &self,
     ) -> Result<(), sqlx::migrate::MigrateError> {

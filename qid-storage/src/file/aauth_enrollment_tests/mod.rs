@@ -68,7 +68,7 @@ async fn seed(repo: &impl crate::Repository) {
         .unwrap();
 }
 
-mod legacy;
+mod invalid;
 mod lifecycle;
 mod lookup;
 mod migration;

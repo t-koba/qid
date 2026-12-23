@@ -298,6 +298,7 @@ mod ciba;
 mod dcr;
 mod device_flow;
 mod introspect;
+mod polling;
 mod revoke;
 mod token;
 mod token_grant;

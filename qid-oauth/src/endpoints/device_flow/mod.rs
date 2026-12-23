@@ -593,35 +593,19 @@ pub(crate) async fn device_code_grant<R: Repository>(
     ))
 }
 
-const MAX_POLL_INTERVAL_SECONDS: u64 = 60;
-
 async fn enforce_device_poll_interval<R: Repository>(
     state: &SharedState<R>,
     device_code_hash: &str,
     grant: &DeviceAuthorizationGrant,
     now: u64,
 ) -> QidResult<()> {
-    let next_interval = if let Some(last_poll_at) = grant.last_poll_at {
-        let earliest_next_poll = last_poll_at.saturating_add(grant.poll_interval_seconds);
-        if now < earliest_next_poll {
-            grant
-                .poll_interval_seconds
-                .saturating_add(5)
-                .min(MAX_POLL_INTERVAL_SECONDS)
-        } else {
-            grant.poll_interval_seconds
-        }
-    } else {
-        grant.poll_interval_seconds
-    };
+    let (next_interval, too_early) =
+        super::polling::next_poll_interval(grant.last_poll_at, grant.poll_interval_seconds, now);
     state
         .repo
         .record_device_authorization_poll(device_code_hash, now, next_interval)
         .await?;
-    if grant
-        .last_poll_at
-        .is_some_and(|last_poll_at| now < last_poll_at.saturating_add(grant.poll_interval_seconds))
-    {
+    if too_early {
         return Err(QidError::Unauthorized {
             message: "slow_down".to_string(),
         });

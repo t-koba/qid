@@ -68,6 +68,12 @@ platform's compiler, SDK, and system headers.
 the same release checks and uploads artifacts without publishing a GitHub
 Release.
 
+`ci.yml`, `test.yml` and `security.yml` share one concurrency group per
+workflow and ref with `cancel-in-progress: false`: one run of each proceeds at a
+time on a branch, a request made meanwhile waits, and a newer request replaces
+the waiting one, so commits made during a run are checked together by the next
+run. Release tags, other branches and pull requests form separate groups.
+
 `ci-job-timings.yml` reports observed runner-wall seconds and job-minutes from
 Jobs API start/end timestamps, not billing or workflow elapsed time. Its report
 job has a configurable five-minute timeout. It shows

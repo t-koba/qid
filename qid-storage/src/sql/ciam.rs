@@ -167,7 +167,7 @@ impl CiamRepository for SqlRepository {
             .map_err(storage_to_qid_error)?;
             if owner.as_deref() != Some(realm_id.as_str()) {
                 return Err(QidError::NotFound {
-                    resource: format!("CIAM verification challenge {id}"),
+                    resource: crate::domain::resource::ciam_verification_challenge(id),
                 });
             }
             return Err(QidError::Conflict {
@@ -549,7 +549,7 @@ impl CiamRepository for SqlRepository {
                     .map_err(storage_to_qid_error)?;
             if exists.is_none() {
                 return Err(QidError::NotFound {
-                    resource: format!("password reset token {id}"),
+                    resource: crate::domain::resource::password_reset_token(Some(id)),
                 });
             }
             return Err(QidError::Conflict {
@@ -595,7 +595,7 @@ impl CiamRepository for SqlRepository {
             let token = row
                 .map(PasswordResetToken::from)
                 .ok_or_else(|| QidError::NotFound {
-                    resource: "password reset token".into(),
+                    resource: crate::domain::resource::password_reset_token(None),
                 })?;
             crate::domain::validate_password_reset(
                 &token,
@@ -725,7 +725,7 @@ impl CiamRepository for SqlRepository {
         .map_err(storage_to_qid_error)?;
         if owner.is_none() {
             return Err(QidError::NotFound {
-                resource: "attestation owner".into(),
+                resource: crate::domain::resource::attestation_owner(),
             });
         }
         sqlx::query("INSERT INTO ciam_attestations (user_id, realm_id, trust_framework, verified_at, expires_at, claims_json) VALUES ($1,$2,$3,$4,$5,$6) \
@@ -832,7 +832,7 @@ impl CiamRepository for SqlRepository {
         .map_err(storage_to_qid_error)?;
         if owner.is_none() {
             return Err(QidError::NotFound {
-                resource: "aauth enrollment owner".into(),
+                resource: crate::domain::resource::aauth_enrollment_owner(),
             });
         }
         sqlx::query("INSERT INTO aauth_agent_enrollments (realm_id, person_server_issuer, agent_id, user_id, public_key_jwk, key_thumbprint, key_thumbprint_checked, created_at, expires_at, revoked_at) VALUES ($1,$2,$3,$4,$5,$6,1,$7,$8,$9) \
@@ -1078,7 +1078,7 @@ impl CiamRepository for SqlRepository {
         .map_err(storage_to_qid_error)?;
         if owner.is_none() {
             return Err(QidError::NotFound {
-                resource: "aauth person token interaction owner".into(),
+                resource: crate::domain::resource::aauth_person_token_interaction_owner(),
             });
         }
         let enrollment: Option<(String, String, i64, i64, Option<i64>)> =
@@ -1118,7 +1118,7 @@ impl CiamRepository for SqlRepository {
             interaction,
         ) {
             return Err(QidError::NotFound {
-                resource: "aauth person token interaction owner".into(),
+                resource: crate::domain::resource::aauth_person_token_interaction_owner(),
             });
         }
         // Serialize writers for the same interaction tuple on PostgreSQL: the

@@ -67,7 +67,7 @@ impl WorkloadRepository for FileRepository {
             .is_some_and(|stored| stored.realm_id == realm_id.0);
         if !owned {
             return Err(QidError::NotFound {
-                resource: format!("workload identity {id}"),
+                resource: crate::domain::resource::workload_identity(id),
             });
         }
         store.workload_identities.remove(id);
@@ -159,7 +159,7 @@ impl WorkloadRepository for FileRepository {
             .filter(|certificate| certificate.realm_id == realm_id.0)
             .cloned()
             .ok_or_else(|| QidError::NotFound {
-                resource: format!("workload certificate {id}"),
+                resource: crate::domain::resource::workload_certificate(id),
             })?;
         updated.revoked_at = Some(revoked_at);
         updated.validate()?;

@@ -81,7 +81,9 @@ impl ServiceAccountRepository for FileRepository {
         let mut store = self.store.write().await;
         let accounts = &store.service_accounts;
         if realm.is_some_and(|r| accounts.get(id).is_none_or(|a| a.realm_id != r)) {
-            return crate::ownership::ensure_row_present(0, || format!("service account {id}"));
+            return crate::ownership::ensure_row_present(0, || {
+                crate::domain::resource::service_account(id)
+            });
         }
         store.remove_service_account(id);
         drop(store);

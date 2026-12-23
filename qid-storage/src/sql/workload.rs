@@ -70,7 +70,7 @@ impl WorkloadRepository for SqlRepository {
             .await
             .map_err(storage_to_qid_error)?;
         crate::ownership::ensure_row_present(result.rows_affected(), || {
-            format!("workload identity {id}")
+            crate::domain::resource::workload_identity(id)
         })?;
         Ok(())
     }
@@ -190,7 +190,7 @@ impl WorkloadRepository for SqlRepository {
             .map_err(storage_to_qid_error)?;
             let Some(issued_at) = issued_at else {
                 return Err(QidError::NotFound {
-                    resource: format!("workload certificate {id}"),
+                    resource: crate::domain::resource::workload_certificate(id),
                 });
             };
             if revoked_at < issued_at as u64 {

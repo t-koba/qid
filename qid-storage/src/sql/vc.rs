@@ -87,7 +87,7 @@ impl VcRepository for SqlRepository {
         .await
         .map_err(storage_to_qid_error)?;
         crate::ownership::ensure_row_present(result.rows_affected(), || {
-            "VC credential status".to_string()
+            crate::domain::resource::vc_credential_status()
         })?;
         Ok(())
     }

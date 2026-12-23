@@ -144,7 +144,7 @@ impl UserRepository for FileRepository {
             || !store.credentials_password.contains_key(&cred.user_id)
         {
             return Err(QidError::NotFound {
-                resource: format!("password credential {}", cred.user_id),
+                resource: crate::domain::resource::password_credential(&cred.user_id),
             });
         }
         store

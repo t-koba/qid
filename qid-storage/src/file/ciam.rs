@@ -143,7 +143,7 @@ impl CiamRepository for FileRepository {
                 .get_mut(&id)
                 .filter(|challenge| challenge.realm_id == realm_id.0)
                 .ok_or_else(|| QidError::NotFound {
-                    resource: format!("CIAM verification challenge {id}"),
+                    resource: crate::domain::resource::ciam_verification_challenge(&id),
                 })?;
             if !qid_core::util::constant_time_eq(
                 challenge.code_hash.as_bytes(),
@@ -593,7 +593,7 @@ impl CiamRepository for FileRepository {
                     .password_reset_tokens
                     .get_mut(&id)
                     .ok_or_else(|| QidError::NotFound {
-                        resource: format!("password reset token {id}"),
+                        resource: crate::domain::resource::password_reset_token(Some(&id)),
                     })?;
             if token.consumed_at_epoch_seconds.is_some() {
                 return Err(QidError::Conflict {
@@ -756,7 +756,7 @@ impl CiamRepository for FileRepository {
         self.change_attestations(Some(audit), move |store| {
             if !store.owns_attestation(&snapshot) {
                 return Err(QidError::NotFound {
-                    resource: "attestation owner".into(),
+                    resource: crate::domain::resource::attestation_owner(),
                 });
             }
             Ok(vec![(snapshot.user_id.clone(), Some(snapshot))])
@@ -839,7 +839,7 @@ impl CiamRepository for FileRepository {
         self.change_aauth_enrollments(Some(audit), move |store| {
             if !store.owns_aauth_enrollment(&enrollment) {
                 return Err(QidError::NotFound {
-                    resource: "aauth enrollment owner".into(),
+                    resource: crate::domain::resource::aauth_enrollment_owner(),
                 });
             }
             Ok(vec![(
@@ -1019,7 +1019,7 @@ impl CiamRepository for FileRepository {
         let mut store = self.store.clone().write_owned().await;
         if !store.aauth_person_token_interaction_matches(&interaction) {
             return Err(QidError::NotFound {
-                resource: "aauth person token interaction owner".into(),
+                resource: crate::domain::resource::aauth_person_token_interaction_owner(),
             });
         }
         let enrollment_key = enrollment_key(
@@ -1037,7 +1037,7 @@ impl CiamRepository for FileRepository {
         );
         if !matches_enrollment {
             return Err(QidError::NotFound {
-                resource: "aauth person token interaction owner".into(),
+                resource: crate::domain::resource::aauth_person_token_interaction_owner(),
             });
         }
         let key = person_token_interaction_key(
@@ -1652,7 +1652,7 @@ impl FileRepository {
             .password_reset_tokens
             .get_mut(id)
             .ok_or_else(|| QidError::NotFound {
-                resource: "password reset token".into(),
+                resource: crate::domain::resource::password_reset_token(None),
             })?;
         crate::domain::validate_password_reset(
             token,

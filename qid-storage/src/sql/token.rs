@@ -18,7 +18,7 @@ async fn owned_code(db: &SqlRepository, code: &AuthorizationCode) -> QidResult<A
         .await?
         .filter(|stored| crate::domain::auth_code_owner_matches(stored, code))
         .ok_or_else(|| QidError::NotFound {
-            resource: format!("authorization code {}", code.code_hash),
+            resource: crate::domain::resource::authorization_code(&code.code_hash),
         })
 }
 
@@ -255,7 +255,7 @@ impl TokenRepository for SqlRepository {
             .await?
             .filter(|family| family.realm_id == realm_id)
             .ok_or_else(|| QidError::NotFound {
-                resource: format!("token family {id}"),
+                resource: crate::domain::resource::token_family(id),
             })?;
         validate_token_family_rotation(&family, expected_refresh_hash, refresh_hash)?;
         // Predicate missed but validation passed (unreachable under the
@@ -443,7 +443,7 @@ impl TokenRepository for SqlRepository {
                 .map_err(storage_to_qid_error)?;
         if result.rows_affected() == 0 && self.get_par_request(request_uri).await?.is_none() {
             return Err(QidError::NotFound {
-                resource: format!("PAR request {request_uri}"),
+                resource: crate::domain::resource::par_request(request_uri),
             });
         }
         crate::ownership::ensure_upsert_applied(

@@ -85,7 +85,7 @@ impl ServiceAccountRepository for SqlRepository {
             return Ok(());
         }
         crate::ownership::ensure_row_present(result.rows_affected(), || {
-            format!("service account {id}")
+            crate::domain::resource::service_account(id)
         })
     }
 }

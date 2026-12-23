@@ -1,5 +1,6 @@
 pub(crate) mod conflict;
 pub(crate) mod person_token;
+pub(crate) mod resource;
 
 use qid_core::{
     QidError, QidResult,

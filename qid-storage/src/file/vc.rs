@@ -66,7 +66,7 @@ impl VcRepository for FileRepository {
         let mut store = self.store.write().await;
         let Some(status) = store.vc_credential_statuses.get_mut(credential_id) else {
             return Err(QidError::NotFound {
-                resource: "VC credential status".to_string(),
+                resource: crate::domain::resource::vc_credential_status(),
             });
         };
         status.revoked = true;

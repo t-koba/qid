@@ -65,7 +65,7 @@ impl SaasRepository for FileRepository {
                 .get(&domain.realm_id)
                 .map(String::as_str),
             &domain.tenant_id,
-            "custom domain",
+            crate::domain::resource::CUSTOM_DOMAIN,
         )?;
         if store.custom_domains.values().any(|stored| {
             stored.id != domain.id && stored.hostname.eq_ignore_ascii_case(&domain.hostname)
@@ -376,7 +376,7 @@ impl SaasRepository for FileRepository {
             .get_mut(id)
             .filter(|admin| admin.tenant_id == tenant_id)
             .ok_or_else(|| QidError::NotFound {
-                resource: format!("delegated tenant admin {id}"),
+                resource: crate::domain::resource::delegated_tenant_admin(id),
             })?;
         admin.revoked = true;
         drop(store);

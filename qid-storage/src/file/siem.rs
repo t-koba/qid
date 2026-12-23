@@ -64,7 +64,7 @@ impl SiemDeliveryRepository for FileRepository {
             .siem_deliveries
             .get_mut(id)
             .ok_or_else(|| QidError::NotFound {
-                resource: format!("siem delivery {id}"),
+                resource: crate::domain::resource::siem_delivery(id),
             })?;
         delivery.status = status;
         delivery.attempts = attempts;

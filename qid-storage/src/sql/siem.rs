@@ -103,7 +103,7 @@ impl SiemDeliveryRepository for SqlRepository {
         .await
         .map_err(storage_to_qid_error)?;
         crate::ownership::ensure_row_present(result.rows_affected(), || {
-            format!("siem delivery {id}")
+            crate::domain::resource::siem_delivery(id)
         })?;
         Ok(())
     }

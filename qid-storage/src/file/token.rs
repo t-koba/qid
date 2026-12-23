@@ -202,7 +202,7 @@ impl TokenRepository for FileRepository {
             .get_mut(&code.code_hash)
             .filter(|stored| crate::domain::auth_code_owner_matches(stored, code))
             .ok_or_else(|| QidError::NotFound {
-                resource: format!("authorization code {}", code.code_hash),
+                resource: crate::domain::resource::authorization_code(&code.code_hash),
             })?;
         crate::domain::validate_authz_code_reuse(stored)?;
         stored.used = true;
@@ -284,7 +284,7 @@ impl TokenRepository for FileRepository {
             .get_mut(id)
             .filter(|family| family.realm_id == realm_id)
             .ok_or_else(|| QidError::NotFound {
-                resource: format!("token family {id}"),
+                resource: crate::domain::resource::token_family(id),
             })?;
         crate::domain::validate_token_family_rotation(family, expected_refresh_hash, refresh_hash)?;
         let previous_hash = family.current_refresh_hash.clone();
@@ -428,7 +428,7 @@ impl TokenRepository for FileRepository {
             .par_requests
             .get_mut(request_uri)
             .ok_or_else(|| QidError::NotFound {
-                resource: format!("PAR request {request_uri}"),
+                resource: crate::domain::resource::par_request(request_uri),
             })?;
         if req.used {
             return Err(QidError::Conflict {

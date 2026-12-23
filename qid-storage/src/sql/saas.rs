@@ -38,7 +38,7 @@ impl SaasRepository for SqlRepository {
         crate::domain::validate_realm_placement(
             realm_tenant.as_ref().map(|(tenant,)| tenant.as_str()),
             &domain.tenant_id,
-            "custom domain",
+            crate::domain::resource::CUSTOM_DOMAIN,
         )?;
         let result = sqlx::query(
             "INSERT INTO custom_domains (id, tenant_id, realm_id, hostname, certificate_ref, verified, verification_status, dns_challenge_name, dns_challenge_value, certificate_expires_at, certificate_renew_after, last_verified_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) \
@@ -440,7 +440,7 @@ impl SaasRepository for SqlRepository {
         .await
         .map_err(storage_to_qid_error)?;
         crate::ownership::ensure_row_present(result.rows_affected(), || {
-            format!("delegated tenant admin {id}")
+            crate::domain::resource::delegated_tenant_admin(id)
         })?;
         Ok(())
     }

@@ -14,7 +14,7 @@ mod device;
 mod introspection_revocation;
 #[path = "token_flows/jwt_bearer.rs"]
 mod jwt_bearer;
-#[path = "token_flows/pairwise.rs"]
+#[path = "token_flows/pairwise/mod.rs"]
 mod pairwise;
 #[path = "token_flows/token_exchange/mod.rs"]
 mod token_exchange;

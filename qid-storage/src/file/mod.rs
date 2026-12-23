@@ -4,11 +4,11 @@ use qid_core::{
     tenant::{RealmId, TenantId},
 };
 use serde::de::Error as _;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::io::ErrorKind;
-use std::ops::{Deref, DerefMut};
+use std::ops::Deref;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -81,85 +81,7 @@ struct DcrIatUseEntry {
     registrations: u32,
 }
 
-#[derive(Debug, Clone, Default)]
-struct DcrIatUses {
-    entries: HashMap<String, DcrIatUseEntry>,
-    migrated: bool,
-}
-
-impl DcrIatUses {
-    fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-}
-
-impl Deref for DcrIatUses {
-    type Target = HashMap<String, DcrIatUseEntry>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.entries
-    }
-}
-
-impl DerefMut for DcrIatUses {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.entries
-    }
-}
-
-impl Serialize for DcrIatUses {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        self.entries.serialize(serializer)
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum DcrIatUseData {
-    Current(HashMap<String, DcrIatUseEntry>),
-    Legacy(BTreeMap<String, HashMap<String, u64>>),
-}
-
-impl<'de> Deserialize<'de> for DcrIatUses {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        match DcrIatUseData::deserialize(deserializer)? {
-            DcrIatUseData::Current(entries) => Ok(Self {
-                entries,
-                migrated: false,
-            }),
-            DcrIatUseData::Legacy(buckets) => {
-                // Older files bucketed counts under expiry. Merge any repeated
-                // fingerprint to its max expiry and summed successful registrations.
-                let mut entries: HashMap<String, DcrIatUseEntry> = HashMap::new();
-                for (expiry_str, bucket) in buckets {
-                    let expiry = expiry_str.parse::<u64>().map_err(D::Error::custom)?;
-                    for (fingerprint, count) in bucket {
-                        let count = count.min(u32::MAX as u64) as u32;
-                        let entry = entries.entry(fingerprint).or_insert(DcrIatUseEntry {
-                            expires_at: expiry,
-                            registrations: 0,
-                        });
-                        entry.expires_at = entry.expires_at.max(expiry);
-                        entry.registrations = entry.registrations.saturating_add(count);
-                        if entry.registrations == 0 {
-                            entry.registrations = 1;
-                        }
-                    }
-                }
-                Ok(Self {
-                    entries,
-                    migrated: true,
-                })
-            }
-        }
-    }
-}
+type DcrIatUses = HashMap<String, DcrIatUseEntry>;
 
 impl Store {
     fn dcr_rebuild_index(&mut self) {
@@ -707,7 +629,6 @@ mod store_format;
 use index::index_loaded_store;
 use process_lock::{ProcessLock, acquire_process_lock};
 use store_format::encode_store_document;
-pub use store_format::migrate_legacy_file_store;
 #[cfg(test)]
 use store_format::{current_store_document, decode_current_store_bytes};
 use store_format::{parse_current_store, rekey_records};

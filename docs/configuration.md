@@ -584,9 +584,8 @@ so `url_env` names in config files must not use that prefix: setting such a vari
 read as a configuration override instead of a storage URL. The samples use
 `DATABASE_URL` and `STORAGE_CACHE_URL`.
 
-The file-backed JSON store uses a versioned format. Convert an existing
-unversioned store offline with [`qid-file-store-migrate`](operations.md#storage-and-migration)
-before starting a daemon version that requires the current format.
+The file-backed JSON store uses one versioned format; the daemon refuses any
+other version instead of converting it.
 
 `storage.file.flush_mode` controls the file-backed JSON backend:
 

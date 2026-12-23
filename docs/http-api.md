@@ -1842,10 +1842,7 @@ zero rejects every CSR request). See [configuration](configuration.md#workload-c
 Certificate metadata exposes `public_key_sha256`, the lower-case SHA-256 digest
 of the leaf SubjectPublicKeyInfo DER, and `x5t_s256`, the leaf DER digest.
 CSR issuance also stores `csr_sha256`, the SHA-256 of the exact accepted UTF-8
-`csr_pem` bytes; server-generated-key issuance has no CSR digest. Legacy File
-records with only the former `csr_sha256` key are converted to the public-key
-digest by `qid-file-store-migrate`; the daemon accepts only the current versioned
-file format. New records distinguish both fields. SQL migration adds a separate
+`csr_pem` bytes; server-generated-key issuance has no CSR digest. New records distinguish both fields. SQL migration adds a separate
 nullable CSR digest. A successful store is followed by an audit event attributed
 to the authenticated workload, containing the certificate ID and identity/digests,
 not CSR content. Listing and revocation use the existing authenticated lifecycle. Revocation is terminal per certificate ID: storing the same ID with `revoked_at` cleared is refused, and reissue uses a fresh ID so revoked certificate history is preserved.

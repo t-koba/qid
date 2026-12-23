@@ -1,7 +1,7 @@
 use super::*;
 
 #[tokio::test]
-async fn file_ciam_verification_attempts_survive_reopen_and_legacy_rows_default_zero() {
+async fn file_ciam_verification_attempts_survive_reopen() {
     let path =
         std::env::temp_dir().join(format!("qid_file_ciam_attempts_{}.json", ulid::Ulid::new()));
     let repo = setup_at(path.clone()).await;
@@ -41,25 +41,6 @@ async fn file_ciam_verification_attempts_survive_reopen_and_legacy_rows_default_
         .unwrap();
     assert_eq!(loaded.attempt_count, 1);
     drop(repo);
-
-    let stored: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-    let mut legacy = stored["store"].clone();
-    legacy["ciam_verification_challenges"][&challenge.id]
-        .as_object_mut()
-        .unwrap()
-        .remove("attempt_count");
-    let legacy_path = path.with_added_extension("legacy.json");
-    std::fs::write(&legacy_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
-    std::fs::remove_file(&path).unwrap();
-    qid_storage::migrate_legacy_file_store(&legacy_path, &path).unwrap();
-    let repo = FileRepository::new(path.to_str().unwrap()).await.unwrap();
-    let legacy = repo
-        .get_ciam_verification_challenge(&RealmId::from("test"), &challenge.id)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(legacy.attempt_count, 0);
 }
 
 #[tokio::test]
@@ -196,34 +177,6 @@ async fn file_polling_grant_targets_survive_reopen_and_legacy_records_default_em
         .unwrap();
     assert_eq!(loaded.resource, ciba.resource);
     assert_eq!(loaded.audience, ciba.audience);
-    drop(repo);
-    let stored: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    let mut legacy = stored["store"].clone();
-    for (table, key) in [
-        ("device_authorization_grants", "device"),
-        ("backchannel_authentication_grants", "ciba"),
-    ] {
-        let row = legacy[table][key].as_object_mut().unwrap();
-        row.remove("resource");
-        row.remove("audience");
-    }
-    let legacy_path = path.with_added_extension("legacy.json");
-    std::fs::write(&legacy_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
-    std::fs::remove_file(&path).unwrap();
-    qid_storage::migrate_legacy_file_store(&legacy_path, &path).unwrap();
-    let repo = FileRepository::new(path.to_str().unwrap()).await.unwrap();
-    let legacy = repo
-        .get_device_authorization_grant("device")
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(legacy.resource.is_empty() && legacy.audience.is_empty());
-    let legacy = repo
-        .get_backchannel_authentication_grant("ciba")
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(legacy.resource.is_empty() && legacy.audience.is_empty());
     drop(repo);
     let mut stored: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();

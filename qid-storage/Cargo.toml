@@ -23,7 +23,6 @@ qid-core = { workspace = true }
 rand = { workspace = true }
 rustix = { version = "1.1.6", features = ["fs"] }
 serde = { workspace = true }
-serde_ignored = { workspace = true }
 serde_json = { workspace = true }
 sqlx = { workspace = true }
 libsqlite3-sys = { workspace = true }

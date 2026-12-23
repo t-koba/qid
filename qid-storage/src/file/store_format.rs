@@ -1,5 +1,4 @@
 use super::*;
-use std::path::Path;
 
 pub(super) fn rekey_records<T: Clone>(
     records: &mut HashMap<String, T>,
@@ -79,7 +78,8 @@ pub(super) fn parse_current_store(content: &str) -> QidResult<Store> {
     };
     let Some(version_value) = fields.remove("format_version") else {
         return Err(QidError::Config {
-            message: "file store is unversioned; convert it offline with qid-file-store-migrate before opening".into(),
+            message: "file store is unversioned; only the current versioned format is supported"
+                .into(),
         });
     };
     let version = version_value.as_u64().ok_or_else(|| QidError::Config {
@@ -108,7 +108,9 @@ pub(super) fn parse_current_store(content: &str) -> QidResult<Store> {
         })?;
     if index_loaded_store(&mut store)? {
         return Err(QidError::Config {
-            message: "file store requires key normalization or legacy DCR migration; convert it offline with qid-file-store-migrate before opening".into(),
+            message:
+                "file store contains unnormalized keys; only the current store format is supported"
+                    .into(),
         });
     }
     let canonical = serde_json::to_value(&store).map_err(|e| QidError::Internal {
@@ -121,129 +123,4 @@ pub(super) fn parse_current_store(content: &str) -> QidResult<Store> {
         });
     }
     Ok(store)
-}
-
-fn deserialize_legacy_store(raw: serde_json::Value) -> QidResult<Store> {
-    let mut ignored = false;
-    let store: Store =
-        serde_ignored::deserialize(raw, |_| ignored = true).map_err(|e| QidError::Internal {
-            message: format!("failed to parse legacy store: {e}"),
-        })?;
-    if ignored {
-        return Err(QidError::Internal {
-            message: "legacy store contains unknown fields".into(),
-        });
-    }
-    Ok(store)
-}
-
-fn write_new_store_file(path: &Path, bytes: &[u8]) -> QidResult<()> {
-    use std::io::Write;
-
-    if let Some(parent) = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        std::fs::create_dir_all(parent).map_err(|e| QidError::Internal {
-            message: format!("failed to create output directory: {e}"),
-        })?;
-    }
-    let write_result = {
-        let mut file =
-            staging::create_private_store_file(path).map_err(|e| QidError::Internal {
-                message: format!("failed to create output store file: {e}"),
-            })?;
-        file.write_all(bytes).and_then(|()| file.sync_all())
-    };
-    if let Err(error) = write_result {
-        let _ = std::fs::remove_file(path);
-        return Err(QidError::Internal {
-            message: format!("failed to write output store file: {error}"),
-        });
-    }
-    if let Some(parent) = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        && let Ok(dir) = std::fs::File::open(parent)
-    {
-        let _ = dir.sync_all();
-    }
-    Ok(())
-}
-
-/// Convert an unversioned legacy file store into the current versioned format.
-///
-/// Reads `input` without modifying it and creates `output`, which must not
-/// already exist. The converted document is validated and normalized with the
-/// same structural rules used when opening a current store.
-pub fn migrate_legacy_file_store(input: &Path, output: &Path) -> QidResult<()> {
-    validate_store_path_not_in_stage_namespace(input)?;
-    validate_store_path_not_in_stage_namespace(output)?;
-    if input == output {
-        return Err(QidError::Config {
-            message: "input and output paths must be distinct".into(),
-        });
-    }
-    match std::fs::symlink_metadata(output) {
-        Ok(_) => {
-            return Err(QidError::Config {
-                message: "output store path already exists".into(),
-            });
-        }
-        Err(e) if e.kind() == ErrorKind::NotFound => {}
-        Err(e) => {
-            return Err(QidError::Internal {
-                message: format!("failed to inspect output store path: {e}"),
-            });
-        }
-    }
-    if let Some(parent) = output
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        match std::fs::metadata(parent) {
-            Ok(metadata) if !metadata.is_dir() => {
-                return Err(QidError::Config {
-                    message: "output store path parent is not a directory".into(),
-                });
-            }
-            Ok(_) => {}
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(QidError::Internal {
-                    message: format!("failed to inspect output store path: {e}"),
-                });
-            }
-        }
-    }
-    let input_metadata = std::fs::metadata(input).map_err(|e| QidError::Internal {
-        message: format!("failed to inspect input store path: {e}"),
-    })?;
-    if !input_metadata.is_file() {
-        return Err(QidError::Config {
-            message: "input store path must be a regular file".into(),
-        });
-    }
-    // Prevent a concurrent qidd writer from changing the source during
-    // conversion; the CLI is an offline operation, not a live-store rewrite.
-    let _source_lock = acquire_process_lock(input)?;
-    let content = std::fs::read_to_string(input).map_err(|e| QidError::Internal {
-        message: format!("failed to read legacy store file: {e}"),
-    })?;
-    let raw = parse_store_json(&content)?;
-    let serde_json::Value::Object(raw_fields) = raw else {
-        return Err(QidError::Config {
-            message: "legacy store must be a JSON object".into(),
-        });
-    };
-    if raw_fields.contains_key("format_version") || raw_fields.contains_key("store") {
-        return Err(QidError::Config {
-            message: "input must be an unversioned legacy store".into(),
-        });
-    }
-    let raw_store = serde_json::Value::Object(raw_fields);
-    let mut store = deserialize_legacy_store(raw_store)?;
-    index_loaded_store(&mut store)?;
-    let output_content = encode_store_document(&store)?;
-    write_new_store_file(output, output_content.as_bytes())
 }

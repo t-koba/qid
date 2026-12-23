@@ -117,7 +117,6 @@ pub(in crate::file) fn index_loaded_store(store: &mut Store) -> QidResult<bool> 
         }
     }
     store.rebuild_aauth_person_token_code_index();
-    let migrated_dcr = store.dcr_iat_uses.migrated;
     for (id, row) in &store.admin_elevations {
         if row.id != *id {
             return Err(QidError::Internal {
@@ -148,5 +147,5 @@ pub(in crate::file) fn index_loaded_store(store: &mut Store) -> QidResult<bool> 
         |p| scoped_record_key(&p.tenant_id, &p.id),
         "IGA access package owners",
     )?;
-    Ok(rekeyed || migrated_dcr)
+    Ok(rekeyed)
 }

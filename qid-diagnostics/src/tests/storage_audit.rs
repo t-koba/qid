@@ -4,68 +4,43 @@ use super::*;
 async fn storage_saas_audit_reports_broken_oidc_client_reference() {
     let dir = temp_config_dir("storage-saas-broken-oidc");
     std::fs::create_dir_all(&dir).expect("temp dir");
-    let legacy_store_path = dir.join("qid-store-legacy.json");
     let store_path = dir.join("qid-store.json");
-    let store = serde_json::json!({
-        "realm_issuers": {
-            "corp": "https://id.example.com/realms/corp"
-        },
-        "realm_tenants": {
-            "corp": "tenant-corp"
-        },
-        "users": {},
-        "credentials_password": {},
-        "clients": {},
-        "sessions": {},
-        "authorization_codes": {},
-        "token_families": {},
-        "access_tokens": {},
-        "webauthn_credentials": {},
-        "service_accounts": {},
-        "policy_bundles": {},
-        "totp_credentials": {},
-        "vc_credential_statuses": {},
-        "devices": {},
-        "par_requests": {},
-        "device_authorization_grants": {},
-        "backchannel_authentication_grants": {},
-        "scim_users": {},
-        "scim_groups": {},
-        "fedcm_identities": {},
-        "workload_identities": {},
-        "custom_domains": {},
-        "app_catalog_entries": {
-            "app-broken": {
-                "id": "app-broken",
-                "tenant_id": "tenant-corp",
-                "realm_id": "corp",
-                "display_name": "Broken App",
-                "category": "sales",
-                "oidc_client_id": "missing-client",
-                "saml_entity_id": null,
-                "scim_enabled": false,
-                "marketplace_connector_id": null
-            }
-        },
-        "marketplace_connectors": {},
-        "usage_billing_events": {},
-        "compliance_evidence_packs": {},
-        "iga_entitlements": {},
-        "iga_access_packages": {},
-        "iga_access_requests": {},
-        "iga_approvals": {},
-        "iga_access_grants": {},
-        "iga_jit_privilege_grants": {},
-        "iga_access_review_campaigns": {},
-        "iga_access_review_decisions": {},
-        "iga_certifications": {},
-        "iga_findings": {},
-        "audit_events": [],
-        "audit_retention_configs": {}
+    let repo = qid_storage::FileRepository::new(store_path.to_str().expect("utf-8 store path"))
+        .await
+        .expect("file repository");
+    qid_storage::RealmRepository::create_realm(
+        &repo,
+        &"tenant-corp".into(),
+        &"corp".into(),
+        "https://id.example.com/realms/corp",
+        None,
+    )
+    .await
+    .expect("realm");
+    drop(repo);
+    // The audited state is inconsistent by design, so it is written as raw JSON:
+    // the repository refuses a catalog entry whose OIDC client does not exist.
+    let mut document: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&store_path).expect("store file"))
+            .expect("store json");
+    document["store"]["app_catalog_entries"] = serde_json::json!({
+        "app-broken": {
+            "id": "app-broken",
+            "tenant_id": "tenant-corp",
+            "realm_id": "corp",
+            "display_name": "Broken App",
+            "category": "sales",
+            "oidc_client_id": "missing-client",
+            "saml_entity_id": null,
+            "scim_enabled": false,
+            "marketplace_connector_id": null
+        }
     });
-    std::fs::write(&legacy_store_path, store.to_string()).expect("legacy store file");
-    qid_storage::migrate_legacy_file_store(&legacy_store_path, &store_path)
-        .expect("legacy store migration");
+    std::fs::write(
+        &store_path,
+        serde_json::to_vec(&document).expect("store document"),
+    )
+    .expect("store write");
     let repo = qid_storage::FileRepository::new(store_path.to_str().expect("utf-8 store path"))
         .await
         .expect("file repository");

@@ -52,34 +52,11 @@ Backend selection:
 - `sqlite:*` or `postgres:*`: SQL backend.
 - Any other path: file-backed JSON backend.
 
-Current file stores use a versioned JSON document. The daemon refuses unversioned
-or unsupported formats; it does not migrate a store while serving requests. Stop
-all writers and make a consistent backup before conversion. The converter reads
-an unversioned store without changing it, rejects duplicate keys, unknown fields,
-and structurally invalid or ambiguous records, and creates a new output file
-only after validation succeeds. The output path must not already exist. On
-Unix, the converter and daemon request owner-only mode (`0600`) for store and
-replacement files; a restrictive umask may narrow it further. Run conversion
-and qidd as the dedicated service identity that must access the store. Other
-platforms use the filesystem's inherited access controls. Known record-key normalization and
-legacy DCR counter conversion are performed offline. Recognized legacy AAuth
-enrollments are preserved, but remain excluded from authentication and can be
-listed or revoked through existing admin paths.
-
-Convert a stopped, backed-up store, then point `storage.primary.url` at the new
-file before starting the daemon:
-
-```sh
-cargo run --bin qid-file-store-migrate -- --input /path/to/qid.json --output /path/to/qid-current.json
-```
-
-The input is retained as the backup. The converter does not guess missing token
-registration bindings or other ambiguous data; resolve the upgrade prerequisites
-below on a working copy before conversion. The input remains unchanged; validation
-failures do not create output, and write failures remove partial output when
-possible. Check the destination before retrying a failed write. The input must
-be an unversioned legacy store; use the versioned file as the configured store
-only after conversion.
+The file store is one versioned JSON document. The daemon refuses unversioned or
+unsupported documents instead of rewriting them. On Unix, store and replacement
+files are requested with owner-only mode (`0600`); a restrictive umask may narrow
+it further. Run `qidd` as the dedicated service identity that must access the
+store. Other platforms use the filesystem's inherited access controls.
 
 `qidd` runs SQL migrations during repository connect. For explicit migration planning:
 

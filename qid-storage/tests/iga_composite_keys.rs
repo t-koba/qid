@@ -191,36 +191,6 @@ async fn store_with_legacy_iga_keys(file: &TestFile) -> serde_json::Value {
 }
 
 #[tokio::test]
-async fn iga_legacy_keys_rekey_during_conversion() {
-    let file = TestFile::new();
-    let document = store_with_legacy_iga_keys(&file).await;
-    let store = document["store"].clone();
-    let legacy_path = file.0.with_added_extension("legacy.json");
-    std::fs::write(&legacy_path, serde_json::to_vec(&store).unwrap()).unwrap();
-    std::fs::remove_file(&file.0).unwrap();
-    qid_storage::migrate_legacy_file_store(&legacy_path, &file.0).unwrap();
-    let repo = file.open().await;
-    // Conversion alone must persist the rebuilt keys, before any repository write.
-    let migrated: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&file.0).unwrap()).unwrap();
-    for map in ["iga_entitlements", "iga_access_packages"] {
-        assert_eq!(
-            migrated["store"][map]["8:tenant:apkg"],
-            store[map]["tenant:a:pkg"]
-        );
-        assert!(migrated["store"][map].get("tenant:a:pkg").is_none());
-    }
-    // The legacy record can be updated and deleted without touching a new,
-    // formerly aliasing owner. Reopening the migrated store is idempotent.
-    drop(repo);
-    let bytes = std::fs::read(&file.0).unwrap();
-    let repo = file.open().await;
-    assert_eq!(std::fs::read(&file.0).unwrap(), bytes);
-    seed_pairs(&repo).await;
-    assert_update_and_delete(&repo).await;
-}
-
-#[tokio::test]
 async fn iga_duplicate_bindings_refuse_open_without_mutation() {
     for map in ["iga_entitlements", "iga_access_packages"] {
         let file = TestFile::new();

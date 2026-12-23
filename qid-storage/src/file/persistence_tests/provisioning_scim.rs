@@ -205,43 +205,6 @@ async fn metered_file_registration_reclaims_only_a_bounded_expired_batch() {
     );
 }
 
-#[tokio::test]
-async fn dcr_legacy_buckets_migrate_to_fingerprint_key() {
-    // The offline converter merges old expiry buckets into one fingerprint
-    // row, taking the max expiry and summing successful registrations.
-    let (file, empty_repo) = TestFile::new().await;
-    drop(empty_repo);
-    let mut value = serde_json::to_value(Store::default()).unwrap();
-    value["dcr_iat_uses"] =
-        serde_json::json!({"1000": {"fp-legacy": 1}, "2000": {"fp-legacy": 2, "fp-other": 1}});
-    let legacy = file.0.with_added_extension("legacy.json");
-    tokio::fs::write(&legacy, serde_json::to_vec(&value).unwrap())
-        .await
-        .unwrap();
-    migrate_legacy_file_store(&legacy, &file.0).unwrap();
-    let repo = file.reopen().await;
-    {
-        let store = repo.store.read().await;
-        assert_eq!(store.dcr_iat_uses.len(), 2);
-        assert_eq!(store.dcr_iat_expiries.len(), 2);
-        let legacy = store.dcr_iat_uses.get("fp-legacy").unwrap();
-        assert_eq!(legacy.expires_at, 2000);
-        assert_eq!(legacy.registrations, 3);
-        let other = store.dcr_iat_uses.get("fp-other").unwrap();
-        assert_eq!(other.expires_at, 2000);
-        assert_eq!(other.registrations, 1);
-    }
-    let persisted = tokio::fs::read(&file.0).await.unwrap();
-    drop(repo);
-    let reopened = file.reopen().await;
-    assert_eq!(
-        tokio::fs::read(&file.0).await.unwrap(),
-        persisted,
-        "reopening migrated keys must be a no-op"
-    );
-    drop(reopened);
-}
-
 fn scim_batch_pair() -> (ScimUser, ScimGroup) {
     let user = ScimUser {
         id: "member".into(),

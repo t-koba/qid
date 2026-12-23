@@ -11,5 +11,4 @@ mod client_lifecycle;
 mod clients;
 mod identity;
 mod iga_realm_policy;
-mod legacy_migration;
 mod protocol_grants;

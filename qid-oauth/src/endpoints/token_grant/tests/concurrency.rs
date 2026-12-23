@@ -93,13 +93,13 @@ async fn concurrent_par_request_use_detected() {
     if let Err(e) = &r1 {
         assert!(
             matches!(e, QidError::Conflict { .. }),
-            "failure must be BadRequest, got {e:?}"
+            "failure must be Conflict, got {e:?}"
         );
     }
     if let Err(e) = &r2 {
         assert!(
             matches!(e, QidError::Conflict { .. }),
-            "failure must be BadRequest, got {e:?}"
+            "failure must be Conflict, got {e:?}"
         );
     }
 }
@@ -147,13 +147,13 @@ async fn concurrent_device_code_consumption_detected() {
     if let Err(e) = &r1 {
         assert!(
             matches!(e, QidError::Conflict { .. }),
-            "failure must be BadRequest, got {e:?}"
+            "failure must be Conflict, got {e:?}"
         );
     }
     if let Err(e) = &r2 {
         assert!(
             matches!(e, QidError::Conflict { .. }),
-            "failure must be BadRequest, got {e:?}"
+            "failure must be Conflict, got {e:?}"
         );
     }
 }
@@ -204,13 +204,13 @@ async fn concurrent_ciba_grant_consumption_detected() {
     if let Err(e) = &r1 {
         assert!(
             matches!(e, QidError::Conflict { .. }),
-            "failure must be BadRequest, got {e:?}"
+            "failure must be Conflict, got {e:?}"
         );
     }
     if let Err(e) = &r2 {
         assert!(
             matches!(e, QidError::Conflict { .. }),
-            "failure must be BadRequest, got {e:?}"
+            "failure must be Conflict, got {e:?}"
         );
     }
 }

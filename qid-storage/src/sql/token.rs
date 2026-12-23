@@ -278,9 +278,7 @@ impl TokenRepository for SqlRepository {
         validate_token_family_rotation(&family, expected_refresh_hash, refresh_hash)?;
         // Predicate missed but validation passed (unreachable under the
         // conditional update); fail closed.
-        Err(QidError::Conflict {
-            message: format!("token family {id} refresh token already consumed"),
-        })
+        Err(crate::domain::refresh_token_consumed(id))
     }
 
     async fn revoke_token_family(&self, id: &str, realm_id: &str) -> QidResult<()> {

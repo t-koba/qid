@@ -88,6 +88,14 @@ pub fn session_creation_conflict(id: &str) -> QidError {
     }
 }
 
+/// The conflict a rotation reports when the presented refresh token was
+/// already consumed.
+pub fn refresh_token_consumed(family_id: &str) -> QidError {
+    QidError::Conflict {
+        message: format!("token family {family_id} refresh token already consumed"),
+    }
+}
+
 /// Validate an atomic token family rotation:
 /// - Family must not be revoked
 /// - Presented expected hash must still match current (single consumption)
@@ -103,9 +111,7 @@ pub fn validate_token_family_rotation(
         });
     }
     if family.current_refresh_hash != expected_refresh_hash {
-        return Err(QidError::Conflict {
-            message: format!("token family {} refresh token already consumed", family.id),
-        });
+        return Err(refresh_token_consumed(&family.id));
     }
     if new_refresh_hash == expected_refresh_hash || family.current_refresh_hash == new_refresh_hash
     {

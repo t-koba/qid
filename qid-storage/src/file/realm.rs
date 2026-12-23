@@ -24,7 +24,7 @@ impl RealmRepository for FileRepository {
                     .realm_issuers
                     .values()
                     .any(|stored_issuer| stored_issuer == issuer),
-            || crate::domain::conflict::realm(),
+            crate::domain::conflict::realm,
         )?;
         let prepare = |store: &mut Store| {
             store.remove_realm(realm_id.as_str());

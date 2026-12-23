@@ -214,7 +214,7 @@ impl SaasRepository for FileRepository {
             |store| &mut store.marketplace_connectors,
             connector.id.clone(),
             connector.clone(),
-            || crate::domain::conflict::marketplace_connector(),
+            crate::domain::conflict::marketplace_connector,
         )
         .await
     }
@@ -301,7 +301,7 @@ impl SaasRepository for FileRepository {
             |store| &mut store.compliance_evidence_packs,
             pack.id.clone(),
             pack.clone(),
-            || crate::domain::conflict::compliance_evidence_pack(),
+            crate::domain::conflict::compliance_evidence_pack,
         )
         .await
     }

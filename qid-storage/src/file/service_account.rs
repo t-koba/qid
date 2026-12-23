@@ -12,7 +12,7 @@ impl ServiceAccountRepository for FileRepository {
                 || accounts
                     .values()
                     .any(|a| a.realm_id == sa.realm_id && a.client_id == sa.client_id),
-            || crate::domain::conflict::service_account(),
+            crate::domain::conflict::service_account,
         )?;
         store.put_service_account(sa.clone());
         drop(store);

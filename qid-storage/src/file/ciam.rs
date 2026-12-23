@@ -86,7 +86,7 @@ impl CiamRepository for FileRepository {
                 store
                     .ciam_verification_challenges
                     .contains_key(&challenge.id),
-                || crate::domain::conflict::ciam_verification_challenge(),
+                crate::domain::conflict::ciam_verification_challenge,
             )?;
             store
                 .ciam_verification_challenges
@@ -288,7 +288,7 @@ impl CiamRepository for FileRepository {
                 store
                     .ciam_verification_challenges
                     .contains_key(&challenge.id),
-                || crate::domain::conflict::ciam_verification_challenge(),
+                crate::domain::conflict::ciam_verification_challenge,
             )?;
             if !store.users.get(&challenge.user_id).is_some_and(|user| {
                 user.realm_id == challenge.realm_id

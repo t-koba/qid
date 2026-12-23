@@ -528,5 +528,5 @@ fn generate_jti() -> String {
 }
 
 #[cfg(test)]
-#[path = "assertion_tests.rs"]
+#[path = "assertion_tests/mod.rs"]
 mod tests;

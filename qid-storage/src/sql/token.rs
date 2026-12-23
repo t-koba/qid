@@ -690,8 +690,11 @@ impl TokenRepository for SqlRepository {
         user_id: &str,
         approved_at: u64,
     ) -> QidResult<()> {
+        // `approved_at` is the approval instant, so it doubles as `now` for
+        // the expiry check. Only a pending, live grant is approved, so a
+        // later approver cannot replace the first one.
         let result = sqlx::query(
-            "UPDATE backchannel_authentication_grants SET user_id = $1, approved_at = $2 WHERE auth_req_id_hash = $3",
+            "UPDATE backchannel_authentication_grants SET user_id = $1, approved_at = $2 WHERE auth_req_id_hash = $3 AND approved_at IS NULL AND consumed = 0 AND expires_at > $2",
         )
         .bind(user_id)
         .bind(approved_at as i64)
@@ -699,10 +702,26 @@ impl TokenRepository for SqlRepository {
         .execute(&self.pool)
         .await
         .map_err(storage_to_qid_error)?;
-        crate::ownership::ensure_row_present(result.rows_affected(), || {
-            "backchannel authentication grant".to_string()
-        })?;
-        Ok(())
+        if result.rows_affected() == 1 {
+            return Ok(());
+        }
+        // The guarded update also affects no row when the grant is gone.
+        // Distinguish that case so a missing grant stays a NotFound.
+        let present = sqlx::query(
+            "SELECT 1 FROM backchannel_authentication_grants WHERE auth_req_id_hash = $1",
+        )
+        .bind(auth_req_id_hash)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(storage_to_qid_error)?;
+        if present.is_none() {
+            return Err(QidError::NotFound {
+                resource: "backchannel authentication grant".to_string(),
+            });
+        }
+        Err(QidError::Conflict {
+            message: crate::domain::conflict::backchannel_grant_already_approved(),
+        })
     }
 
     async fn record_backchannel_authentication_poll(

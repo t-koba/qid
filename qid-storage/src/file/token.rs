@@ -617,6 +617,9 @@ impl TokenRepository for FileRepository {
             .ok_or_else(|| QidError::NotFound {
                 resource: "backchannel authentication grant".to_string(),
             })?;
+        // One-shot transition under the write lock: a pending, live grant
+        // is approved by its first caller; later approvals change nothing.
+        crate::domain::validate_backchannel_grant_approval(grant, approved_at)?;
         grant.user_id = Some(user_id.to_string());
         grant.approved_at = Some(approved_at);
         drop(store);

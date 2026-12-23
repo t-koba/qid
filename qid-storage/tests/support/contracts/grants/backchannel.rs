@@ -142,3 +142,161 @@ where
     assert_eq!(stored.expires_at, incumbent.expires_at);
     assert_eq!(stored.created_at, incumbent.created_at);
 }
+
+/// A backchannel grant is approved once, and only while pending and live:
+/// a second approval conflicts and leaves the first approver intact, and an
+/// expired or consumed grant cannot be approved at all. Approval is keyed
+/// on `approved_at`, because issuance already records the subject in
+/// `user_id`.
+pub async fn assert_backchannel_authentication_grant_approval_is_one_time_and_live<R>(repo: &R)
+where
+    R: ClientRepository + RealmRepository + UserRepository + TokenRepository,
+{
+    let realm = RealmId("realm-backchannel-approval-contract".to_string());
+    repo.create_realm(
+        &TenantId("tenant-backchannel-approval-contract".to_string()),
+        &realm,
+        "https://backchannel-approval-contract.example.com",
+        None,
+    )
+    .await
+    .expect("create backchannel approval contract realm failed");
+    for id in ["backchannel-approval-first", "backchannel-approval-second"] {
+        repo.create_user(&User {
+            id: id.to_string(),
+            realm_id: realm.0.clone(),
+            email: None,
+            email_verified: false,
+            display_name: None,
+            failed_login_attempts: 0,
+            locked_until: None,
+            org: None,
+        })
+        .await
+        .expect("create backchannel approval contract user failed");
+    }
+    repo.create_client(&sample_cross_realm_client(
+        "backchannel-approval-contract-client",
+        "realm-backchannel-approval-contract",
+        "backchannel-approval-contract-client",
+    ))
+    .await
+    .unwrap();
+    let pending = BackchannelAuthenticationGrant {
+        client_registration_id: Some("backchannel-approval-contract-client".into()),
+        resource: Vec::new(),
+        audience: Vec::new(),
+        auth_req_id_hash: "auth-req-approval-contract".into(),
+        client_id: "backchannel-approval-contract-client".into(),
+        realm_id: "realm-backchannel-approval-contract".into(),
+        login_hint: "user@example.com".into(),
+        binding_message: None,
+        scopes: vec!["openid".to_string()],
+        user_id: Some("backchannel-approval-first".into()),
+        expires_at: 3000,
+        approved_at: None,
+        consumed: false,
+        last_poll_at: None,
+        poll_interval_seconds: 5,
+        created_at: 1,
+    };
+    repo.store_backchannel_authentication_grant(&pending)
+        .await
+        .expect("store pending backchannel grant");
+    repo.approve_backchannel_authentication_grant(
+        &pending.auth_req_id_hash,
+        "backchannel-approval-first",
+        1200,
+    )
+    .await
+    .expect("first approval must succeed");
+    let error = repo
+        .approve_backchannel_authentication_grant(
+            &pending.auth_req_id_hash,
+            "backchannel-approval-second",
+            1300,
+        )
+        .await
+        .expect_err("second approval must conflict");
+    assert!(
+        matches!(error, qid_core::error::QidError::Conflict { .. }),
+        "second approval returned {error:?}"
+    );
+    let stored = repo
+        .get_backchannel_authentication_grant(&pending.auth_req_id_hash)
+        .await
+        .expect("get approved backchannel grant")
+        .expect("approved backchannel grant missing");
+    assert_eq!(
+        stored.user_id.as_deref(),
+        Some("backchannel-approval-first")
+    );
+    assert_eq!(stored.approved_at, Some(1200));
+    assert!(!stored.consumed);
+
+    // Expired at the approval instant: refused and left unapproved.
+    let expired = BackchannelAuthenticationGrant {
+        auth_req_id_hash: "auth-req-approval-expired".into(),
+        expires_at: 1000,
+        ..pending.clone()
+    };
+    repo.store_backchannel_authentication_grant(&expired)
+        .await
+        .expect("store expired backchannel grant");
+    let error = repo
+        .approve_backchannel_authentication_grant(
+            &expired.auth_req_id_hash,
+            "backchannel-approval-first",
+            1200,
+        )
+        .await
+        .expect_err("expired grant must not approve");
+    assert!(
+        matches!(error, qid_core::error::QidError::Conflict { .. }),
+        "expired grant approval returned {error:?}"
+    );
+    let stored = repo
+        .get_backchannel_authentication_grant(&expired.auth_req_id_hash)
+        .await
+        .expect("get expired backchannel grant")
+        .expect("expired backchannel grant missing");
+    assert_eq!(stored.approved_at, None);
+
+    // Consumed grants stay consumed and unapproved by a late approval.
+    let consumable = BackchannelAuthenticationGrant {
+        auth_req_id_hash: "auth-req-approval-consumed".into(),
+        ..pending.clone()
+    };
+    repo.store_backchannel_authentication_grant(&consumable)
+        .await
+        .expect("store consumable backchannel grant");
+    repo.consume_backchannel_authentication_grant(&consumable.auth_req_id_hash)
+        .await
+        .expect("consume backchannel grant");
+    let error = repo
+        .approve_backchannel_authentication_grant(
+            &consumable.auth_req_id_hash,
+            "backchannel-approval-first",
+            1200,
+        )
+        .await
+        .expect_err("consumed grant must not approve");
+    assert!(
+        matches!(error, qid_core::error::QidError::Conflict { .. }),
+        "consumed grant approval returned {error:?}"
+    );
+
+    // An unknown grant is still NotFound, not a conflict.
+    let error = repo
+        .approve_backchannel_authentication_grant(
+            "auth-req-approval-unknown",
+            "backchannel-approval-first",
+            1200,
+        )
+        .await
+        .expect_err("unknown grant must not approve");
+    assert!(
+        matches!(error, qid_core::error::QidError::NotFound { .. }),
+        "unknown grant approval returned {error:?}"
+    );
+}

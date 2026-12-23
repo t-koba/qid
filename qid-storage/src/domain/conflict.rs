@@ -50,6 +50,11 @@ pub(crate) fn device_grant_already_approved() -> String {
     "device authorization grant is already approved".to_string()
 }
 
+/// A backchannel authentication grant that was approved before.
+pub(crate) fn backchannel_grant_already_approved() -> String {
+    "backchannel authentication grant is already approved".to_string()
+}
+
 /// A token family whose browser session is no longer active.
 pub(crate) fn browser_session_not_active() -> String {
     "token family browser session is not active".to_string()

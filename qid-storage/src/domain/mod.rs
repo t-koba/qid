@@ -6,8 +6,8 @@ use qid_core::{
     QidError, QidResult,
     aauth::{PersonTokenInteraction, PersonTokenInteractionStatus},
     models::{
-        AppCatalogEntry, AuditEvent, AuthorizationCode, CiamConsentGrant, CiamIdentityLink,
-        MarketplaceConnectorType, TokenFamily, User,
+        AppCatalogEntry, AuditEvent, AuthorizationCode, BackchannelAuthenticationGrant,
+        CiamConsentGrant, CiamIdentityLink, MarketplaceConnectorType, TokenFamily, User,
     },
 };
 
@@ -141,6 +141,23 @@ pub fn validate_authz_code_reuse(code: &AuthorizationCode) -> QidResult<()> {
     if code.used {
         return Err(QidError::BadRequest {
             message: format!("authorization code {} already used", code.code_hash),
+        });
+    }
+    Ok(())
+}
+
+/// A backchannel grant may be approved only while it is pending and live:
+/// not yet approved, not consumed, and not expired at the approval instant
+/// (`approved_at` doubles as `now`). `user_id` is no part of the check: the
+/// grant records its subject at issuance, so `approved_at` alone marks the
+/// pending state.
+pub(crate) fn validate_backchannel_grant_approval(
+    grant: &BackchannelAuthenticationGrant,
+    approved_at: u64,
+) -> QidResult<()> {
+    if grant.approved_at.is_some() || grant.consumed || grant.expires_at <= approved_at {
+        return Err(QidError::Conflict {
+            message: conflict::backchannel_grant_already_approved(),
         });
     }
     Ok(())

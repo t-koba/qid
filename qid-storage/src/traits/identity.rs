@@ -181,6 +181,12 @@ pub trait TokenRepository: Send + Sync + 'static {
         &self,
         auth_req_id_hash: &str,
     ) -> QidResult<Option<BackchannelAuthenticationGrant>>;
+    /// Approve a pending grant exactly once: the first caller becomes its
+    /// approver. A grant already approved, consumed, or expired at
+    /// `approved_at` is refused with `Conflict` and left unchanged; an
+    /// unknown `auth_req_id_hash` is `NotFound`. The check and write form
+    /// one atomic transition, so a later approver cannot replace the first
+    /// one before the client redeems the grant.
     async fn approve_backchannel_authentication_grant(
         &self,
         auth_req_id_hash: &str,

@@ -9,7 +9,7 @@ use qid_core::models::{
     IgaAccessReviewCampaignRecord, IgaAccessReviewDecisionRecord, IgaApprovalRecord,
     IgaCertificationRecord, IgaEntitlementRecord, IgaFindingRecord, IgaJitPrivilegeGrantRecord,
     MarketplaceConnector, MarketplaceConnectorType, PasswordCredential, PasswordResetToken,
-    PolicyBundle, ScimGroup, ScimUser, Session, UsageBillingEvent, User, VcCredentialStatusRecord,
+    PolicyBundle, ScimGroup, ScimUser, UsageBillingEvent, User, VcCredentialStatusRecord,
     WorkloadCertificate, WorkloadIdentity,
 };
 use qid_core::tenant::{RealmId, TenantId};

@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 use super::{
-    TokenIssueClaims, TokenRequest, TokenResponse,
+    TokenIssueClaims, TokenRequest, TokenResponse, checked_token_expiry,
     grant_approval::{ensure_grant_is_live, ensure_registration_is_current},
     issue_id_token, issue_token_pair, oauth_feature_enabled, verify_client_secret,
 };
@@ -131,6 +131,10 @@ async fn create_backchannel_authentication_grant<R: Repository>(
         })?;
     let auth_req_id = format!("ciba_{}", ulid::Ulid::new());
     let now = qid_core::util::now_seconds();
+    let ttl_seconds = realm.token_ttl.backchannel_authentication_ttl_seconds;
+    // Stored expiries are `i64` epoch seconds: fail closed before storage
+    // when `now + ttl_seconds` leaves the signed range.
+    let expires_at = checked_token_expiry(now, ttl_seconds, "backchannel authentication")?;
     let scopes = req
         .scope
         .as_deref()
@@ -154,7 +158,7 @@ async fn create_backchannel_authentication_grant<R: Repository>(
         resource,
         audience,
         user_id: Some(user.id),
-        expires_at: now + 600,
+        expires_at,
         approved_at: None,
         consumed: false,
         last_poll_at: None,
@@ -167,7 +171,7 @@ async fn create_backchannel_authentication_grant<R: Repository>(
         .await?;
     Ok(BackchannelAuthenticationResponse {
         auth_req_id,
-        expires_in: 600,
+        expires_in: ttl_seconds,
         interval: 5,
     })
 }

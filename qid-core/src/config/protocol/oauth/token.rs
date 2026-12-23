@@ -105,6 +105,8 @@ pub struct TokenTtlConfig {
     pub par_request_ttl_seconds: u64,
     #[serde(default = "default_device_code_ttl")]
     pub device_code_ttl_seconds: u64,
+    #[serde(default = "default_backchannel_authentication_ttl")]
+    pub backchannel_authentication_ttl_seconds: u64,
     #[serde(default = "default_access_token_format")]
     pub access_token_format: TokenFormat,
 }
@@ -118,6 +120,7 @@ impl Default for TokenTtlConfig {
             auth_code_ttl_seconds: default_auth_code_ttl(),
             par_request_ttl_seconds: default_par_request_ttl(),
             device_code_ttl_seconds: default_device_code_ttl(),
+            backchannel_authentication_ttl_seconds: default_backchannel_authentication_ttl(),
             access_token_format: default_access_token_format(),
         }
     }
@@ -131,10 +134,11 @@ impl TokenTtlConfig {
             || self.auth_code_ttl_seconds == 0
             || self.par_request_ttl_seconds == 0
             || self.device_code_ttl_seconds == 0
+            || self.backchannel_authentication_ttl_seconds == 0
         {
             return Err(crate::error::QidError::Config {
                 message: format!(
-                    "realm {realm_id} protocols.oauth.tokens requires positive access_token_ttl_seconds, refresh_token_ttl_seconds, id_token_ttl_seconds, auth_code_ttl_seconds, par_request_ttl_seconds and device_code_ttl_seconds"
+                    "realm {realm_id} protocols.oauth.tokens requires positive access_token_ttl_seconds, refresh_token_ttl_seconds, id_token_ttl_seconds, auth_code_ttl_seconds, par_request_ttl_seconds, device_code_ttl_seconds and backchannel_authentication_ttl_seconds"
                 ),
             });
         }
@@ -145,6 +149,10 @@ impl TokenTtlConfig {
             ("auth_code_ttl_seconds", self.auth_code_ttl_seconds),
             ("par_request_ttl_seconds", self.par_request_ttl_seconds),
             ("device_code_ttl_seconds", self.device_code_ttl_seconds),
+            (
+                "backchannel_authentication_ttl_seconds",
+                self.backchannel_authentication_ttl_seconds,
+            ),
         ] {
             if !ttl_expiry_representable(ttl_seconds) {
                 return Err(crate::error::QidError::Config {
@@ -175,6 +183,9 @@ fn default_par_request_ttl() -> u64 {
 }
 fn default_device_code_ttl() -> u64 {
     1800
+}
+fn default_backchannel_authentication_ttl() -> u64 {
+    600
 }
 fn default_access_token_format() -> TokenFormat {
     TokenFormat::Jwt

@@ -10,6 +10,7 @@ fn token_ttl_default_values() {
     assert_eq!(ttl.auth_code_ttl_seconds, 300);
     assert_eq!(ttl.par_request_ttl_seconds, 300);
     assert_eq!(ttl.device_code_ttl_seconds, 1800);
+    assert_eq!(ttl.backchannel_authentication_ttl_seconds, 600);
     assert_eq!(ttl.access_token_format, TokenFormat::Jwt);
 }
 
@@ -30,6 +31,9 @@ fn token_ttl_zero_rejected() {
             "auth_code_ttl_seconds" => ttl.auth_code_ttl_seconds = 0,
             "par_request_ttl_seconds" => ttl.par_request_ttl_seconds = 0,
             "device_code_ttl_seconds" => ttl.device_code_ttl_seconds = 0,
+            "backchannel_authentication_ttl_seconds" => {
+                ttl.backchannel_authentication_ttl_seconds = 0
+            }
             other => panic!("unknown token TTL field {other}"),
         }
         ttl
@@ -41,6 +45,7 @@ fn token_ttl_zero_rejected() {
         "auth_code_ttl_seconds",
         "par_request_ttl_seconds",
         "device_code_ttl_seconds",
+        "backchannel_authentication_ttl_seconds",
     ] {
         let err = with_zero(field)
             .validate("corp")
@@ -58,6 +63,9 @@ fn token_ttl_zero_rejected() {
             "auth_code_ttl_seconds" => tokens.auth_code_ttl_seconds = 0,
             "par_request_ttl_seconds" => tokens.par_request_ttl_seconds = 0,
             "device_code_ttl_seconds" => tokens.device_code_ttl_seconds = 0,
+            "backchannel_authentication_ttl_seconds" => {
+                tokens.backchannel_authentication_ttl_seconds = 0
+            }
             _ => unreachable!(),
         }
         let err = config.validate().unwrap_err();
@@ -79,6 +87,7 @@ fn token_ttl_expiry_representational_bound() {
             auth_code_ttl_seconds: ttl_seconds,
             par_request_ttl_seconds: ttl_seconds,
             device_code_ttl_seconds: ttl_seconds,
+            backchannel_authentication_ttl_seconds: ttl_seconds,
             ..TokenTtlConfig::default()
         };
         ttl.validate("corp")
@@ -93,6 +102,7 @@ fn token_ttl_expiry_representational_bound() {
             "auth_code_ttl_seconds",
             "par_request_ttl_seconds",
             "device_code_ttl_seconds",
+            "backchannel_authentication_ttl_seconds",
         ] {
             let mut ttl = TokenTtlConfig::default();
             match field {
@@ -102,6 +112,9 @@ fn token_ttl_expiry_representational_bound() {
                 "auth_code_ttl_seconds" => ttl.auth_code_ttl_seconds = ttl_seconds,
                 "par_request_ttl_seconds" => ttl.par_request_ttl_seconds = ttl_seconds,
                 "device_code_ttl_seconds" => ttl.device_code_ttl_seconds = ttl_seconds,
+                "backchannel_authentication_ttl_seconds" => {
+                    ttl.backchannel_authentication_ttl_seconds = ttl_seconds
+                }
                 _ => unreachable!(),
             }
             let err = ttl

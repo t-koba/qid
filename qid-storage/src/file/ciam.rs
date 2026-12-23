@@ -3,7 +3,6 @@ use qid_core::{
     aauth::{
         AgentEnrollment, PersonTokenConsentDecision, PersonTokenConsentDecisionOutcome,
         PersonTokenConsentGrant, PersonTokenInteraction, PersonTokenInteractionStatus,
-        consent_grant_expiry,
     },
     identity_assurance::Attestation,
 };
@@ -1171,11 +1170,7 @@ impl CiamRepository for FileRepository {
         now: u64,
         audit: &AuditEvent,
     ) -> QidResult<PersonTokenConsentDecisionOutcome> {
-        if i64::try_from(now).is_err() {
-            return Err(QidError::BadRequest {
-                message: "invalid aauth person token decision time".into(),
-            });
-        }
+        crate::domain::person_token::validate_decision_time(now)?;
         let guard = self.save_lock.clone().lock_owned().await;
         let mut store = self.store.clone().write_owned().await;
         let code_key = person_token_code_key(&realm.0, issuer, code_hash);
@@ -1195,13 +1190,8 @@ impl CiamRepository for FileRepository {
         if existing.status != PersonTokenInteractionStatus::Pending {
             return Ok(PersonTokenConsentDecisionOutcome::Unavailable(existing));
         }
-        if existing.expires_at <= now {
-            let mut expired = existing.clone();
-            expired.status = PersonTokenInteractionStatus::Expired;
-            expired.decided_at = Some(now);
-            expired.validate().map_err(|_| QidError::Internal {
-                message: "invalid stored aauth person token interaction".into(),
-            })?;
+        let mut expired = existing.clone();
+        if crate::domain::person_token::expire_interaction(&mut expired, now)? {
             let (caller, _alive) = tokio::sync::oneshot::channel::<()>();
             let repo = self.clone();
             let mut slot = Some(expired.clone());
@@ -1229,28 +1219,31 @@ impl CiamRepository for FileRepository {
         );
         // Auth-facing gate: a legacy enrollment can never approve a
         // pending interaction; the request stays unavailable.
-        let usable = store
+        let enrollment = store
             .aauth_agent_enrollments
             .get(&enrollment_key)
             .filter(|enrollment| {
                 enrollment.realm_id == existing.realm_id
                     && enrollment.person_server_issuer == existing.person_server_issuer
                     && enrollment.agent_id == existing.agent_id
-                    && enrollment.user_id == existing.user_id
                     && enrollment.validate().is_ok()
-            })
-            .is_some_and(|enrollment| {
-                enrollment_thumbprint(enrollment).as_deref()
-                    == Some(existing.agent_key_thumbprint.as_str())
-                    && enrollment.is_usable_at(now)
             });
+        let thumbprint = enrollment.and_then(enrollment_thumbprint);
+        let usable = crate::domain::person_token::enrollment_usable(
+            enrollment.map(|enrollment| crate::domain::person_token::EnrollmentFacts {
+                user_id: &enrollment.user_id,
+                thumbprint: thumbprint.as_deref(),
+                created_at: enrollment.created_at_epoch_seconds,
+                expires_at: enrollment.expires_at_epoch_seconds,
+                revoked_at: enrollment.revoked_at_epoch_seconds,
+            }),
+            &existing,
+            now,
+        );
         if !usable {
             return Ok(PersonTokenConsentDecisionOutcome::Unavailable(existing));
         }
-        let action = match decision {
-            PersonTokenConsentDecision::Approve => "aauth.person_token_consent.granted",
-            PersonTokenConsentDecision::Deny => "aauth.person_token_consent.denied",
-        };
+        let action = crate::domain::person_token::consent_action(&decision);
         crate::domain::validate_aauth_person_token_consent_audit(
             audit,
             &existing.realm_id,
@@ -1258,34 +1251,17 @@ impl CiamRepository for FileRepository {
             action,
         )?;
         let mut decided = existing.clone();
-        decided.decided_at = Some(now);
-        let grant = match decision {
-            PersonTokenConsentDecision::Approve => {
-                decided.status = PersonTokenInteractionStatus::Approved;
-                let enrollment_expires = store
-                    .aauth_agent_enrollments
-                    .get(&enrollment_key)
-                    .map(|enrollment| enrollment.expires_at_epoch_seconds)
-                    .unwrap_or(now);
-                let grant = PersonTokenConsentGrant {
-                    realm_id: existing.realm_id.clone(),
-                    person_server_issuer: existing.person_server_issuer.clone(),
-                    agent_id: existing.agent_id.clone(),
-                    agent_key_thumbprint: existing.agent_key_thumbprint.clone(),
-                    user_id: existing.user_id.clone(),
-                    resource: existing.resource.clone(),
-                    granted_at: now,
-                    expires_at: consent_grant_expiry(now, enrollment_expires),
-                    revoked_at: None,
-                };
-                grant.validate()?;
-                Some(grant)
-            }
-            PersonTokenConsentDecision::Deny => {
-                decided.status = PersonTokenInteractionStatus::Denied;
-                None
-            }
-        };
+        let enrollment_expires = store
+            .aauth_agent_enrollments
+            .get(&enrollment_key)
+            .map(|enrollment| enrollment.expires_at_epoch_seconds)
+            .unwrap_or(now);
+        let grant = crate::domain::person_token::apply_consent_decision(
+            &mut decided,
+            decision,
+            now,
+            enrollment_expires,
+        )?;
         decided.validate()?;
         let grant_key = grant.as_ref().map(|grant| {
             person_token_grant_key(

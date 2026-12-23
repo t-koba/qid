@@ -1,3 +1,5 @@
+pub(crate) mod person_token;
+
 use qid_core::{
     QidError, QidResult,
     aauth::{PersonTokenInteraction, PersonTokenInteractionStatus},

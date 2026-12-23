@@ -3,7 +3,6 @@ use qid_core::{
     aauth::{
         AgentEnrollment, PersonTokenConsentDecision, PersonTokenConsentDecisionOutcome,
         PersonTokenConsentGrant, PersonTokenInteraction, PersonTokenInteractionStatus,
-        consent_grant_expiry,
     },
     identity_assurance::Attestation,
 };
@@ -1335,7 +1334,7 @@ impl CiamRepository for SqlRepository {
         now: u64,
         audit: &AuditEvent,
     ) -> QidResult<PersonTokenConsentDecisionOutcome> {
-        Self::validate_person_token_decision_time(now)?;
+        crate::domain::person_token::validate_decision_time(now)?;
         let mut tx = self
             .begin_write("BEGIN ISOLATION LEVEL READ COMMITTED")
             .await?;
@@ -1385,27 +1384,52 @@ impl CiamRepository for SqlRepository {
             tx.rollback().await.map_err(storage_to_qid_error)?;
             return Ok(PersonTokenConsentDecisionOutcome::Unavailable(existing));
         }
-        if Self::expire_person_token_interaction(&mut tx, &mut existing, realm, issuer, now).await?
-        {
+        if crate::domain::person_token::expire_interaction(&mut existing, now)? {
+            Self::persist_expired_person_token_interaction(&mut tx, &existing, realm, issuer, now)
+                .await?;
             tx.commit().await.map_err(storage_to_qid_error)?;
             return Ok(PersonTokenConsentDecisionOutcome::Unavailable(existing));
         }
         let enrollment =
             Self::load_person_token_enrollment(&mut tx, self.database_kind, &existing).await?;
-        if !Self::person_token_enrollment_usable(enrollment, &existing, now) {
+        let thumbprint = enrollment
+            .as_ref()
+            .and_then(|(_, jwk, _, _, _)| serde_json::from_str::<serde_json::Value>(jwk).ok())
+            .and_then(|jwk| qid_core::aauth::jwk_thumbprint(&jwk));
+        let usable = crate::domain::person_token::enrollment_usable(
+            enrollment
+                .as_ref()
+                .map(|(user_id, _, created, expires, revoked)| {
+                    crate::domain::person_token::EnrollmentFacts {
+                        user_id,
+                        thumbprint: thumbprint.as_deref(),
+                        created_at: *created as u64,
+                        expires_at: *expires as u64,
+                        revoked_at: revoked.map(|value| value as u64),
+                    }
+                }),
+            &existing,
+            now,
+        );
+        if !usable {
             tx.rollback().await.map_err(storage_to_qid_error)?;
             return Ok(PersonTokenConsentDecisionOutcome::Unavailable(existing));
         }
-        let action = Self::person_token_consent_action(&decision);
+        let action = crate::domain::person_token::consent_action(&decision);
         crate::domain::validate_aauth_person_token_consent_audit(
             audit,
             &existing.realm_id,
             &existing.user_id,
             action,
         )?;
-        let grant =
-            Self::apply_person_token_consent_decision(&mut tx, &mut existing, decision, now)
-                .await?;
+        let enrollment_expires =
+            Self::person_token_enrollment_expires(&mut tx, &existing, now).await?;
+        let grant = crate::domain::person_token::apply_consent_decision(
+            &mut existing,
+            decision,
+            now,
+            enrollment_expires,
+        )?;
         existing.validate()?;
         Self::update_person_token_interaction_status(&mut tx, &existing, realm, issuer, now)
             .await?;
@@ -1730,15 +1754,6 @@ impl SqlRepository {
         Ok(())
     }
 
-    fn validate_person_token_decision_time(now: u64) -> QidResult<()> {
-        if i64::try_from(now).is_err() {
-            return Err(QidError::BadRequest {
-                message: "invalid aauth person token decision time".into(),
-            });
-        }
-        Ok(())
-    }
-
     async fn load_person_token_interaction_for_decision(
         connection: &mut sqlx::AnyConnection,
         database_kind: SqlDatabaseKind,
@@ -1775,19 +1790,13 @@ impl SqlRepository {
         .map_err(storage_to_qid_error)
     }
 
-    async fn expire_person_token_interaction(
+    async fn persist_expired_person_token_interaction(
         connection: &mut sqlx::AnyConnection,
-        existing: &mut PersonTokenInteraction,
+        existing: &PersonTokenInteraction,
         realm: &RealmId,
         issuer: &str,
         now: u64,
-    ) -> QidResult<bool> {
-        if existing.expires_at > now {
-            return Ok(false);
-        }
-        existing.status = PersonTokenInteractionStatus::Expired;
-        existing.decided_at = Some(now);
-        existing.validate()?;
+    ) -> QidResult<()> {
         sqlx::query(
             "UPDATE aauth_person_token_interactions SET status = 'expired', decided_at = $1 WHERE realm_id = $2 AND person_server_issuer = $3 AND code_hash = $4 AND status = 'pending'",
         )
@@ -1798,7 +1807,24 @@ impl SqlRepository {
         .execute(connection)
         .await
         .map_err(storage_to_qid_error)?;
-        Ok(true)
+        Ok(())
+    }
+
+    async fn person_token_enrollment_expires(
+        connection: &mut sqlx::AnyConnection,
+        existing: &PersonTokenInteraction,
+        now: u64,
+    ) -> QidResult<u64> {
+        let expires: i64 = sqlx::query_scalar(
+            "SELECT expires_at FROM aauth_agent_enrollments WHERE realm_id = $1 AND person_server_issuer = $2 AND agent_id = $3",
+        )
+        .bind(&existing.realm_id)
+        .bind(&existing.person_server_issuer)
+        .bind(&existing.agent_id)
+        .fetch_one(connection)
+        .await
+        .map_err(storage_to_qid_error)?;
+        Ok(u64::try_from(expires).unwrap_or(now))
     }
 
     async fn load_person_token_enrollment(
@@ -1820,75 +1846,6 @@ impl SqlRepository {
         .fetch_optional(connection)
         .await
         .map_err(storage_to_qid_error)
-    }
-
-    fn person_token_enrollment_usable(
-        enrollment: Option<(String, String, i64, i64, Option<i64>)>,
-        existing: &PersonTokenInteraction,
-        now: u64,
-    ) -> bool {
-        match enrollment {
-            Some((enrollment_user, enrollment_jwk, created, expires, revoked)) => {
-                let thumbprint = serde_json::from_str::<serde_json::Value>(&enrollment_jwk)
-                    .ok()
-                    .and_then(|jwk| qid_core::aauth::jwk_thumbprint(&jwk));
-                enrollment_user == existing.user_id
-                    && thumbprint.as_deref() == Some(existing.agent_key_thumbprint.as_str())
-                    && revoked.is_none()
-                    && (created as u64) <= now
-                    && now < (expires as u64)
-            }
-            None => false,
-        }
-    }
-
-    fn person_token_consent_action(decision: &PersonTokenConsentDecision) -> &'static str {
-        match decision {
-            PersonTokenConsentDecision::Approve => "aauth.person_token_consent.granted",
-            PersonTokenConsentDecision::Deny => "aauth.person_token_consent.denied",
-        }
-    }
-
-    async fn apply_person_token_consent_decision(
-        connection: &mut sqlx::AnyConnection,
-        existing: &mut PersonTokenInteraction,
-        decision: PersonTokenConsentDecision,
-        now: u64,
-    ) -> QidResult<Option<PersonTokenConsentGrant>> {
-        match decision {
-            PersonTokenConsentDecision::Approve => {
-                let enrollment_expires: i64 = sqlx::query_scalar(
-                    "SELECT expires_at FROM aauth_agent_enrollments WHERE realm_id = $1 AND person_server_issuer = $2 AND agent_id = $3",
-                )
-                .bind(&existing.realm_id)
-                .bind(&existing.person_server_issuer)
-                .bind(&existing.agent_id)
-                .fetch_one(connection)
-                .await
-                .map_err(storage_to_qid_error)?;
-                let enrollment_expires = u64::try_from(enrollment_expires).unwrap_or(now);
-                let grant = PersonTokenConsentGrant {
-                    realm_id: existing.realm_id.clone(),
-                    person_server_issuer: existing.person_server_issuer.clone(),
-                    agent_id: existing.agent_id.clone(),
-                    agent_key_thumbprint: existing.agent_key_thumbprint.clone(),
-                    user_id: existing.user_id.clone(),
-                    resource: existing.resource.clone(),
-                    granted_at: now,
-                    expires_at: consent_grant_expiry(now, enrollment_expires),
-                    revoked_at: None,
-                };
-                grant.validate()?;
-                existing.status = PersonTokenInteractionStatus::Approved;
-                existing.decided_at = Some(now);
-                Ok(Some(grant))
-            }
-            PersonTokenConsentDecision::Deny => {
-                existing.status = PersonTokenInteractionStatus::Denied;
-                existing.decided_at = Some(now);
-                Ok(None)
-            }
-        }
     }
 
     async fn update_person_token_interaction_status(

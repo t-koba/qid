@@ -185,6 +185,7 @@ cargo run -p xtask -- gate conformance
 cargo run -p xtask -- gate assurance
 cargo run -p xtask -- gate preflight
 cargo run -p xtask -- gate release
+cargo run -p xtask -- gate docs-routes
 ```
 
 Gate coverage:
@@ -196,6 +197,7 @@ Gate coverage:
 | `assurance` | JWT/JWK parser, SAML XML and SCIM filter hardening, policy property, token rotation and tenant isolation properties, migration rollback, chaos checks. |
 | `preflight` | JWT/JWK, SAML XML, SCIM filter and policy parser fuzz smokes, sanitizer smoke, PEP decision performance regression, release preflight. |
 | `release` | baseline + conformance + assurance + preflight. |
+| `docs-routes` | Documentation route drift check only. |
 
 Structure validation and source-size measurement can be run separately:
 

@@ -437,6 +437,7 @@ The `xtask` package exposes repository maintenance commands through the `cargo-x
 | --- | --- |
 | `structure` | Verify workspace package layout. |
 | `source-size` | Report per-crate and total Rust source/test line counts without thresholds. |
+| `docs-routes` | Verify documented HTTP routes match Axum route literals and shared path constants. |
 | `gate <suite>` | Run quality/conformance/assurance/preflight/release gates. |
 | `coverage` | Run the coverage gate through `scripts/coverage.sh`. |
 
@@ -447,6 +448,7 @@ Gate suites:
 - `assurance`
 - `preflight`
 - `release`
+- `docs-routes`
 
 Examples:
 
@@ -455,6 +457,7 @@ cargo run -p xtask -- gate baseline --dry-run
 cargo run -p xtask -- gate baseline
 cargo run -p xtask -- structure
 cargo run -p xtask -- source-size
+cargo run -p xtask -- docs-routes
 ```
 
 `source-size` reports measurements only: line counts never cause failure, and no

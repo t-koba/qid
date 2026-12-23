@@ -685,5 +685,5 @@ fn parse_rfc3339_utc(value: &str) -> Option<u64> {
 }
 
 #[cfg(test)]
-#[path = "saml/tests.rs"]
+#[path = "saml/tests/mod.rs"]
 mod tests;

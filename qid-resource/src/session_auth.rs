@@ -57,10 +57,7 @@ async fn load_active_session<R: Repository>(
                 message: "invalid or expired session".to_string(),
             })
         })?;
-    if session.revoked
-        || session.absolute_expires_at < qid_core::util::now_seconds()
-        || session.idle_expires_at < qid_core::util::now_seconds()
-    {
+    if !session.is_active(qid_core::util::now_seconds()) {
         return Err(qid_http::error_response(QidError::Unauthorized {
             message: "session is no longer active".to_string(),
         }));

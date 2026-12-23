@@ -1019,12 +1019,7 @@ impl CiamRepository for FileRepository {
         &self,
         interaction: &PersonTokenInteraction,
     ) -> QidResult<()> {
-        interaction.validate()?;
-        if interaction.status != PersonTokenInteractionStatus::Pending {
-            return Err(QidError::BadRequest {
-                message: "aauth person token interaction must be pending".into(),
-            });
-        }
+        crate::domain::validate_pending_person_token_interaction(interaction)?;
         let interaction = interaction.clone();
         let guard = self.save_lock.clone().lock_owned().await;
         let mut store = self.store.clone().write_owned().await;

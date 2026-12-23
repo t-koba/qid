@@ -1,5 +1,6 @@
 use qid_core::{
     QidError, QidResult,
+    aauth::{PersonTokenInteraction, PersonTokenInteractionStatus},
     models::{
         AppCatalogEntry, AuditEvent, AuthorizationCode, CiamConsentGrant, CiamIdentityLink,
         MarketplaceConnectorType, Session, TokenFamily, User,
@@ -445,6 +446,20 @@ pub(crate) fn validate_app_catalog_entry(
                 });
             }
         }
+    }
+    Ok(())
+}
+
+/// Only a pending person-token interaction may be put; a decided or expired
+/// one is a bad request.
+pub(crate) fn validate_pending_person_token_interaction(
+    interaction: &PersonTokenInteraction,
+) -> QidResult<()> {
+    interaction.validate()?;
+    if interaction.status != PersonTokenInteractionStatus::Pending {
+        return Err(QidError::BadRequest {
+            message: "aauth person token interaction must be pending".into(),
+        });
     }
     Ok(())
 }

@@ -1076,12 +1076,7 @@ impl CiamRepository for SqlRepository {
         &self,
         interaction: &PersonTokenInteraction,
     ) -> QidResult<()> {
-        interaction.validate()?;
-        if interaction.status != PersonTokenInteractionStatus::Pending {
-            return Err(QidError::BadRequest {
-                message: "aauth person token interaction must be pending".into(),
-            });
-        }
+        crate::domain::validate_pending_person_token_interaction(interaction)?;
         let mut tx = self
             .begin_write("BEGIN ISOLATION LEVEL READ COMMITTED")
             .await?;

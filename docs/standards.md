@@ -169,7 +169,7 @@ This guide records qid's current standards and protocol support boundaries. A he
 
 ### [FAPI 2.0 Security Profile Final](https://openid.net/specs/fapi-security-profile-2_0-final.html)
 
-- **Status:** Config-pattern only; no Final interop claimed. The `profile:fapi` examples (`fapi2-baseline.yaml`, `fapi2-payments-high-risk.yaml`) are hardened-config examples (PAR-required, S256 PKCE, signed request, JARM, DPoP-nonce/mTLS, sender-constraint, ES256), not conformance; the tested `dpop_jkt` code binding above applies in every realm with `oauth.dpop.enabled`, and bearer remains the default outside `fapi` realms. Client-assertion `aud` is issuer-only in every realm including `fapi`. Interop waits for a passing OIDF FAPI2SP-OP-Final run; do not use Certified marks without certification.
+- **Status:** Config-pattern only; no Final interop claimed. The `profile:fapi` examples (`fapi2-baseline.yaml`, `fapi2-payments-high-risk.yaml`) are hardened-config examples (PAR-required, S256 PKCE, signed request, JARM, DPoP-nonce/mTLS, sender-constraint, ES256), not conformance; the tested `dpop_jkt` code binding above applies in every realm with `oauth.dpop.enabled`, and bearer remains the default outside `fapi` realms. Client-assertion `aud` is issuer-only in every realm including `fapi`. Interop waits for a passing OIDF FAPI2SP-OP-Final run; do not use Certified marks without certification. One deliberate deviation: qid always rotates refresh tokens (a realm cannot disable rotation), while FAPI 2.0 says rotation must not be used.
 
 ## OAuth discovery (RFC 8414 / RFC 9728)
 

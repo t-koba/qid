@@ -6,7 +6,7 @@ use qid_core::{
     aauth::{PersonTokenInteraction, PersonTokenInteractionStatus},
     models::{
         AppCatalogEntry, AuditEvent, AuthorizationCode, CiamConsentGrant, CiamIdentityLink,
-        MarketplaceConnectorType, Session, TokenFamily, User,
+        MarketplaceConnectorType, TokenFamily, User,
     },
 };
 

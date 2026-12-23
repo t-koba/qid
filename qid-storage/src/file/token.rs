@@ -432,7 +432,7 @@ impl TokenRepository for FileRepository {
             })?;
         if req.used {
             return Err(QidError::Conflict {
-                message: "PAR request already consumed".to_string(),
+                message: crate::domain::conflict::par_request_consumed(),
             });
         }
         req.used = true;
@@ -575,7 +575,7 @@ impl TokenRepository for FileRepository {
             })?;
         if grant.consumed {
             return Err(QidError::Conflict {
-                message: "device authorization grant already consumed".to_string(),
+                message: crate::domain::conflict::device_grant_consumed(),
             });
         }
         grant.consumed = true;
@@ -658,7 +658,7 @@ impl TokenRepository for FileRepository {
             })?;
         if grant.consumed {
             return Err(QidError::Conflict {
-                message: "backchannel authentication grant already consumed".to_string(),
+                message: crate::domain::conflict::backchannel_grant_consumed(),
             });
         }
         grant.consumed = true;

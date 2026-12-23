@@ -233,7 +233,7 @@ pub(crate) fn validate_password_reset(
     }
     if token.consumed_at_epoch_seconds.is_some() {
         return Err(QidError::Conflict {
-            message: "password reset token already consumed".into(),
+            message: conflict::password_reset_consumed(),
         });
     }
     let message = if now > token.expires_at_epoch_seconds {

@@ -553,7 +553,7 @@ impl CiamRepository for SqlRepository {
                 });
             }
             return Err(QidError::Conflict {
-                message: "password reset token already consumed".to_string(),
+                message: crate::domain::conflict::password_reset_consumed(),
             });
         }
         Ok(())
@@ -606,7 +606,7 @@ impl CiamRepository for SqlRepository {
                 consumed_at,
             )?;
             return Err(QidError::Conflict {
-                message: "password reset token already consumed".into(),
+                message: crate::domain::conflict::password_reset_consumed(),
             });
         }
         sqlx::query(

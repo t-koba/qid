@@ -446,9 +446,10 @@ impl TokenRepository for SqlRepository {
                 resource: format!("PAR request {request_uri}"),
             });
         }
-        crate::ownership::ensure_upsert_applied(result.rows_affected(), || {
-            "PAR request already consumed".to_string()
-        })
+        crate::ownership::ensure_upsert_applied(
+            result.rows_affected(),
+            crate::domain::conflict::par_request_consumed,
+        )
     }
 
     async fn store_device_authorization_grant(
@@ -588,9 +589,10 @@ impl TokenRepository for SqlRepository {
         .execute(&self.pool)
         .await
         .map_err(storage_to_qid_error)?;
-        crate::ownership::ensure_upsert_applied(result.rows_affected(), || {
-            "device authorization grant already consumed".to_string()
-        })
+        crate::ownership::ensure_upsert_applied(
+            result.rows_affected(),
+            crate::domain::conflict::device_grant_consumed,
+        )
     }
 
     async fn store_backchannel_authentication_grant(
@@ -706,8 +708,9 @@ impl TokenRepository for SqlRepository {
         .execute(&self.pool)
         .await
         .map_err(storage_to_qid_error)?;
-        crate::ownership::ensure_upsert_applied(result.rows_affected(), || {
-            "backchannel authentication grant already consumed".to_string()
-        })
+        crate::ownership::ensure_upsert_applied(
+            result.rows_affected(),
+            crate::domain::conflict::backchannel_grant_consumed,
+        )
     }
 }

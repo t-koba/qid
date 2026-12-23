@@ -151,3 +151,19 @@ pub(crate) fn ciam_profile_identity() -> String {
 pub(crate) fn ciam_profile_owner(id: &str) -> String {
     format!("CIAM progressive profile {id} belongs to another owner")
 }
+
+pub(crate) fn par_request_consumed() -> String {
+    "PAR request already consumed".to_string()
+}
+
+pub(crate) fn device_grant_consumed() -> String {
+    "device authorization grant already consumed".to_string()
+}
+
+pub(crate) fn backchannel_grant_consumed() -> String {
+    "backchannel authentication grant already consumed".to_string()
+}
+
+pub(crate) fn password_reset_consumed() -> String {
+    "password reset token already consumed".to_string()
+}

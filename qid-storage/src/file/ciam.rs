@@ -597,7 +597,7 @@ impl CiamRepository for FileRepository {
                     })?;
             if token.consumed_at_epoch_seconds.is_some() {
                 return Err(QidError::Conflict {
-                    message: "password reset token already consumed".to_string(),
+                    message: crate::domain::conflict::password_reset_consumed(),
                 });
             }
             let previous = token.clone();

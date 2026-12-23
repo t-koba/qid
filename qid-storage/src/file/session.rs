@@ -6,7 +6,9 @@ use super::*;
 impl SessionRepository for FileRepository {
     async fn create_session(&self, session: &Session) -> QidResult<()> {
         let mut store = self.store.write().await;
-        crate::domain::validate_session_creation(store.sessions.get(&session.id))?;
+        if let Some(existing) = store.sessions.get(&session.id) {
+            return Err(crate::domain::session_creation_conflict(&existing.id));
+        }
         store.sessions.insert(session.id.clone(), session.clone());
         drop(store);
         self.save().await

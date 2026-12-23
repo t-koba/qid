@@ -28,9 +28,7 @@ impl SessionRepository for SqlRepository {
         .map_err(storage_to_qid_error)?
         .rows_affected();
         if rows == 0 {
-            return Err(QidError::BadRequest {
-                message: format!("session {} already exists", session.id),
-            });
+            return Err(crate::domain::session_creation_conflict(&session.id));
         }
         Ok(())
     }

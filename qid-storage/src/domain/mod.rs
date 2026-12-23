@@ -73,14 +73,11 @@ pub(crate) fn validate_aauth_person_token_consent_audit(
     Ok(())
 }
 
-/// Validate that a session can be created (no duplicate id).
-pub fn validate_session_creation(existing: Option<&Session>) -> QidResult<()> {
-    if let Some(s) = existing {
-        return Err(QidError::BadRequest {
-            message: format!("session {} already exists", s.id),
-        });
+/// The one refusal for creating a session under an id that already exists.
+pub fn session_creation_conflict(id: &str) -> QidError {
+    QidError::BadRequest {
+        message: format!("session {id} already exists"),
     }
-    Ok(())
 }
 
 /// Validate an atomic token family rotation:

@@ -2,8 +2,7 @@ use super::*;
 
 /// Validate loaded records and rebuild derived indexes without persisting.
 ///
-/// Runtime opens reject stores that require key or DCR normalization; the
-/// offline converter uses the same checks and persists those known migrations.
+/// Runtime opens reject stores that require key or DCR normalization.
 pub(in crate::file) fn index_loaded_store(store: &mut Store) -> QidResult<bool> {
     store.dcr_rebuild_index();
     store.index_selectors()?;

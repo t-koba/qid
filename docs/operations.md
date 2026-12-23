@@ -75,7 +75,7 @@ Migration source files use LF on every platform to keep new checksums stable. Fo
 
 Stop writers and back up the store before installation. A missing or empty binding cannot establish issuance. Never infer it from a current registration or its absence. Retire ambiguous records before resuming service and issue fresh credentials.
 
-- **File storage:** On a stopped backup or working copy, delete every record with a missing or empty `client_registration_id`, or set that field to explicit `null` **and** mark the record terminal: `revoked: true` for access tokens, token families and CIAM consent grants; `used: true` for authorization codes and PAR requests; `consumed: true` for device and backchannel grants. Clear verified-claims selectors on used codes and revoked families. The offline converter requires an explicit binding and will refuse rows that still omit it; do not infer a missing binding from a current registration.
+- **File storage:** On a stopped backup or working copy, delete every record with a missing or empty `client_registration_id`, or set that field to explicit `null` **and** mark the record terminal: `revoked: true` for access tokens, token families and CIAM consent grants; `used: true` for authorization codes and PAR requests; `consumed: true` for device and backchannel grants. Clear verified-claims selectors on used codes and revoked families. A store that still omits it is refused at startup; do not infer a missing binding from a current registration.
 - **SQL:** Run migration `20261215000003` offline. It applies these terminal markers to every `''` binding (including pre-fence rows and old CIMD access tokens) and converts it to NULL. NULL on these retired rows does not establish CIMD issuance.
 
 Preserve nonempty values in both stores. Historical CIMD authorization codes bound to document URLs cannot be redeemed as new CIMD codes; restart authorization.
@@ -117,9 +117,9 @@ existing streams. For file storage, stop qid and back up the store before
 upgrading. Old objects in the top-level `ssf_streams` map have no
 `outbound_transmission` member. Add `"outbound_transmission": false` to each
 object alongside `events_requested`, preserving the map keys and other fields.
-The file-store converter requires this boolean; add it before conversion, using
-`false` unless the destination was explicitly reviewed for outbound SETs. For
-SQL, re-register those streams with the same IDs and the flag set to `true`.
+Add it as `false` unless the destination was explicitly reviewed for outbound
+SETs; a file store that omits it is refused at startup. For SQL, re-register
+those streams with the same IDs and the flag set to `true`.
 
 ## Shared Cache
 

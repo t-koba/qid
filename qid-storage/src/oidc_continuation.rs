@@ -9,6 +9,14 @@ pub(super) fn invalid() -> QidError {
     }
 }
 
+/// Refuse an instant the store cannot represent.
+pub(super) fn ensure_storable_timestamp(now: u64) -> QidResult<()> {
+    if !crate::domain::timestamp_fits_signed(now) {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 pub(super) fn validate(c: &OidcAuthorizationContinuation) -> QidResult<()> {
     let identifier = |s: &str| {
         !s.is_empty() && s.len() <= 256 && !s.chars().any(|c| c.is_control() || c.is_whitespace())
@@ -17,7 +25,7 @@ pub(super) fn validate(c: &OidcAuthorizationContinuation) -> QidResult<()> {
         .into_iter()
         .all(|s| identifier(s))
         || c.created_at >= c.expires_at
-        || c.expires_at > i64::MAX as u64
+        || !crate::domain::timestamp_fits_signed(c.expires_at)
         || c.context_json.len() > OIDC_CONTINUATION_CONTEXT_MAX_BYTES
     {
         return Err(invalid());
@@ -37,7 +45,7 @@ pub(super) fn validate_creation(c: &OidcAuthorizationContinuation, now: u64) -> 
 }
 
 pub(super) fn validate_cleanup(now: u64, limit: u32) -> QidResult<()> {
-    if !(1..=1000).contains(&limit) || i64::try_from(now).is_err() {
+    if !(1..=1000).contains(&limit) || !crate::domain::timestamp_fits_signed(now) {
         return Err(QidError::BadRequest {
             message: "invalid expiry cleanup bound".into(),
         });

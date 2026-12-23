@@ -44,9 +44,7 @@ impl SamlRepository for FileRepository {
         lookup_key: &str,
         now: u64,
     ) -> QidResult<Option<SamlPersistentNameIdBinding>> {
-        if now > i64::MAX as u64 {
-            return Err(state::invalid());
-        }
+        state::ensure_storable_timestamp(now)?;
         let store = self.store.read().await;
         Ok(store
             .saml_persistent_name_ids

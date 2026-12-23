@@ -493,6 +493,18 @@ pub(crate) struct AppCatalogConnectorFacts<'a> {
     pub saml_entity_id: Option<&'a str>,
 }
 
+/// Whether an instant can be stored as a signed timestamp.
+pub(crate) fn timestamp_fits_signed(value: u64) -> bool {
+    i64::try_from(value).is_ok()
+}
+
+/// The refusal when an app catalog entry still points at a marketplace connector.
+pub(crate) fn marketplace_connector_referenced() -> QidError {
+    QidError::Storage {
+        message: "marketplace connector is referenced by app catalog entries".to_string(),
+    }
+}
+
 pub(crate) fn validate_app_catalog_entry(
     entry: &AppCatalogEntry,
     facts: AppCatalogFacts<'_>,

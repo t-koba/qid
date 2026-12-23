@@ -70,9 +70,7 @@ impl SamlRepository for SqlRepository {
         lookup_key: &str,
         now: u64,
     ) -> QidResult<Option<SamlPersistentNameIdBinding>> {
-        if now > i64::MAX as u64 {
-            return Err(state::invalid());
-        }
+        state::ensure_storable_timestamp(now)?;
         let row: Option<SamlPersistentNameIdRow> = sqlx::query_as("SELECT lookup_key, realm_id, sp_entity_id, name_id, user_id, session_id, pairwise_secret_fingerprint, created_at, expires_at FROM saml_persistent_name_ids WHERE lookup_key = $1 AND realm_id = $2 AND sp_entity_id = $3 AND created_at <= $4 AND expires_at > $4")
             .bind(lookup_key)
             .bind(realm.as_str())

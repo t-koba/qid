@@ -84,9 +84,7 @@ impl OidcContinuationRepository for FileRepository {
         browser_binding_sha256: &[u8; 32],
         now: u64,
     ) -> QidResult<Option<OidcAuthorizationContinuation>> {
-        if now > i64::MAX as u64 {
-            return Err(state::invalid());
-        }
+        state::ensure_storable_timestamp(now)?;
         let (realm, user, client, id, binding) = (
             realm.0.clone(),
             user.to_owned(),

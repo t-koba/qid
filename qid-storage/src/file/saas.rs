@@ -243,10 +243,7 @@ impl SaasRepository for FileRepository {
                 .values()
                 .any(|entry| entry.marketplace_connector_id.as_deref() == Some(id))
             {
-                return Err(QidError::Storage {
-                    message: "marketplace connector is referenced by app catalog entries"
-                        .to_string(),
-                });
+                return Err(crate::domain::marketplace_connector_referenced());
             }
             store.marketplace_connectors.remove(id);
         }

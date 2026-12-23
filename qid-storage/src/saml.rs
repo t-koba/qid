@@ -3,6 +3,14 @@ use qid_core::{
     models::SamlPersistentNameIdBinding,
 };
 
+/// Refuse an instant the store cannot represent.
+pub(super) fn ensure_storable_timestamp(now: u64) -> QidResult<()> {
+    if !crate::domain::timestamp_fits_signed(now) {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 pub(super) fn invalid() -> QidError {
     QidError::BadRequest {
         message: "invalid SAML persistent NameID binding".into(),

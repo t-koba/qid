@@ -292,9 +292,7 @@ impl SaasRepository for SqlRepository {
         .await
         .map_err(storage_to_qid_error)?;
         if referenced.0 > 0 {
-            return Err(QidError::Storage {
-                message: "marketplace connector is referenced by app catalog entries".to_string(),
-            });
+            return Err(crate::domain::marketplace_connector_referenced());
         }
         sqlx::query("DELETE FROM marketplace_connectors WHERE id = $1 AND tenant_id = $2")
             .bind(id)

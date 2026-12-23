@@ -1,32 +1,6 @@
 use super::*;
 
 #[tokio::test]
-async fn file_session_crud() {
-    let repo = setup().await;
-    let now = qid_core::util::now_seconds();
-    let session = Session {
-        id: "session-1".to_string(),
-        realm_id: "test".to_string(),
-        user_id: "user-1".to_string(),
-        auth_time: now,
-        acr: None,
-        amr: Vec::new(),
-        absolute_expires_at: now + 3600,
-        idle_expires_at: now + 900,
-        revoked: false,
-        created_at: now,
-        cnf: None,
-    };
-    repo.create_session(&session).await.unwrap();
-    let loaded = repo.get_session("session-1").await.unwrap().unwrap();
-    assert_eq!(loaded.user_id, "user-1");
-    assert!(!loaded.revoked);
-    repo.revoke_session("session-1", None).await.unwrap();
-    let after_revoke = repo.get_session("session-1").await.unwrap().unwrap();
-    assert!(after_revoke.revoked);
-}
-
-#[tokio::test]
 async fn file_authorization_code_single_use() {
     let repo = setup().await;
     let now = qid_core::util::now_seconds();

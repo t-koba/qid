@@ -81,3 +81,58 @@ where
         assert_eq!(serde_json::to_value(matching[0]).unwrap(), expected);
     }
 }
+
+/// A revoked session stays readable and reports its revocation to every caller.
+pub async fn assert_session_revocation<R>(repo: &R)
+where
+    R: RealmRepository + UserRepository + SessionRepository,
+{
+    repo.create_realm(
+        &"tenant-session-revoke".into(),
+        &"realm-session-revoke".into(),
+        "https://id.example.com/realms/session-revoke",
+        None,
+    )
+    .await
+    .unwrap();
+    repo.create_user(&User {
+        id: "user-session-revoke".into(),
+        realm_id: "realm-session-revoke".into(),
+        email: None,
+        email_verified: false,
+        display_name: None,
+        failed_login_attempts: 0,
+        locked_until: None,
+        org: None,
+    })
+    .await
+    .unwrap();
+    let session = Session {
+        id: "session-revoke".into(),
+        realm_id: "realm-session-revoke".into(),
+        user_id: "user-session-revoke".into(),
+        auth_time: 1000,
+        acr: Some("urn:qid:acr:password".into()),
+        amr: vec!["pwd".into()],
+        idle_expires_at: 2000,
+        absolute_expires_at: 10000,
+        revoked: false,
+        created_at: 1000,
+        cnf: None,
+    };
+    repo.create_session(&session).await.unwrap();
+    let stored = repo
+        .get_session(&session.id)
+        .await
+        .unwrap()
+        .expect("a created session must be readable");
+    assert_eq!(stored.user_id, "user-session-revoke");
+    assert!(!stored.revoked);
+    repo.revoke_session(&session.id, None).await.unwrap();
+    let revoked = repo
+        .get_session(&session.id)
+        .await
+        .unwrap()
+        .expect("a revoked session stays readable");
+    assert!(revoked.revoked);
+}

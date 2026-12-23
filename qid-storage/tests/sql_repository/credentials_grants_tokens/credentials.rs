@@ -38,38 +38,6 @@ async fn test_password_credential_crud() {
 
 #[tokio::test]
 
-async fn test_session_crud() {
-    let repo = sql_repo().await;
-    realm_and_user(&repo, "realm-s", "user-sess", Some("sess@example.com")).await;
-    let session = Session {
-        id: "sess-1".to_string(),
-        realm_id: "realm-s".to_string(),
-        user_id: "user-sess".to_string(),
-        auth_time: 1000,
-        acr: Some("urn:qid:acr:password".to_string()),
-        amr: vec!["pwd".to_string()],
-        idle_expires_at: 2000,
-        absolute_expires_at: 10000,
-        revoked: false,
-        created_at: 1000,
-        cnf: None,
-    };
-    repo.create_session(&session)
-        .await
-        .expect("create session failed");
-    let fetched = repo
-        .get_session("sess-1")
-        .await
-        .unwrap()
-        .expect("session not found");
-    assert_eq!(fetched.user_id, "user-sess");
-    repo.revoke_session("sess-1", None).await.unwrap();
-    let after_revoke = repo.get_session("sess-1").await.unwrap().unwrap();
-    assert!(after_revoke.revoked);
-}
-
-#[tokio::test]
-
 async fn test_authorization_code_crud() {
     let repo = sql_repo().await;
     realm_and_user(&repo, "realm-ac", "user-1", None).await;

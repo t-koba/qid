@@ -25,7 +25,7 @@ async fn setup_with_repo() -> (common::TestStoreDir, Router, Arc<FileRepository>
 
 #[path = "iga_routes/approvals_jit/mod.rs"]
 mod approvals_jit;
-#[path = "iga_routes/certification_reviews.rs"]
+#[path = "iga_routes/certification_reviews/mod.rs"]
 mod certification_reviews;
 #[path = "iga_routes/entitlement_access_packages/mod.rs"]
 mod entitlement_access_packages;

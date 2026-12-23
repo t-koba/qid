@@ -110,7 +110,7 @@ impl WorkloadRepository for SqlRepository {
         .await
         .map_err(|error| {
             unique_violation_to_qid_error(error, || QidError::BadRequest {
-                message: "workload certificate thumbprint already exists".to_string(),
+                message: crate::domain::conflict::workload_certificate_thumbprint(),
             })
         })?;
         crate::ownership::ensure_upsert_applied(result.rows_affected(), || {

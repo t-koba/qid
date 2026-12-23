@@ -9,7 +9,7 @@ impl DeviceRepository for FileRepository {
             |store| &mut store.devices,
             device.id.clone(),
             device.clone(),
-            || format!("device record ID {} already exists", device.id),
+            || crate::domain::conflict::device(&device.id),
         )
         .await
     }

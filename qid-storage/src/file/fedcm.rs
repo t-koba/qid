@@ -9,7 +9,7 @@ impl FedCmRepository for FileRepository {
             |store| &mut store.fedcm_identities,
             identity.id.clone(),
             identity.clone(),
-            || format!("fedcm identity record ID {} already exists", identity.id),
+            || crate::domain::conflict::fedcm_identity(&identity.id),
         )
         .await
     }

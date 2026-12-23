@@ -1,0 +1,112 @@
+//! Conflict messages for records that already exist.
+//!
+//! Both backends reject the same duplicate write - the file store by
+//! checking its maps, SQL by a unique constraint - so the message a caller
+//! sees must not depend on where the data is stored. Each message is
+//! therefore written here once and used from both sides.
+
+/// A record whose primary ID is taken.
+fn duplicate_id(record: &str, id: &str) -> String {
+    format!("{record} ID {id} already exists")
+}
+
+/// A record identified by something other than its ID.
+fn duplicate(what: &str) -> String {
+    format!("{what} already exists")
+}
+
+pub(crate) fn admin_elevation(id: &str) -> String {
+    duplicate_id("Admin elevation", id)
+}
+
+pub(crate) fn admin_approval(id: &str) -> String {
+    duplicate_id("Admin approval", id)
+}
+
+pub(crate) fn audit_event(id: &str) -> String {
+    duplicate_id("Audit event", id)
+}
+
+pub(crate) fn ciam_verification_challenge() -> String {
+    duplicate("CIAM verification challenge ID")
+}
+
+pub(crate) fn aauth_person_token_interaction() -> String {
+    duplicate("aauth person token interaction")
+}
+
+pub(crate) fn password_reset_token(id: &str) -> String {
+    duplicate_id("Password reset token", id)
+}
+
+pub(crate) fn iga_access_request(id: &str) -> String {
+    duplicate_id("IGA access request", id)
+}
+
+pub(crate) fn iga_approval(id: &str) -> String {
+    duplicate_id("IGA approval", id)
+}
+
+pub(crate) fn iga_access_review_campaign(id: &str) -> String {
+    duplicate_id("IGA access review campaign", id)
+}
+
+pub(crate) fn iga_access_review_decision(id: &str) -> String {
+    duplicate_id("IGA access review decision", id)
+}
+
+pub(crate) fn iga_certification(id: &str) -> String {
+    duplicate_id("IGA certification", id)
+}
+
+pub(crate) fn iga_finding(id: &str) -> String {
+    duplicate_id("IGA finding", id)
+}
+
+pub(crate) fn oidc_continuation() -> String {
+    duplicate("OIDC continuation ID")
+}
+
+pub(crate) fn scim_identity() -> String {
+    duplicate("SCIM identity")
+}
+
+pub(crate) fn app_catalog_entry() -> String {
+    duplicate("app catalog entry ID")
+}
+
+pub(crate) fn marketplace_connector() -> String {
+    duplicate("marketplace connector ID")
+}
+
+pub(crate) fn usage_billing_event() -> String {
+    duplicate("usage billing event ID")
+}
+
+pub(crate) fn compliance_evidence_pack() -> String {
+    duplicate("compliance evidence pack ID")
+}
+
+pub(crate) fn device(id: &str) -> String {
+    duplicate_id("device record", id)
+}
+
+pub(crate) fn fedcm_identity(id: &str) -> String {
+    duplicate_id("fedcm identity record", id)
+}
+
+pub(crate) fn realm() -> String {
+    duplicate("realm ID or issuer")
+}
+
+pub(crate) fn relationship_tuple() -> String {
+    duplicate("relationship tuple")
+}
+
+pub(crate) fn service_account() -> String {
+    duplicate("service account ID or realm/client")
+}
+
+pub(crate) fn workload_certificate_thumbprint() -> String {
+    duplicate("workload certificate thumbprint")
+}

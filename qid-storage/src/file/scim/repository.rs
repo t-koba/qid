@@ -692,7 +692,7 @@ impl FileRepository {
                     .any(|(key, stored)| key != id && stored.identity() == replacement.identity())
                 {
                     return Err(QidError::UniqueViolation {
-                        message: "SCIM identity already exists".into(),
+                        message: crate::domain::conflict::scim_identity(),
                     });
                 }
                 resources.insert_record(id.to_string(), replacement.clone());

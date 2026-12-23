@@ -220,7 +220,7 @@ impl SaasRepository for SqlRepository {
         .await
         .map_err(|error| {
             unique_violation_to_qid_error(error, || QidError::Conflict {
-                message: "app catalog entry ID already exists".to_string(),
+                message: crate::domain::conflict::app_catalog_entry(),
             })
         })?;
         Ok(())
@@ -262,7 +262,7 @@ impl SaasRepository for SqlRepository {
         .await
         .map_err(storage_to_qid_error)?;
         crate::ownership::ensure_upsert_applied(result.rows_affected(), || {
-            "marketplace connector ID already exists".to_string()
+            crate::domain::conflict::marketplace_connector()
         })
     }
 
@@ -319,7 +319,7 @@ impl SaasRepository for SqlRepository {
         .await
         .map_err(storage_to_qid_error)?;
         crate::ownership::ensure_upsert_applied(result.rows_affected(), || {
-            "usage billing event ID already exists".to_string()
+            crate::domain::conflict::usage_billing_event()
         })
     }
 
@@ -356,7 +356,7 @@ impl SaasRepository for SqlRepository {
         .await
         .map_err(storage_to_qid_error)?;
         crate::ownership::ensure_upsert_applied(result.rows_affected(), || {
-            "compliance evidence pack ID already exists".to_string()
+            crate::domain::conflict::compliance_evidence_pack()
         })
     }
 

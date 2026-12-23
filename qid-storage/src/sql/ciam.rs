@@ -115,10 +115,7 @@ impl CiamRepository for SqlRepository {
         .await
         .map_err(storage_to_qid_error)?;
         crate::ownership::ensure_upsert_applied(result.rows_affected(), || {
-            format!(
-                "CIAM verification challenge ID {} already exists",
-                challenge.id
-            )
+            crate::domain::conflict::ciam_verification_challenge()
         })
     }
 
@@ -263,7 +260,7 @@ impl CiamRepository for SqlRepository {
         if duplicate.is_some() {
             tx.rollback().await.map_err(storage_to_qid_error)?;
             return Err(QidError::Conflict {
-                message: "CIAM verification challenge ID already exists".into(),
+                message: crate::domain::conflict::ciam_verification_challenge(),
             });
         }
         let current_owner: Option<String> = sqlx::query_scalar(match self.database_kind {
@@ -297,7 +294,7 @@ impl CiamRepository for SqlRepository {
         .bind(challenge.created_at_epoch_seconds as i64).bind(start as i64)
         .bind(i64::from(max_issuances))
         .execute(&mut *tx).await.map_err(|error| unique_violation_to_qid_error(error, || QidError::Conflict {
-            message: "CIAM verification challenge ID already exists".into()
+            message: crate::domain::conflict::ciam_verification_challenge()
         }))?;
         if result.rows_affected() == 1 && challenge.purpose == "sms_recovery" {
             sqlx::query("DELETE FROM ciam_verification_challenges WHERE realm_id = $1 AND user_id = $2 AND purpose = 'sms_recovery' AND created_at_epoch_seconds < $3 AND expires_at_epoch_seconds < $4")
@@ -481,7 +478,7 @@ impl CiamRepository for SqlRepository {
         .await
         .map_err(storage_to_qid_error)?;
         crate::ownership::ensure_upsert_applied(result.rows_affected(), || {
-            format!("Password reset token ID {} already exists", token.id)
+            crate::domain::conflict::password_reset_token(&token.id)
         })
     }
 
@@ -1182,14 +1179,14 @@ impl CiamRepository for SqlRepository {
         .map_err(|error| match error {
             sqlx::Error::Database(database_error) if database_error.is_unique_violation() => {
                 QidError::Conflict {
-                    message: "aauth person token interaction already exists".into(),
+                    message: crate::domain::conflict::aauth_person_token_interaction(),
                 }
             }
             error => storage_to_qid_error(error),
         })?;
         if result.rows_affected() == 0 {
             return Err(QidError::Conflict {
-                message: "aauth person token interaction already exists".into(),
+                message: crate::domain::conflict::aauth_person_token_interaction(),
             });
         }
         sqlx::query(

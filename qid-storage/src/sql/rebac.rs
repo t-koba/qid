@@ -19,7 +19,7 @@ impl RebacRepository for SqlRepository {
         .await
         .map_err(storage_to_qid_error)?;
         crate::ownership::ensure_upsert_applied(result.rows_affected(), || {
-            "relationship tuple already exists".into()
+            crate::domain::conflict::relationship_tuple()
         })
     }
 

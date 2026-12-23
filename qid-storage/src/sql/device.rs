@@ -23,7 +23,7 @@ impl DeviceRepository for SqlRepository {
         .await
         .map_err(storage_to_qid_error)?;
         crate::ownership::ensure_upsert_applied(result.rows_affected(), || {
-            format!("device record ID {} already exists", device.id)
+            crate::domain::conflict::device(&device.id)
         })
     }
 

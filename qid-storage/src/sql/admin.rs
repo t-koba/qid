@@ -72,7 +72,7 @@ admin_repository! {
         .await
         .map_err(storage_to_qid_error)?;
         crate::ownership::ensure_upsert_applied(result.rows_affected(), || {
-            format!("Admin elevation ID {} already exists", elevation.id)
+            crate::domain::conflict::admin_elevation(&elevation.id)
         })
     }
 
@@ -101,7 +101,7 @@ admin_repository! {
         .await
         .map_err(storage_to_qid_error)?;
         crate::ownership::ensure_upsert_applied(result.rows_affected(), || {
-            format!("Admin approval ID {} already exists", approval.id)
+            crate::domain::conflict::admin_approval(&approval.id)
         })
     }
 

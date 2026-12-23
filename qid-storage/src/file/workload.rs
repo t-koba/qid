@@ -110,7 +110,7 @@ impl WorkloadRepository for FileRepository {
                 && stored.x5t_s256 == certificate.x5t_s256
         }) {
             return Err(QidError::BadRequest {
-                message: "workload certificate thumbprint already exists".to_string(),
+                message: crate::domain::conflict::workload_certificate_thumbprint(),
             });
         }
         store

@@ -14,7 +14,7 @@ fn scoped_audit_events<'a>(
 
 pub(super) fn push_audit_event(events: &mut Vec<AuditEvent>, event: &AuditEvent) -> QidResult<()> {
     reject_duplicate_id(events.iter().any(|s| s.id == event.id), || {
-        format!("Audit event ID {} already exists", event.id)
+        crate::domain::conflict::audit_event(&event.id)
     })?;
     let previous_hash = events
         .iter()

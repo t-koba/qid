@@ -86,7 +86,7 @@ impl CiamRepository for FileRepository {
                 store
                     .ciam_verification_challenges
                     .contains_key(&challenge.id),
-                || "CIAM verification challenge ID already exists".into(),
+                || crate::domain::conflict::ciam_verification_challenge(),
             )?;
             store
                 .ciam_verification_challenges
@@ -288,7 +288,7 @@ impl CiamRepository for FileRepository {
                 store
                     .ciam_verification_challenges
                     .contains_key(&challenge.id),
-                || "CIAM verification challenge ID already exists".into(),
+                || crate::domain::conflict::ciam_verification_challenge(),
             )?;
             if !store.users.get(&challenge.user_id).is_some_and(|user| {
                 user.realm_id == challenge.realm_id
@@ -1052,7 +1052,7 @@ impl CiamRepository for FileRepository {
         );
         if store.aauth_person_token_interactions.contains_key(&key) {
             return Err(QidError::Conflict {
-                message: "aauth person token interaction already exists".into(),
+                message: crate::domain::conflict::aauth_person_token_interaction(),
             });
         }
         let code_key = person_token_code_key(
@@ -1062,7 +1062,7 @@ impl CiamRepository for FileRepository {
         );
         if store.aauth_person_token_code_index.contains_key(&code_key) {
             return Err(QidError::Conflict {
-                message: "aauth person token interaction already exists".into(),
+                message: crate::domain::conflict::aauth_person_token_interaction(),
             });
         }
         let mut superseded: Vec<(String, PersonTokenInteraction)> = Vec::new();
@@ -1592,7 +1592,7 @@ impl FileRepository {
             };
             let mut store = repo.store.write().await;
             reject_duplicate_id(store.password_reset_tokens.contains_key(&token.id), || {
-                format!("Password reset token ID {} already exists", token.id)
+                crate::domain::conflict::password_reset_token(&token.id)
             })?;
             if let Some((start, max_issuances)) = budget {
                 let count = store

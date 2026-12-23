@@ -21,7 +21,7 @@ impl RebacRepository for FileRepository {
             .any(|stored| same_relationship_tuple_identity(stored, tuple))
         {
             return Err(qid_core::error::QidError::Conflict {
-                message: "relationship tuple already exists".into(),
+                message: crate::domain::conflict::relationship_tuple(),
             });
         }
         store.relationship_tuples.push(tuple.clone());

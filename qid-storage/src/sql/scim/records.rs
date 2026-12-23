@@ -113,7 +113,7 @@ pub(super) fn resource_condition(
 // auxiliary indexes are updated separately and keep their own storage errors.
 pub(super) fn scim_identity_mutation_error(error: sqlx::Error) -> QidError {
     unique_violation_to_qid_error(error, || QidError::UniqueViolation {
-        message: "SCIM identity already exists".into(),
+        message: crate::domain::conflict::scim_identity(),
     })
 }
 pub(super) fn enterprise_key_column(attribute: ScimEnterpriseAttribute) -> &'static str {

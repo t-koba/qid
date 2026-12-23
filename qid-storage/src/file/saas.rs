@@ -178,7 +178,7 @@ impl SaasRepository for FileRepository {
             },
         )?;
         reject_duplicate_id(store.app_catalog_entries.contains_key(&entry.id), || {
-            "app catalog entry ID already exists".to_string()
+            crate::domain::conflict::app_catalog_entry()
         })?;
         store
             .app_catalog_entries
@@ -214,7 +214,7 @@ impl SaasRepository for FileRepository {
             |store| &mut store.marketplace_connectors,
             connector.id.clone(),
             connector.clone(),
-            || "marketplace connector ID already exists".into(),
+            || crate::domain::conflict::marketplace_connector(),
         )
         .await
     }
@@ -258,7 +258,7 @@ impl SaasRepository for FileRepository {
         event.validate()?;
         let mut store = self.store.write().await;
         reject_duplicate_id(store.usage_billing_events.contains_key(&event.id), || {
-            "usage billing event ID already exists".to_string()
+            crate::domain::conflict::usage_billing_event()
         })?;
         if store.usage_billing_events.values().any(|stored| {
             stored.tenant_id == event.tenant_id && stored.idempotency_key == event.idempotency_key
@@ -301,7 +301,7 @@ impl SaasRepository for FileRepository {
             |store| &mut store.compliance_evidence_packs,
             pack.id.clone(),
             pack.clone(),
-            || "compliance evidence pack ID already exists".into(),
+            || crate::domain::conflict::compliance_evidence_pack(),
         )
         .await
     }

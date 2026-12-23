@@ -23,7 +23,7 @@ impl RealmRepository for SqlRepository {
         .await
         .map_err(storage_to_qid_error)?;
         crate::ownership::ensure_upsert_applied(result.rows_affected(), || {
-            "realm ID or issuer already exists".to_string()
+            crate::domain::conflict::realm()
         })?;
         remove_realm_children(&mut tx, realm_id).await?;
         tx.commit().await.map_err(storage_to_qid_error)

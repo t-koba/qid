@@ -17,7 +17,7 @@ impl ServiceAccountRepository for SqlRepository {
         .await
         .map_err(storage_to_qid_error)?;
         crate::ownership::ensure_upsert_applied(result.rows_affected(), || {
-            "service account ID or realm/client already exists".into()
+            crate::domain::conflict::service_account()
         })
     }
 

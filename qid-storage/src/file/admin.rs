@@ -48,7 +48,7 @@ impl AdminRepository for FileRepository {
         let mut store = self.store.write().await;
         let elevations = &mut store.admin_elevations;
         reject_duplicate_id(elevations.contains_key(&elevation.id), || {
-            format!("Admin elevation ID {} already exists", elevation.id)
+            crate::domain::conflict::admin_elevation(&elevation.id)
         })?;
         elevations.insert(elevation.id.clone(), elevation.clone());
         store
@@ -130,7 +130,7 @@ impl AdminRepository for FileRepository {
             |store| &mut store.admin_approvals,
             approval.id.clone(),
             approval.clone(),
-            || format!("Admin approval ID {} already exists", approval.id),
+            || crate::domain::conflict::admin_approval(&approval.id),
         )
         .await
     }

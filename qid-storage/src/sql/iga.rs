@@ -106,7 +106,7 @@ impl IgaRepository for SqlRepository {
         .await
         .map_err(storage_to_qid_error)?;
         crate::ownership::ensure_upsert_applied(result.rows_affected(), || {
-            format!("IGA access request ID {} already exists", request.id)
+            crate::domain::conflict::iga_access_request(&request.id)
         })
     }
 
@@ -173,7 +173,7 @@ impl IgaRepository for SqlRepository {
         .await
         .map_err(storage_to_qid_error)?;
         crate::ownership::ensure_upsert_applied(result.rows_affected(), || {
-            format!("IGA approval ID {} already exists", approval.id)
+            crate::domain::conflict::iga_approval(&approval.id)
         })
     }
 
@@ -440,10 +440,7 @@ impl IgaRepository for SqlRepository {
         .await
         .map_err(storage_to_qid_error)?;
         crate::ownership::ensure_upsert_applied(result.rows_affected(), || {
-            format!(
-                "IGA access review campaign ID {} already exists",
-                campaign.id
-            )
+            crate::domain::conflict::iga_access_review_campaign(&campaign.id)
         })
     }
 
@@ -509,10 +506,7 @@ impl IgaRepository for SqlRepository {
         .await
         .map_err(storage_to_qid_error)?;
         crate::ownership::ensure_upsert_applied(result.rows_affected(), || {
-            format!(
-                "IGA access review decision ID {} already exists",
-                decision.id
-            )
+            crate::domain::conflict::iga_access_review_decision(&decision.id)
         })
     }
 
@@ -555,7 +549,7 @@ impl IgaRepository for SqlRepository {
         .await
         .map_err(storage_to_qid_error)?;
         crate::ownership::ensure_upsert_applied(result.rows_affected(), || {
-            format!("IGA certification ID {} already exists", certification.id)
+            crate::domain::conflict::iga_certification(&certification.id)
         })
     }
 
@@ -602,7 +596,7 @@ impl IgaRepository for SqlRepository {
         .await
         .map_err(storage_to_qid_error)?;
         crate::ownership::ensure_upsert_applied(result.rows_affected(), || {
-            format!("IGA finding ID {} already exists", finding.id)
+            crate::domain::conflict::iga_finding(&finding.id)
         })
     }
 

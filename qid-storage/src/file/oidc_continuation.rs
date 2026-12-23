@@ -60,7 +60,7 @@ impl OidcContinuationRepository for FileRepository {
         let record = record.clone();
         self.mutate_oidc_continuation(move |rows| {
             reject_duplicate_id(rows.contains_key(&record.id), || {
-                "OIDC continuation ID already exists".into()
+                crate::domain::conflict::oidc_continuation()
             })?;
             rows.insert(
                 record.id.clone(),

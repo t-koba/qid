@@ -168,7 +168,7 @@ impl SqlRepository {
         .await
         .map_err(storage_to_qid_error)?;
         crate::ownership::ensure_upsert_applied(result.rows_affected(), || {
-            format!("Audit event ID {} already exists", event.id)
+            crate::domain::conflict::audit_event(&event.id)
         })
     }
 }

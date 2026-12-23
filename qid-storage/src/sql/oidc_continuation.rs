@@ -18,7 +18,7 @@ impl OidcContinuationRepository for SqlRepository {
             .execute(&self.pool).await.map_err(storage_to_qid_error)?.rows_affected();
         if inserted == 0 {
             return Err(QidError::Conflict {
-                message: "OIDC continuation ID already exists".into(),
+                message: crate::domain::conflict::oidc_continuation(),
             });
         }
         Ok(())

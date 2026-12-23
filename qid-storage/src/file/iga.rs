@@ -77,7 +77,7 @@ impl IgaRepository for FileRepository {
             |store| &mut store.iga_access_requests,
             request.id.clone(),
             request.clone(),
-            || format!("IGA access request ID {} already exists", request.id),
+            || crate::domain::conflict::iga_access_request(&request.id),
         )
         .await
     }
@@ -137,7 +137,7 @@ impl IgaRepository for FileRepository {
             |store| &mut store.iga_approvals,
             approval.id.clone(),
             approval.clone(),
-            || format!("IGA approval ID {} already exists", approval.id),
+            || crate::domain::conflict::iga_approval(&approval.id),
         )
         .await
     }
@@ -283,12 +283,7 @@ impl IgaRepository for FileRepository {
             |store| &mut store.iga_access_review_campaigns,
             campaign.id.clone(),
             campaign.clone(),
-            || {
-                format!(
-                    "IGA access review campaign ID {} already exists",
-                    campaign.id
-                )
-            },
+            || crate::domain::conflict::iga_access_review_campaign(&campaign.id),
         )
         .await
     }
@@ -354,12 +349,7 @@ impl IgaRepository for FileRepository {
             |store| &mut store.iga_access_review_decisions,
             decision.id.clone(),
             decision.clone(),
-            || {
-                format!(
-                    "IGA access review decision ID {} already exists",
-                    decision.id
-                )
-            },
+            || crate::domain::conflict::iga_access_review_decision(&decision.id),
         )
         .await
     }
@@ -395,7 +385,7 @@ impl IgaRepository for FileRepository {
             |store| &mut store.iga_certifications,
             certification.id.clone(),
             certification.clone(),
-            || format!("IGA certification ID {} already exists", certification.id),
+            || crate::domain::conflict::iga_certification(&certification.id),
         )
         .await
     }
@@ -430,7 +420,7 @@ impl IgaRepository for FileRepository {
             |store| &mut store.iga_findings,
             finding.id.clone(),
             finding.clone(),
-            || format!("IGA finding ID {} already exists", finding.id),
+            || crate::domain::conflict::iga_finding(&finding.id),
         )
         .await
     }

@@ -20,7 +20,7 @@ impl FedCmRepository for SqlRepository {
         .await
         .map_err(storage_to_qid_error)?;
         crate::ownership::ensure_upsert_applied(result.rows_affected(), || {
-            format!("fedcm identity record ID {} already exists", identity.id)
+            crate::domain::conflict::fedcm_identity(&identity.id)
         })
     }
 

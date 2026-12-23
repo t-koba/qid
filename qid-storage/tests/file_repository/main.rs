@@ -1,8 +1,7 @@
 #![cfg(test)]
 
 use qid_core::models::{
-    AuditEvent, AuthorizationCode, CiamVerificationChallengeRecord, Client, Session, TokenFamily,
-    User,
+    AuditEvent, AuthorizationCode, CiamVerificationChallengeRecord, Session, TokenFamily, User,
 };
 use qid_core::tenant::{RealmId, TenantId};
 use qid_storage::{
@@ -59,7 +58,6 @@ fn test_family(id: &str, hash: &str, issued_at: u64, deadline: Option<u64>) -> T
 
 use qid_core::test_helpers::sample_cross_realm_client as sample_client;
 
-mod clients;
 mod crud;
 mod durability;
 mod lifecycle;

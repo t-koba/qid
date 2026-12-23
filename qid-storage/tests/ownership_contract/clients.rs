@@ -85,3 +85,35 @@ async fn client_update_identity_holds_in_both_backends() {
     let file = support::file_repo("ownership-contract-client-update").await;
     support::assert_client_update_identity(&file).await;
 }
+
+#[tokio::test]
+async fn client_id_ambiguity_holds_in_both_backends() {
+    let sql = support::sql_repo().await;
+    support::assert_client_id_ambiguity(&sql).await;
+    let file = support::file_repo("ownership-contract-client-ambiguity").await;
+    support::assert_client_id_ambiguity(&file).await;
+}
+
+#[tokio::test]
+async fn client_id_uniqueness_holds_in_both_backends() {
+    let sql = support::sql_repo().await;
+    support::assert_client_id_uniqueness(&sql).await;
+    let file = support::file_repo("ownership-contract-client-uniqueness").await;
+    support::assert_client_id_uniqueness(&file).await;
+}
+
+#[tokio::test]
+async fn client_lookup_across_realms_holds_in_both_backends() {
+    let sql = support::sql_repo().await;
+    support::assert_client_lookup_across_realms(&sql).await;
+    let file = support::file_repo("ownership-contract-client-lookup").await;
+    support::assert_client_lookup_across_realms(&file).await;
+}
+
+#[tokio::test]
+async fn client_require_par_round_trip_holds_in_both_backends() {
+    let sql = support::sql_repo().await;
+    support::assert_client_require_par_round_trip(&sql).await;
+    let file = support::file_repo("ownership-contract-client-par").await;
+    support::assert_client_require_par_round_trip(&file).await;
+}

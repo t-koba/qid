@@ -390,3 +390,118 @@ where
         "the refused rename created a client under the new ID"
     );
 }
+
+pub async fn assert_client_lookup_across_realms<R>(repo: &R)
+where
+    R: RealmRepository + ClientRepository,
+{
+    let realm_a = RealmId("realm-client-lookup-a".to_string());
+    let realm_b = RealmId("realm-client-lookup-b".to_string());
+    for (tenant, realm) in [
+        ("tenant-client-lookup-a", &realm_a),
+        ("tenant-client-lookup-b", &realm_b),
+    ] {
+        repo.create_realm(
+            &TenantId(tenant.to_string()),
+            realm,
+            &format!("https://{}.example.com", realm.0),
+            None,
+        )
+        .await
+        .expect("create lookup realm failed");
+    }
+    for (id, realm, client_id) in [
+        ("client-lookup-a", &realm_a, "shared-app"),
+        ("client-lookup-b", &realm_b, "shared-app"),
+        ("client-lookup-c", &realm_a, "other-app"),
+    ] {
+        repo.create_client(&sample_cross_realm_client(id, &realm.0, client_id))
+            .await
+            .expect("create lookup client failed");
+    }
+
+    let both = repo
+        .find_clients_by_client_id(&[realm_a.clone(), realm_b.clone()], "shared-app")
+        .await
+        .expect("find across both realms failed");
+    assert_eq!(both.len(), 2, "both named realms must answer");
+
+    let one = repo
+        .find_clients_by_client_id(std::slice::from_ref(&realm_a), "shared-app")
+        .await
+        .expect("find across one realm failed");
+    assert_eq!(one.len(), 1);
+    assert_eq!(one[0].realm_id, realm_a.0);
+
+    let unnamed = repo
+        .find_clients_by_client_id(std::slice::from_ref(&realm_b), "other-app")
+        .await
+        .expect("find in unnamed realm failed");
+    assert!(unnamed.is_empty(), "a realm not named must not answer");
+
+    let none = repo
+        .find_clients_by_client_id(&[], "shared-app")
+        .await
+        .expect("find without realms failed");
+    assert!(none.is_empty(), "no realm means no answer");
+}
+
+pub async fn assert_client_require_par_round_trip<R>(repo: &R)
+where
+    R: RealmRepository + ClientRepository,
+{
+    let realm = RealmId("realm-client-par".to_string());
+    repo.create_realm(
+        &TenantId("tenant-client-par".to_string()),
+        &realm,
+        "https://client-par.example.com",
+        Some("Client PAR Realm"),
+    )
+    .await
+    .expect("create PAR realm failed");
+
+    let mut flagged = sample_cross_realm_client("client-par-flagged", &realm.0, "par-required-app");
+    flagged.require_pushed_authorization_requests = true;
+    repo.create_client(&flagged)
+        .await
+        .expect("create flagged client failed");
+    let loaded = repo
+        .get_client_by_client_id(&realm, "par-required-app")
+        .await
+        .expect("get flagged client failed")
+        .expect("flagged client must be found");
+    assert!(
+        loaded.require_pushed_authorization_requests,
+        "the RFC 9126 PAR flag must survive persistence"
+    );
+
+    let mut cleared = loaded.clone();
+    cleared.require_pushed_authorization_requests = false;
+    repo.update_client(&cleared)
+        .await
+        .expect("clear PAR flag failed");
+    let reloaded = repo
+        .get_client_by_client_id(&realm, "par-required-app")
+        .await
+        .expect("get cleared client failed")
+        .expect("updated client must be found");
+    assert!(
+        !reloaded.require_pushed_authorization_requests,
+        "clearing the PAR flag must survive persistence"
+    );
+
+    let plain = sample_cross_realm_client("client-par-plain", &realm.0, "par-plain-app");
+    assert!(!plain.require_pushed_authorization_requests);
+    repo.create_client(&plain)
+        .await
+        .expect("create plain client failed");
+    let found = repo
+        .get_client_by_client_id(&realm, "par-plain-app")
+        .await
+        .expect("get plain client failed")
+        .expect("plain client must be found");
+    assert!(
+        !found.require_pushed_authorization_requests,
+        "an unmarked client must stay unmarked"
+    );
+}

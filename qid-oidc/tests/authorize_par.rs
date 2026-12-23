@@ -102,7 +102,7 @@ mod discovery;
 mod logout;
 #[path = "authorize_par/par.rs"]
 mod par;
-#[path = "authorize_par/push.rs"]
+#[path = "authorize_par/push/mod.rs"]
 mod push;
 #[path = "authorize_par/userinfo_dpop/mod.rs"]
 mod userinfo_dpop;

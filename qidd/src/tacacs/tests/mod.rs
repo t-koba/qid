@@ -1,5 +1,6 @@
 use super::*;
 use qid_core::models::{PasswordCredential, User};
+use qid_core::tenant::RealmId;
 use qid_network::{
     TacacsAccountingRequest, TacacsAuthenticationContinue, TacacsAuthenticationStart,
     TacacsAuthorizationRequest, encode_tacacs_accounting_request,
@@ -7,6 +8,7 @@ use qid_network::{
     encode_tacacs_authorization_request, parse_tacacs_accounting_reply,
     parse_tacacs_authentication_reply, parse_tacacs_authorization_reply,
 };
+use qid_storage::prelude::*;
 use std::time::Duration;
 use tokio::net::TcpStream;
 

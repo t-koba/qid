@@ -25,8 +25,9 @@ use axum::{
 };
 use common::{
     CLIENT_ID, Initiation, REQUEST_URI_BASE, RESPONSE_URI, VCT, VERIFIER_DNS, VerifierFixture,
-    ephemeral_holder, ephemeral_verifier_chain, initiate_verification, issue_holder_credential,
-    issue_request_token, verifier_config, verifier_fixture,
+    assert_verified_email_result, ephemeral_holder, ephemeral_verifier_chain,
+    initiate_verification, issue_holder_credential, verifier_config, verifier_fixture,
+    wallet_authorize_url,
 };
 use http_body_util::BodyExt;
 use qid_core::util;
@@ -610,18 +611,7 @@ async fn in_file_wallet_presentation_round_trip() {
     // In-file wallet launch over an in-process adapter (no network): the
     // outer authorize URL carries the wallet-facing `client_id` and a
     // by-reference `request_uri` without an inline `request` object.
-    let mut auth_url: url::Url = "openid4vp://authorize".parse().unwrap();
-    auth_url
-        .query_pairs_mut()
-        .append_pair("client_id", &wallet_client_id)
-        .append_pair("request_uri", &request_uri)
-        .finish();
-    let pairs: HashMap<String, String> = auth_url.query_pairs().into_owned().collect();
-    assert_eq!(
-        pairs.get("client_id").map(String::as_str),
-        Some(CLIENT_ID),
-        "outer client_id must match verifier"
-    );
+    let (_auth_url, pairs) = wallet_authorize_url(&wallet_client_id, &request_uri);
     let fetched_request_uri = pairs
         .get("request_uri")
         .expect("request_uri present")
@@ -723,43 +713,7 @@ async fn in_file_wallet_presentation_round_trip() {
     .expect("wallet submits the direct_post response");
 
     // Read the result through the initiating requester identity.
-    let result_token = issue_request_token(&state, &verifier_user).await;
-    let result_response = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri(format!("/vc/v1/verifier/result/{state_token}"))
-                .header("authorization", format!("Bearer {result_token}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(result_response.status(), StatusCode::OK);
-    let result_body = result_response
-        .into_body()
-        .collect()
-        .await
-        .unwrap()
-        .to_bytes();
-    let result_json: serde_json::Value = serde_json::from_slice(&result_body).unwrap();
-    let verified = result_json["verified_claims"].as_object().unwrap();
-    assert_eq!(
-        verified.get("email").and_then(|v| v.as_str()),
-        Some("holder@example.com")
-    );
-    assert!(
-        !verified.contains_key("name"),
-        "only requested claims are returned"
-    );
-    assert!(
-        !verified.contains_key("sub"),
-        "only requested claims are returned"
-    );
-    let result_text = serde_json::to_string(&result_json).unwrap();
-    assert!(!result_text.contains("Holder User"));
-    assert!(!result_text.contains("wallet-holder"));
+    assert_verified_email_result(&state, &app, &verifier_user, &state_token).await;
 
     // Direct assertions that the wallet used its own `x509_san_dns`
     // validation, not qid helpers, are structural: this file never imports

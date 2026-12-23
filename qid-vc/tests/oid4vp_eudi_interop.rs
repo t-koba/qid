@@ -51,19 +51,12 @@
 
 mod common;
 
-use axum::{
-    body::Body,
-    http::{Method, Request, StatusCode},
-};
 use common::{
-    CLIENT_ID, HolderKeys, Initiation, RESPONSE_URI, VerifierFixture, ephemeral_holder,
-    ephemeral_verifier_chain, initiate_verification, issue_holder_credential, issue_request_token,
-    verifier_config, verifier_fixture,
+    HolderKeys, Initiation, RESPONSE_URI, VerifierFixture, assert_verified_email_result,
+    ephemeral_holder, ephemeral_verifier_chain, initiate_verification, issue_holder_credential,
+    verifier_config, verifier_fixture, wallet_authorize_url,
 };
-use http_body_util::BodyExt;
-use std::collections::HashMap;
 use std::time::Duration;
-use tower::ServiceExt;
 
 /// Private P-256 JWK (`kty`/`crv`/`x`/`y` plus `d`) for the EUDI harness's
 /// Nimbus `ECKey.parse`. Derived from the same ephemeral holder key; the
@@ -274,18 +267,7 @@ async fn eudi_wallet_presentation_round_trip() {
 
     // Wallet launch uses the initiation values verbatim: by-reference
     // `request_uri` with no inline `request` object.
-    let mut auth_url: url::Url = "openid4vp://authorize".parse().unwrap();
-    auth_url
-        .query_pairs_mut()
-        .append_pair("client_id", &wallet_client_id)
-        .append_pair("request_uri", &request_uri)
-        .finish();
-    let pairs: HashMap<String, String> = auth_url.query_pairs().into_owned().collect();
-    assert_eq!(
-        pairs.get("client_id").map(String::as_str),
-        Some(CLIENT_ID),
-        "outer client_id must match verifier"
-    );
+    let (auth_url, pairs) = wallet_authorize_url(&wallet_client_id, &request_uri);
     assert!(
         !pairs.contains_key("request"),
         "wallet uses by-reference request_uri, not an inline request"
@@ -381,43 +363,7 @@ async fn eudi_wallet_presentation_round_trip() {
     // Read the result through the initiating requester identity. The EUDI
     // wallet outcome is accepted only if qid parked verified email and
     // nothing else.
-    let result_token = issue_request_token(&state, &verifier_user).await;
-    let result_response = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri(format!("/vc/v1/verifier/result/{state_token}"))
-                .header("authorization", format!("Bearer {result_token}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(result_response.status(), StatusCode::OK);
-    let result_body = result_response
-        .into_body()
-        .collect()
-        .await
-        .unwrap()
-        .to_bytes();
-    let result_json: serde_json::Value = serde_json::from_slice(&result_body).unwrap();
-    let verified = result_json["verified_claims"].as_object().unwrap();
-    assert_eq!(
-        verified.get("email").and_then(|v| v.as_str()),
-        Some("holder@example.com")
-    );
-    assert!(
-        !verified.contains_key("name"),
-        "only requested claims are returned"
-    );
-    assert!(
-        !verified.contains_key("sub"),
-        "only requested claims are returned"
-    );
-    let result_text = serde_json::to_string(&result_json).unwrap();
-    assert!(!result_text.contains("Holder User"));
-    assert!(!result_text.contains("wallet-holder"));
+    assert_verified_email_result(&state, &app, &verifier_user, &state_token).await;
 
     db.close().await;
 }

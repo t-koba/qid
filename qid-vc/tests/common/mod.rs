@@ -795,3 +795,73 @@ pub async fn post_verifier_request(app: &Router, token: &str) -> axum::response:
         .await
         .unwrap()
 }
+
+/// Builds the wallet-facing `openid4vp://authorize` URL from an initiation and
+/// asserts it carries the configured outer `client_id`. Returns the URL and its
+/// query pairs so callers can check the by-reference `request_uri`.
+pub fn wallet_authorize_url(
+    client_id: &str,
+    request_uri: &str,
+) -> (url::Url, HashMap<String, String>) {
+    let mut auth_url: url::Url = "openid4vp://authorize".parse().unwrap();
+    auth_url
+        .query_pairs_mut()
+        .append_pair("client_id", client_id)
+        .append_pair("request_uri", request_uri)
+        .finish();
+    let pairs: HashMap<String, String> = auth_url.query_pairs().into_owned().collect();
+    assert_eq!(
+        pairs.get("client_id").map(String::as_str),
+        Some(CLIENT_ID),
+        "outer client_id must match verifier"
+    );
+    (auth_url, pairs)
+}
+
+/// Reads the verifier result as the initiating requester and asserts that qid
+/// parked exactly the verified `email` claim, with no other claims or holder
+/// identifiers in the response.
+pub async fn assert_verified_email_result(
+    state: &SharedState<SqlRepository>,
+    app: &Router,
+    verifier_user: &User,
+    state_token: &str,
+) {
+    let result_token = issue_request_token(state, verifier_user).await;
+    let result_response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/vc/v1/verifier/result/{state_token}"))
+                .header("authorization", format!("Bearer {result_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result_response.status(), StatusCode::OK);
+    let result_body = result_response
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes();
+    let result_json: serde_json::Value = serde_json::from_slice(&result_body).unwrap();
+    let verified = result_json["verified_claims"].as_object().unwrap();
+    assert_eq!(
+        verified.get("email").and_then(|v| v.as_str()),
+        Some("holder@example.com")
+    );
+    assert!(
+        !verified.contains_key("name"),
+        "only requested claims are returned"
+    );
+    assert!(
+        !verified.contains_key("sub"),
+        "only requested claims are returned"
+    );
+    let result_text = serde_json::to_string(&result_json).unwrap();
+    assert!(!result_text.contains("Holder User"));
+    assert!(!result_text.contains("wallet-holder"));
+}

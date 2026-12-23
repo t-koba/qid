@@ -143,3 +143,11 @@ pub(crate) fn saml_name_id_binding_other_issuer() -> String {
 pub(crate) fn siem_delivery_other_realm() -> String {
     ownership("SIEM delivery ID", "a different realm scope")
 }
+
+pub(crate) fn ciam_profile_identity() -> String {
+    "CIAM progressive profile identity cannot change".to_string()
+}
+
+pub(crate) fn ciam_profile_owner(id: &str) -> String {
+    format!("CIAM progressive profile {id} belongs to another owner")
+}

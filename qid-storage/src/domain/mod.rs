@@ -166,6 +166,13 @@ pub fn validate_ciam_identity_link_state(
     Ok(())
 }
 
+/// A verified link may not claim a subject another verified link already holds.
+pub fn ciam_identity_link_subject_taken() -> QidError {
+    QidError::BadRequest {
+        message: "CIAM identity link external subject is already linked".to_string(),
+    }
+}
+
 pub(crate) fn validate_ciam_identity_link_owner(
     link: &CiamIdentityLink,
     user_realm: Option<&str>,

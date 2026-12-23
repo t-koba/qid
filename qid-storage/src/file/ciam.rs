@@ -694,19 +694,14 @@ impl CiamRepository for FileRepository {
                 crate::ownership::ensure_same_binding(
                     Some((&stored.realm_id, &stored.user_id)),
                     (&profile.realm_id, &profile.user_id),
-                    || {
-                        format!(
-                            "CIAM progressive profile {} belongs to another owner",
-                            profile.id
-                        )
-                    },
+                    || crate::domain::conflict::ciam_profile_owner(&profile.id),
                 )?;
             }
         }
         crate::ownership::ensure_same_binding(
             incumbent.map(|stored| (&stored.id, &stored.realm_id, &stored.user_id)),
             (&profile.id, &profile.realm_id, &profile.user_id),
-            || "CIAM progressive profile identity cannot change".to_string(),
+            crate::domain::conflict::ciam_profile_identity,
         )?;
         store.ciam_profiles.insert(key, profile.clone());
         drop(store);
@@ -1717,9 +1712,7 @@ fn validate_identity_link(
             && stored.provider == link.provider
             && stored.external_subject == link.external_subject
     }) {
-        return Err(QidError::BadRequest {
-            message: "CIAM identity link external subject is already linked".to_string(),
-        });
+        return Err(crate::domain::ciam_identity_link_subject_taken());
     }
     Ok(())
 }

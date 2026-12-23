@@ -656,14 +656,11 @@ impl CiamRepository for SqlRepository {
         .await
         .map_err(|error| {
             unique_violation_to_qid_error(error, || QidError::Conflict {
-                message: "CIAM progressive profile identity cannot change".to_string(),
+                message: crate::domain::conflict::ciam_profile_identity(),
             })
         })?;
         crate::ownership::ensure_upsert_applied(result.rows_affected(), || {
-            format!(
-                "CIAM progressive profile {} belongs to another owner",
-                profile.id
-            )
+            crate::domain::conflict::ciam_profile_owner(&profile.id)
         })
     }
 
@@ -2015,9 +2012,7 @@ impl SqlRepository {
             sqlx::Error::Database(database_error)
                 if link.verified && database_error.is_unique_violation() =>
             {
-                QidError::BadRequest {
-                    message: "CIAM identity link external subject is already linked".to_string(),
-                }
+                crate::domain::ciam_identity_link_subject_taken()
             }
             error => storage_to_qid_error(error),
         })?;

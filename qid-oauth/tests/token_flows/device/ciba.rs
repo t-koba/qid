@@ -170,6 +170,26 @@ async fn ciba_approval_context_returns_bound_target_without_approving() {
         app.clone().oneshot(expired).await.unwrap().status(),
         StatusCode::NOT_FOUND
     );
+    // Approval refuses it as well and records nothing.
+    assert_eq!(
+        approve(
+            app.clone(),
+            &state.paths.backchannel_authentication,
+            &state.config.realms[0].sessions.browser.cookie_name,
+            &session.id,
+            serde_json::json!({ "auth_req_id": expired_id, "user_id": "context-user" }),
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+    let unapproved = state
+        .repo
+        .get_backchannel_authentication_grant(&util::sha256_base64url(expired_id))
+        .await
+        .unwrap()
+        .expect("expired grant must stay stored");
+    assert!(unapproved.approved_at.is_none());
 }
 
 #[tokio::test]

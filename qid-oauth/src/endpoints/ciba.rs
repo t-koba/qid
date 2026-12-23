@@ -17,8 +17,9 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 use super::{
-    TokenIssueClaims, TokenRequest, TokenResponse, issue_id_token, issue_token_pair,
-    oauth_feature_enabled, verify_client_secret,
+    TokenIssueClaims, TokenRequest, TokenResponse,
+    grant_approval::{ensure_grant_is_live, ensure_registration_is_current},
+    issue_id_token, issue_token_pair, oauth_feature_enabled, verify_client_secret,
 };
 
 #[derive(Debug, Deserialize)]
@@ -190,6 +191,23 @@ pub async fn backchannel_authentication_approve<R: Repository>(
             });
         }
     };
+    // A swept, redeemed or replaced grant refuses like an unknown one.
+    super::error_response_or_return!(ensure_grant_is_live(
+        grant.consumed,
+        grant.expires_at,
+        qid_core::util::now_seconds(),
+        "backchannel authentication grant",
+    ));
+    super::error_response_or_return!(
+        ensure_registration_is_current(
+            &state,
+            &grant.realm_id,
+            &grant.client_id,
+            grant.client_registration_id.as_deref(),
+            "backchannel authentication grant",
+        )
+        .await
+    );
     if grant.user_id.as_deref() != Some(req.user_id.as_str()) {
         return qid_http::error_response(QidError::Unauthorized {
             message: "approval subject does not match login_hint".to_string(),
@@ -349,10 +367,13 @@ pub async fn backchannel_authentication_context<R: Repository>(
         }
         Err(error) => return qid_http::error_response(error),
     };
-    if grant.expires_at <= qid_core::util::now_seconds() || grant.consumed {
-        return qid_http::error_response(QidError::NotFound {
-            resource: "backchannel authentication grant".to_string(),
-        });
+    if let Err(error) = ensure_grant_is_live(
+        grant.consumed,
+        grant.expires_at,
+        qid_core::util::now_seconds(),
+        "backchannel authentication grant",
+    ) {
+        return qid_http::error_response(error);
     }
     let Some(approval_user_id) = grant.user_id.clone() else {
         return qid_http::error_response(QidError::Unauthorized {

@@ -20,6 +20,7 @@ use std::sync::Arc;
 use super::{
     ClientCredentials, TokenIssueClaims, TokenRequest, TokenResponse, checked_token_expiry,
     client_assertion_client_id, extract_basic_client_auth, extract_mtls_client_thumbprint,
+    grant_approval::{ensure_grant_is_live, ensure_registration_is_current},
     issue_token_pair, oauth_feature_enabled, reject_client_id_mismatch,
     validate_client_authentication,
 };
@@ -391,33 +392,22 @@ async fn approve_device_authorization<R: Repository>(
         });
     }
 
-    // Browser approval handles only live grants: unconsumed, unexpired and
-    // still bound to the current registration. A swept or replaced grant
-    // refuses like an unknown user code; the storage write below rechecks
-    // the same conditions atomically.
-    {
-        let now = qid_core::util::now_seconds();
-        if grant.consumed || grant.expires_at <= now {
-            return Err(QidError::NotFound {
-                resource: "device authorization grant".to_string(),
-            });
-        }
-        let live = state
-            .repo
-            .get_client_by_client_id(&RealmId::from(grant.realm_id.clone()), &grant.client_id)
-            .await?
-            .is_some_and(|client| {
-                qid_core::oauth::client_registration_matches(
-                    grant.client_registration_id.as_deref(),
-                    &client,
-                )
-            });
-        if !live {
-            return Err(QidError::NotFound {
-                resource: "device authorization grant".to_string(),
-            });
-        }
-    }
+    // A swept or replaced grant refuses like an unknown user code; the
+    // storage write below rechecks the same conditions atomically.
+    ensure_grant_is_live(
+        grant.consumed,
+        grant.expires_at,
+        qid_core::util::now_seconds(),
+        "device authorization grant",
+    )?;
+    ensure_registration_is_current(
+        state,
+        &grant.realm_id,
+        &grant.client_id,
+        grant.client_registration_id.as_deref(),
+        "device authorization grant",
+    )
+    .await?;
 
     let cookie_name = &realm_cfg.browser_session.cookie_name;
     let session_id =

@@ -297,6 +297,7 @@ mod challenge;
 mod ciba;
 mod dcr;
 mod device_flow;
+mod grant_approval;
 mod introspect;
 mod polling;
 mod revoke;

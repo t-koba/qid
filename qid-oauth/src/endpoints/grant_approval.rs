@@ -1,6 +1,7 @@
 //! Checks shared by the browser approval of device authorization and CIBA grants.
 
 use super::*;
+use axum::http::HeaderMap;
 
 /// A browser approval handles only a grant that is unconsumed and unexpired.
 /// Anything else answers like an unknown grant, so a swept or already redeemed
@@ -17,6 +18,35 @@ pub(crate) fn ensure_grant_is_live(
         });
     }
     Ok(())
+}
+
+/// The browser session behind an approval page: the realm's cookie, a stored
+/// session and an active one. A missing or expired session is refused the
+/// same way on every approval page.
+pub(crate) async fn require_browser_session<R: Repository>(
+    state: &SharedState<R>,
+    headers: &HeaderMap,
+    realm: &qid_core::plan::RuntimeRealm,
+) -> QidResult<Session> {
+    let cookie_name = &realm.browser_session.cookie_name;
+    let session_id =
+        qid_http::extract_cookie(headers, cookie_name).ok_or_else(|| QidError::Unauthorized {
+            message: "authentication required: missing session cookie".to_string(),
+        })?;
+    let session =
+        state
+            .repo
+            .get_session(&session_id)
+            .await?
+            .ok_or_else(|| QidError::Unauthorized {
+                message: "invalid or expired session".to_string(),
+            })?;
+    if !qid_session::browser::session_is_active(&session, qid_core::util::now_seconds()) {
+        return Err(QidError::Unauthorized {
+            message: "session is no longer active".to_string(),
+        });
+    }
+    Ok(session)
 }
 
 /// ...and only while the client registration the grant was issued to is the

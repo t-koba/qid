@@ -20,7 +20,9 @@ use std::sync::Arc;
 use super::{
     ClientCredentials, TokenIssueClaims, TokenRequest, TokenResponse, checked_token_expiry,
     client_assertion_client_id, extract_basic_client_auth, extract_mtls_client_thumbprint,
-    grant_approval::{ensure_grant_is_live, ensure_registration_is_current},
+    grant_approval::{
+        ensure_grant_is_live, ensure_registration_is_current, require_browser_session,
+    },
     issue_token_pair, oauth_feature_enabled, reject_client_id_mismatch,
     validate_client_authentication,
 };
@@ -403,26 +405,7 @@ async fn approve_device_authorization<R: Repository>(
     )
     .await?;
 
-    let cookie_name = &realm_cfg.browser_session.cookie_name;
-    let session_id =
-        qid_http::extract_cookie(headers, cookie_name).ok_or_else(|| QidError::Unauthorized {
-            message: "authentication required: missing session cookie".to_string(),
-        })?;
-
-    let session =
-        state
-            .repo
-            .get_session(&session_id)
-            .await?
-            .ok_or_else(|| QidError::Unauthorized {
-                message: "invalid or expired session".to_string(),
-            })?;
-
-    if !qid_session::browser::session_is_active(&session, qid_core::util::now_seconds()) {
-        return Err(QidError::Unauthorized {
-            message: "session is no longer active".to_string(),
-        });
-    }
+    let session = require_browser_session(state, headers, realm_cfg).await?;
 
     let user_id = session.user_id;
     let user = state

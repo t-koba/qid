@@ -9,7 +9,7 @@ use axum::{
 };
 use qid_core::config::{OAuthProtocolConfig, RealmConfig, TokenTtlConfig};
 use qid_core::error::{QidError, QidResult};
-use qid_core::models::Client;
+use qid_core::models::{Client, Session};
 use qid_core::tenant::RealmId;
 use qid_core::{config::ServerPaths, state::SharedState};
 use qid_storage::prelude::*;

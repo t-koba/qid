@@ -18,7 +18,9 @@ use std::sync::Arc;
 
 use super::{
     TokenIssueClaims, TokenRequest, TokenResponse, checked_token_expiry,
-    grant_approval::{ensure_grant_is_live, ensure_registration_is_current},
+    grant_approval::{
+        ensure_grant_is_live, ensure_registration_is_current, require_browser_session,
+    },
     issue_id_token, issue_token_pair, oauth_feature_enabled, verify_client_secret,
 };
 
@@ -318,25 +320,7 @@ async fn authorize_ciba_browser_session<R: Repository>(
             message: format!("realm '{}' not found for CIBA grant", grant.realm_id),
         });
     };
-    let cookie_name = &realm_cfg.browser_session.cookie_name;
-    let Some(session_id) = qid_http::extract_cookie(headers, cookie_name) else {
-        return Err(QidError::Unauthorized {
-            message: "authentication required: missing session cookie".to_string(),
-        });
-    };
-    let session =
-        state
-            .repo
-            .get_session(&session_id)
-            .await?
-            .ok_or_else(|| QidError::Unauthorized {
-                message: "invalid or expired session".to_string(),
-            })?;
-    if !qid_session::browser::session_is_active(&session, qid_core::util::now_seconds()) {
-        return Err(QidError::Unauthorized {
-            message: "session is no longer active".to_string(),
-        });
-    }
+    let session = require_browser_session(state, headers, realm_cfg).await?;
     if session.user_id != approval_user_id {
         return Err(QidError::Unauthorized {
             message: "session user does not match approval user".to_string(),

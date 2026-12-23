@@ -32,6 +32,7 @@ serde_core = { version = "1.0.229", default-features = false, features = ["alloc
 spki = { version = "0.8", default-features = false, features = ["alloc", "pem"] }
 syn_2 = { package = "syn", version = "2", features = ["clone-impls", "derive", "extra-traits", "full", "parsing", "printing", "proc-macro", "visit", "visit-mut"] }
 syn_3 = { package = "syn", version = "3", default-features = false, features = ["clone-impls", "derive", "full", "parsing", "printing", "proc-macro", "visit-mut"] }
+tokio = { workspace = true, features = ["test-util"] }
 tokio-stream = { version = "0.1.19", default-features = false, features = ["fs", "time"] }
 tower = { workspace = true, features = ["futures-core", "futures-util", "log", "make", "pin-project-lite", "sync_wrapper", "tokio", "tracing"] }
 yansi = { version = "1.0.1", features = ["alloc", "std"] }

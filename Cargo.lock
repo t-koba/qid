@@ -4139,6 +4139,7 @@ dependencies = [
  "spki 0.8.1",
  "syn 2.0.119",
  "syn 3.0.6",
+ "tokio",
  "tokio-stream",
  "tower 0.5.3",
  "yansi",

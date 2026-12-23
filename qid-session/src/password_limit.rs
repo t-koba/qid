@@ -253,5 +253,5 @@ impl PasswordAttemptLimiter {
 }
 
 #[cfg(test)]
-#[path = "password_limit/tests.rs"]
+#[path = "password_limit/tests/mod.rs"]
 mod tests;

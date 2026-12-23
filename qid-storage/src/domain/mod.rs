@@ -397,6 +397,32 @@ pub(crate) fn validate_realm_placement(
     Ok(())
 }
 
+/// Check every realm a delegated tenant admin may act in belongs to its tenant.
+///
+/// Each backend supplies the tenant that owns each allowed realm, or `None`
+/// when the realm is unknown; the rule and its errors live here.
+pub(crate) fn validate_delegated_admin_realms<'a>(
+    tenant_id: &str,
+    realm_tenants: impl IntoIterator<Item = Option<&'a str>>,
+) -> QidResult<()> {
+    for realm_tenant in realm_tenants {
+        match realm_tenant {
+            Some(owner) if owner == tenant_id => {}
+            Some(_) => {
+                return Err(QidError::BadRequest {
+                    message: "delegated tenant admin realm belongs to another tenant".into(),
+                });
+            }
+            None => {
+                return Err(QidError::BadRequest {
+                    message: "delegated tenant admin realm does not exist".into(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 /// What a backend looks up before an app catalog entry is stored.
 pub(crate) struct AppCatalogFacts<'a> {
     /// Tenant owning the entry's realm, or `None` when the realm is unknown.

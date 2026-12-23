@@ -328,22 +328,13 @@ impl SaasRepository for FileRepository {
     async fn store_delegated_tenant_admin(&self, admin: &DelegatedTenantAdmin) -> QidResult<()> {
         admin.validate()?;
         let store = self.store.read().await;
-        for realm_id in &admin.allowed_realm_ids {
-            match store.realm_tenants.get(realm_id) {
-                Some(tenant_id) if tenant_id == &admin.tenant_id => {}
-                Some(_) => {
-                    return Err(QidError::BadRequest {
-                        message: "delegated tenant admin realm belongs to another tenant"
-                            .to_string(),
-                    });
-                }
-                None => {
-                    return Err(QidError::BadRequest {
-                        message: "delegated tenant admin realm does not exist".to_string(),
-                    });
-                }
-            }
-        }
+        crate::domain::validate_delegated_admin_realms(
+            &admin.tenant_id,
+            admin
+                .allowed_realm_ids
+                .iter()
+                .map(|realm_id| store.realm_tenants.get(realm_id).map(String::as_str)),
+        )?;
         drop(store);
         let mut store = self.store.write().await;
         let existing = store.delegated_tenant_admins.get(&admin.id);

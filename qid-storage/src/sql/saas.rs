@@ -376,28 +376,21 @@ impl SaasRepository for SqlRepository {
 
     async fn store_delegated_tenant_admin(&self, admin: &DelegatedTenantAdmin) -> QidResult<()> {
         admin.validate()?;
+        let mut realm_tenants: Vec<Option<String>> =
+            Vec::with_capacity(admin.allowed_realm_ids.len());
         for realm_id in &admin.allowed_realm_ids {
-            let realm_tenant: Option<String> =
+            realm_tenants.push(
                 sqlx::query_scalar("SELECT tenant_id FROM realms WHERE id = $1")
                     .bind(realm_id)
                     .fetch_optional(&self.pool)
                     .await
-                    .map_err(storage_to_qid_error)?;
-            match realm_tenant {
-                Some(tenant_id) if tenant_id == admin.tenant_id => {}
-                Some(_) => {
-                    return Err(QidError::BadRequest {
-                        message: "delegated tenant admin realm belongs to another tenant"
-                            .to_string(),
-                    });
-                }
-                None => {
-                    return Err(QidError::BadRequest {
-                        message: "delegated tenant admin realm does not exist".to_string(),
-                    });
-                }
-            }
+                    .map_err(storage_to_qid_error)?,
+            );
         }
+        crate::domain::validate_delegated_admin_realms(
+            &admin.tenant_id,
+            realm_tenants.iter().map(Option::as_deref),
+        )?;
         let result = sqlx::query(
             "INSERT INTO delegated_tenant_admins (id, tenant_id, subject, roles_json, allowed_realm_ids_json, granted_by, granted_at, expires_at, revoked) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
              ON CONFLICT(id) DO UPDATE SET subject = excluded.subject, roles_json = excluded.roles_json, allowed_realm_ids_json = excluded.allowed_realm_ids_json, granted_by = excluded.granted_by, granted_at = excluded.granted_at, expires_at = excluded.expires_at, revoked = excluded.revoked \

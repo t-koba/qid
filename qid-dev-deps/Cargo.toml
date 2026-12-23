@@ -1,0 +1,37 @@
+[package]
+name = "qid-dev-deps"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pins the common features of shared dependencies for development and test builds."
+publish = false
+
+# Cargo compiles a crate once per distinct feature set. The packages named in a
+# command decide those sets, so `cargo test -p A` and `cargo test -p B` recompile
+# shared dependencies. Every member depends on this crate for dev builds; its
+# entries state the union of features any member uses, so the shared crates have
+# one feature set per kind of build. Crates whose features choose an alternative
+# backend (the rustls providers) are deliberately left out.
+
+[dependencies]
+anyhow = { version = "=1.0.104", features = ["std"] }
+base64 = { version = "=0.22.1", features = ["alloc", "std"] }
+const-oid = { version = "=0.9.6", features = ["db"] }
+either = { version = "=1.18.0", default-features = false, features = ["std", "use_std"] }
+futures-core = { version = "=0.3.34", features = ["alloc", "std"] }
+futures-task = { version = "=0.3.34", default-features = false, features = ["alloc", "std"] }
+libc = { version = "=0.2.189", features = ["std"] }
+memchr = { version = "=2.8.3", default-features = false, features = ["alloc", "std"] }
+once_cell = { version = "=1.21.4", default-features = false, features = ["alloc", "race", "std"] }
+percent-encoding = { version = "=2.3.2", features = ["alloc", "std"] }
+regex-syntax = { version = "=0.8.11", default-features = false, features = ["std", "unicode", "unicode-age", "unicode-bool", "unicode-case", "unicode-gencat", "unicode-perl", "unicode-script", "unicode-segment"] }
+rustls-pki-types = { version = "=1.15.1", features = ["alloc"] }
+serde_core = { version = "=1.0.229", default-features = false, features = ["alloc", "result", "std"] }
+spki = { version = "=0.8.1", default-features = false, features = ["alloc", "pem"] }
+syn_2 = { package = "syn", version = "=2.0.119", features = ["clone-impls", "derive", "extra-traits", "full", "parsing", "printing", "proc-macro", "visit", "visit-mut"] }
+syn_3 = { package = "syn", version = "=3.0.6", default-features = false, features = ["clone-impls", "derive", "full", "parsing", "printing", "proc-macro", "visit-mut"] }
+tokio-stream = { version = "=0.1.19", default-features = false, features = ["fs", "time"] }
+tower = { version = "=0.5.3", features = ["futures-core", "futures-util", "log", "make", "pin-project-lite", "sync_wrapper", "tokio", "tracing"] }
+yansi = { version = "=1.0.1", features = ["alloc", "std"] }
+zerocopy = { version = "=0.8.57", default-features = false, features = ["derive", "simd", "zerocopy-derive"] }
+zeroize = { version = "=1.9.0", features = ["alloc", "derive", "zeroize_derive"] }

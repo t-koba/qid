@@ -55,5 +55,7 @@ tower = { workspace = true }
 serde_json = { workspace = true }
 urlencoding = { workspace = true }
 
+qid-dev-deps = { workspace = true }
+
 [lints]
 workspace = true

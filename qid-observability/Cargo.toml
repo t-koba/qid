@@ -47,5 +47,7 @@ tokio-stream = { version = "0.1", default-features = false, features = ["net"] }
 tonic = { version = "0.12", default-features = false, features = ["transport"] }
 tokio = { workspace = true }
 
+qid-dev-deps = { workspace = true }
+
 [lints]
 workspace = true

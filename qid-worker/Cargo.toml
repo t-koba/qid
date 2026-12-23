@@ -54,5 +54,7 @@ tokio-rustls = { workspace = true }
 sqlx = { workspace = true }
 tokio = { workspace = true }
 
+qid-dev-deps = { workspace = true }
+
 [lints]
 workspace = true

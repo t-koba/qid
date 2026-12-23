@@ -33,5 +33,7 @@ p256 = { workspace = true }
 tokio = { workspace = true }
 tower = { workspace = true }
 
+qid-dev-deps = { workspace = true }
+
 [lints]
 workspace = true

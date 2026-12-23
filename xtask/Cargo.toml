@@ -20,5 +20,8 @@ clap = { workspace = true }
 serde_json = { workspace = true }
 walkdir = "2"
 
+[dev-dependencies]
+qid-dev-deps = { workspace = true }
+
 [lints]
 workspace = true

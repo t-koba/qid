@@ -27,3 +27,4 @@ hex.workspace = true
 rcgen.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
+qid-dev-deps = { workspace = true }

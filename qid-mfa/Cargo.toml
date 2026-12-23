@@ -26,3 +26,4 @@ workspace = true
 [dev-dependencies]
 qid-storage = { workspace = true }
 tokio = { workspace = true }
+qid-dev-deps = { workspace = true }

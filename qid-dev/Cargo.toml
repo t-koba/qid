@@ -25,5 +25,8 @@ serde_json = { workspace = true }
 tokio = { workspace = true }
 ulid = { workspace = true }
 
+[dev-dependencies]
+qid-dev-deps = { workspace = true }
+
 [lints]
 workspace = true

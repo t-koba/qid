@@ -40,6 +40,8 @@ rcgen = { workspace = true }
 anyhow = { workspace = true }
 x509-cert = "0.2"
 
+qid-dev-deps = { workspace = true }
+
 [[test]]
 name = "oid4vp_result"
 path = "tests/oid4vp_result/mod.rs"

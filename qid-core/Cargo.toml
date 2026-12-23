@@ -47,5 +47,7 @@ test-utils = []
 proptest = { workspace = true }
 tempfile = { workspace = true }
 
+qid-dev-deps = { workspace = true }
+
 [lints]
 workspace = true

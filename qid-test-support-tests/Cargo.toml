@@ -11,5 +11,8 @@ qid-storage.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 
+[dev-dependencies]
+qid-dev-deps = { workspace = true }
+
 [lints]
 workspace = true

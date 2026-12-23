@@ -42,5 +42,7 @@ zeroize = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 tower = { workspace = true }
 
+qid-dev-deps = { workspace = true }
+
 [lints]
 workspace = true

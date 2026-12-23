@@ -41,5 +41,7 @@ rcgen = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 
+qid-dev-deps = { workspace = true }
+
 [lints]
 workspace = true

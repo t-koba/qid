@@ -78,6 +78,8 @@ ring = "0.17"
 tempfile = { workspace = true }
 tokio = { workspace = true }
 
+qid-dev-deps = { workspace = true }
+
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 tracing-subscriber = { workspace = true }
 

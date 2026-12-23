@@ -25,5 +25,7 @@ x509-parser = { workspace = true }
 qid-core = { workspace = true, features = ["test-utils"] }
 tokio = { workspace = true }
 
+qid-dev-deps = { workspace = true }
+
 [lints]
 workspace = true

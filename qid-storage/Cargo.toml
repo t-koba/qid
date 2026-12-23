@@ -38,5 +38,7 @@ tokio = { workspace = true }
 ulid = { workspace = true }
 tempfile = { workspace = true }
 
+qid-dev-deps = { workspace = true }
+
 [lints]
 workspace = true

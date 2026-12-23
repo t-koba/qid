@@ -27,6 +27,7 @@ members = [
     "qid-network",
     "qid-agent",
     "qid-dev",
+    "qid-dev-deps",
     "qid-risk",
     "qid-iga",
     "qid-federation",
@@ -49,6 +50,7 @@ description = "qid identity platform and external decision service workspace"
 rust-version = "1.96"
 
 [workspace.dependencies]
+qid-dev-deps = { path = "qid-dev-deps" }
 anyhow = "1"
 argon2 = "0.5"
 async-trait = "0.1"

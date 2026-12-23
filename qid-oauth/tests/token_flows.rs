@@ -16,5 +16,5 @@ mod introspection_revocation;
 mod jwt_bearer;
 #[path = "token_flows/pairwise.rs"]
 mod pairwise;
-#[path = "token_flows/token_exchange.rs"]
+#[path = "token_flows/token_exchange/mod.rs"]
 mod token_exchange;

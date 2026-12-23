@@ -59,16 +59,14 @@ impl SaasRepository for FileRepository {
     async fn store_custom_domain(&self, domain: &CustomDomain) -> QidResult<()> {
         domain.validate()?;
         let mut store = self.store.write().await;
-        let Some(realm_tenant) = store.realm_tenants.get(&domain.realm_id) else {
-            return Err(QidError::Storage {
-                message: "custom domain realm does not exist".to_string(),
-            });
-        };
-        if realm_tenant != &domain.tenant_id {
-            return Err(QidError::Storage {
-                message: "custom domain realm belongs to another tenant".to_string(),
-            });
-        }
+        crate::domain::validate_realm_placement(
+            store
+                .realm_tenants
+                .get(&domain.realm_id)
+                .map(String::as_str),
+            &domain.tenant_id,
+            "custom domain",
+        )?;
         if store.custom_domains.values().any(|stored| {
             stored.id != domain.id && stored.hostname.eq_ignore_ascii_case(&domain.hostname)
         }) {
@@ -115,16 +113,11 @@ impl SaasRepository for FileRepository {
     async fn store_ciam_brand(&self, brand: &CiamBrand) -> QidResult<()> {
         brand.validate()?;
         let mut store = self.store.write().await;
-        let Some(realm_tenant) = store.realm_tenants.get(&brand.realm_id) else {
-            return Err(QidError::Storage {
-                message: "CIAM brand realm does not exist".to_string(),
-            });
-        };
-        if realm_tenant != &brand.tenant_id {
-            return Err(QidError::Storage {
-                message: "CIAM brand realm belongs to another tenant".to_string(),
-            });
-        }
+        crate::domain::validate_realm_placement(
+            store.realm_tenants.get(&brand.realm_id).map(String::as_str),
+            &brand.tenant_id,
+            "CIAM brand",
+        )?;
         crate::ownership::ensure_same_binding(
             store
                 .ciam_brands
@@ -162,55 +155,28 @@ impl SaasRepository for FileRepository {
     }
 
     async fn store_app_catalog_entry(&self, entry: &AppCatalogEntry) -> QidResult<()> {
-        entry.validate()?;
         let mut store = self.store.write().await;
-        let Some(realm_tenant) = store.realm_tenants.get(&entry.realm_id) else {
-            return Err(QidError::Storage {
-                message: "app catalog realm does not exist".to_string(),
-            });
-        };
-        if realm_tenant != &entry.tenant_id {
-            return Err(QidError::Storage {
-                message: "app catalog realm belongs to another tenant".to_string(),
-            });
-        }
-        if let Some(oidc_client_id) = &entry.oidc_client_id {
-            let client_exists = store.clients.values().any(|client| {
-                client.realm_id == entry.realm_id && client.client_id == *oidc_client_id
-            });
-            if !client_exists {
-                return Err(QidError::Storage {
-                    message: "app catalog OIDC client does not exist in realm".to_string(),
-                });
-            }
-        }
-        if let Some(connector_id) = &entry.marketplace_connector_id {
-            let Some(connector) = store.marketplace_connectors.get(connector_id) else {
-                return Err(QidError::Storage {
-                    message: "app catalog marketplace connector does not exist".to_string(),
-                });
-            };
-            if connector.tenant_id != entry.tenant_id {
-                return Err(QidError::Storage {
-                    message: "app catalog marketplace connector belongs to another tenant"
-                        .to_string(),
-                });
-            }
-            if let Some(saml_entity_id) = &entry.saml_entity_id {
-                if connector.connector_type != MarketplaceConnectorType::Saml {
-                    return Err(QidError::Storage {
-                        message:
-                            "app catalog SAML entry must reference a SAML marketplace connector"
-                                .to_string(),
-                    });
-                }
-                if connector.config_json["entity_id"].as_str() != Some(saml_entity_id.as_str()) {
-                    return Err(QidError::Storage {
-                        message: "app catalog SAML connector entity_id does not match".to_string(),
-                    });
-                }
-            }
-        }
+        crate::domain::validate_app_catalog_entry(
+            entry,
+            crate::domain::AppCatalogFacts {
+                realm_tenant: store.realm_tenants.get(&entry.realm_id).map(String::as_str),
+                oidc_client_exists: entry.oidc_client_id.as_ref().is_some_and(|id| {
+                    store
+                        .clients
+                        .values()
+                        .any(|client| client.realm_id == entry.realm_id && client.client_id == *id)
+                }),
+                connector: entry
+                    .marketplace_connector_id
+                    .as_ref()
+                    .and_then(|id| store.marketplace_connectors.get(id))
+                    .map(|connector| crate::domain::AppCatalogConnectorFacts {
+                        tenant_id: &connector.tenant_id,
+                        connector_type: connector.connector_type.clone(),
+                        saml_entity_id: connector.config_json["entity_id"].as_str(),
+                    }),
+            },
+        )?;
         reject_duplicate_id(store.app_catalog_entries.contains_key(&entry.id), || {
             "app catalog entry ID already exists".to_string()
         })?;

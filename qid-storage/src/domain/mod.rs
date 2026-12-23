@@ -1,8 +1,8 @@
 use qid_core::{
     QidError, QidResult,
     models::{
-        AuditEvent, AuthorizationCode, CiamConsentGrant, CiamIdentityLink, Session, TokenFamily,
-        User,
+        AppCatalogEntry, AuditEvent, AuthorizationCode, CiamConsentGrant, CiamIdentityLink,
+        MarketplaceConnectorType, Session, TokenFamily, User,
     },
 };
 
@@ -375,4 +375,76 @@ pub(crate) fn validate_iga_access_request_status(status: &str) -> QidResult<()> 
             message: "IGA access request status is not supported".to_string(),
         }),
     }
+}
+
+/// A tenant-scoped record may only be stored in a realm of its own tenant.
+pub(crate) fn validate_realm_placement(
+    realm_tenant: Option<&str>,
+    tenant_id: &str,
+    subject: &str,
+) -> QidResult<()> {
+    let Some(realm_tenant) = realm_tenant else {
+        return Err(QidError::Storage {
+            message: format!("{subject} realm does not exist"),
+        });
+    };
+    if realm_tenant != tenant_id {
+        return Err(QidError::Storage {
+            message: format!("{subject} realm belongs to another tenant"),
+        });
+    }
+    Ok(())
+}
+
+/// What a backend looks up before an app catalog entry is stored.
+pub(crate) struct AppCatalogFacts<'a> {
+    /// Tenant owning the entry's realm, or `None` when the realm is unknown.
+    pub realm_tenant: Option<&'a str>,
+    pub oidc_client_exists: bool,
+    pub connector: Option<AppCatalogConnectorFacts<'a>>,
+}
+
+pub(crate) struct AppCatalogConnectorFacts<'a> {
+    pub tenant_id: &'a str,
+    pub connector_type: MarketplaceConnectorType,
+    pub saml_entity_id: Option<&'a str>,
+}
+
+pub(crate) fn validate_app_catalog_entry(
+    entry: &AppCatalogEntry,
+    facts: AppCatalogFacts<'_>,
+) -> QidResult<()> {
+    entry.validate()?;
+    validate_realm_placement(facts.realm_tenant, &entry.tenant_id, "app catalog")?;
+    if entry.oidc_client_id.is_some() && !facts.oidc_client_exists {
+        return Err(QidError::Storage {
+            message: "app catalog OIDC client does not exist in realm".to_string(),
+        });
+    }
+    if entry.marketplace_connector_id.is_some() {
+        let Some(connector) = facts.connector else {
+            return Err(QidError::Storage {
+                message: "app catalog marketplace connector does not exist".to_string(),
+            });
+        };
+        if connector.tenant_id != entry.tenant_id {
+            return Err(QidError::Storage {
+                message: "app catalog marketplace connector belongs to another tenant".to_string(),
+            });
+        }
+        if let Some(saml_entity_id) = &entry.saml_entity_id {
+            if connector.connector_type != MarketplaceConnectorType::Saml {
+                return Err(QidError::Storage {
+                    message: "app catalog SAML entry must reference a SAML marketplace connector"
+                        .to_string(),
+                });
+            }
+            if connector.saml_entity_id != Some(saml_entity_id.as_str()) {
+                return Err(QidError::Storage {
+                    message: "app catalog SAML connector entity_id does not match".to_string(),
+                });
+            }
+        }
+    }
+    Ok(())
 }

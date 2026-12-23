@@ -35,16 +35,11 @@ impl SaasRepository for SqlRepository {
                 .fetch_optional(&self.pool)
                 .await
                 .map_err(storage_to_qid_error)?;
-        let Some((realm_tenant,)) = realm_tenant else {
-            return Err(QidError::Storage {
-                message: "custom domain realm does not exist".to_string(),
-            });
-        };
-        if realm_tenant != domain.tenant_id {
-            return Err(QidError::Storage {
-                message: "custom domain realm belongs to another tenant".to_string(),
-            });
-        }
+        crate::domain::validate_realm_placement(
+            realm_tenant.as_ref().map(|(tenant,)| tenant.as_str()),
+            &domain.tenant_id,
+            "custom domain",
+        )?;
         let result = sqlx::query(
             "INSERT INTO custom_domains (id, tenant_id, realm_id, hostname, certificate_ref, verified, verification_status, dns_challenge_name, dns_challenge_value, certificate_expires_at, certificate_renew_after, last_verified_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) \
              ON CONFLICT(id) DO UPDATE SET hostname = excluded.hostname, certificate_ref = excluded.certificate_ref, verified = excluded.verified, verification_status = excluded.verification_status, dns_challenge_name = excluded.dns_challenge_name, dns_challenge_value = excluded.dns_challenge_value, certificate_expires_at = excluded.certificate_expires_at, certificate_renew_after = excluded.certificate_renew_after, last_verified_at = excluded.last_verified_at \
@@ -98,16 +93,11 @@ impl SaasRepository for SqlRepository {
                 .fetch_optional(&self.pool)
                 .await
                 .map_err(storage_to_qid_error)?;
-        let Some((realm_tenant,)) = realm_tenant else {
-            return Err(QidError::Storage {
-                message: "CIAM brand realm does not exist".to_string(),
-            });
-        };
-        if realm_tenant != brand.tenant_id {
-            return Err(QidError::Storage {
-                message: "CIAM brand realm belongs to another tenant".to_string(),
-            });
-        }
+        crate::domain::validate_realm_placement(
+            realm_tenant.as_ref().map(|(tenant,)| tenant.as_str()),
+            &brand.tenant_id,
+            "CIAM brand",
+        )?;
         let result = sqlx::query(
             "INSERT INTO ciam_brands (id, tenant_id, realm_id, display_name, primary_color, logo_uri, privacy_policy_uri, support_uri, terms_version, active) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
              ON CONFLICT(id) DO UPDATE SET display_name = excluded.display_name, primary_color = excluded.primary_color, logo_uri = excluded.logo_uri, privacy_policy_uri = excluded.privacy_policy_uri, support_uri = excluded.support_uri, terms_version = excluded.terms_version, active = excluded.active \
@@ -152,79 +142,68 @@ impl SaasRepository for SqlRepository {
     }
 
     async fn store_app_catalog_entry(&self, entry: &AppCatalogEntry) -> QidResult<()> {
-        entry.validate()?;
         let realm_tenant: Option<(String,)> =
             sqlx::query_as("SELECT tenant_id FROM realms WHERE id = $1")
                 .bind(&entry.realm_id)
                 .fetch_optional(&self.pool)
                 .await
                 .map_err(storage_to_qid_error)?;
-        let Some((realm_tenant,)) = realm_tenant else {
-            return Err(QidError::Storage {
-                message: "app catalog realm does not exist".to_string(),
-            });
+        let oidc_client_exists = if let Some(oidc_client_id) = &entry.oidc_client_id {
+            sqlx::query_as::<_, (String,)>(
+                "SELECT id FROM clients WHERE realm_id = $1 AND client_id = $2",
+            )
+            .bind(&entry.realm_id)
+            .bind(oidc_client_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(storage_to_qid_error)?
+            .is_some()
+        } else {
+            false
         };
-        if realm_tenant != entry.tenant_id {
-            return Err(QidError::Storage {
-                message: "app catalog realm belongs to another tenant".to_string(),
-            });
-        }
-        if let Some(oidc_client_id) = &entry.oidc_client_id {
-            let client_exists: Option<(String,)> =
-                sqlx::query_as("SELECT id FROM clients WHERE realm_id = $1 AND client_id = $2")
-                    .bind(&entry.realm_id)
-                    .bind(oidc_client_id)
-                    .fetch_optional(&self.pool)
-                    .await
-                    .map_err(storage_to_qid_error)?;
-            if client_exists.is_none() {
-                return Err(QidError::Storage {
-                    message: "app catalog OIDC client does not exist in realm".to_string(),
-                });
-            }
-        }
-        if let Some(connector_id) = &entry.marketplace_connector_id {
-            let connector_row: Option<(String, String, String)> =
-                sqlx::query_as("SELECT tenant_id, connector_type, config_json FROM marketplace_connectors WHERE id = $1")
-                    .bind(connector_id)
-                    .fetch_optional(&self.pool)
-                    .await
-                    .map_err(storage_to_qid_error)?;
-            let Some((connector_tenant, connector_type, connector_config_json)) = connector_row
-            else {
-                return Err(QidError::Storage {
-                    message: "app catalog marketplace connector does not exist".to_string(),
-                });
-            };
-            if connector_tenant != entry.tenant_id {
-                return Err(QidError::Storage {
-                    message: "app catalog marketplace connector belongs to another tenant"
-                        .to_string(),
-                });
-            }
-            if let Some(saml_entity_id) = &entry.saml_entity_id {
-                if connector_type != "saml" {
-                    return Err(QidError::Storage {
-                        message:
-                            "app catalog SAML entry must reference a SAML marketplace connector"
-                                .to_string(),
-                    });
-                }
-                let connector_config: serde_json::Value =
-                    serde_json::from_str(&connector_config_json).map_err(|e| {
-                        QidError::Storage {
-                            message: format!(
-                                "app catalog marketplace connector config is invalid JSON: {e}"
-                            ),
+        let connector_row: Option<(String, String, String)> = if let Some(connector_id) =
+            &entry.marketplace_connector_id
+        {
+            sqlx::query_as(
+                    "SELECT tenant_id, connector_type, config_json FROM marketplace_connectors WHERE id = $1",
+                )
+                .bind(connector_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(storage_to_qid_error)?
+        } else {
+            None
+        };
+        let connector_config = match (&connector_row, &entry.saml_entity_id) {
+            (Some((_, _, config_json)), Some(_)) => Some(
+                serde_json::from_str::<serde_json::Value>(config_json).map_err(|e| {
+                    QidError::Storage {
+                        message: format!(
+                            "app catalog marketplace connector config is invalid JSON: {e}"
+                        ),
+                    }
+                })?,
+            ),
+            _ => None,
+        };
+        crate::domain::validate_app_catalog_entry(
+            entry,
+            crate::domain::AppCatalogFacts {
+                realm_tenant: realm_tenant.as_ref().map(|(tenant,)| tenant.as_str()),
+                oidc_client_exists,
+                connector: connector_row
+                    .as_ref()
+                    .map(|(tenant_id, connector_type, _)| {
+                        crate::domain::AppCatalogConnectorFacts {
+                            tenant_id,
+                            connector_type: marketplace_connector_type_from_str(connector_type),
+                            saml_entity_id: connector_config
+                                .as_ref()
+                                .and_then(|config| config["entity_id"].as_str()),
                         }
-                    })?;
-                if connector_config["entity_id"].as_str() != Some(saml_entity_id.as_str()) {
-                    return Err(QidError::Storage {
-                        message: "app catalog SAML connector entity_id does not match".to_string(),
-                    });
-                }
-            }
-        }
+                    }),
+            },
+        )?;
         sqlx::query(
             "INSERT INTO app_catalog_entries (id, tenant_id, realm_id, display_name, category, oidc_client_id, saml_entity_id, scim_enabled, marketplace_connector_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
         )

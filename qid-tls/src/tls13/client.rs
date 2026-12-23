@@ -524,5 +524,5 @@ impl ClientHandshake {
 }
 
 #[cfg(test)]
-#[path = "client/tests.rs"]
+#[path = "client/tests/mod.rs"]
 mod tests;

@@ -31,7 +31,7 @@ struct TestApp {
     _dir: tempfile::TempDir,
 }
 
-#[path = "support/trusted_packed.rs"]
+#[path = "support/trusted_packed/mod.rs"]
 mod trusted_packed;
 
 async fn app() -> anyhow::Result<TestApp> {

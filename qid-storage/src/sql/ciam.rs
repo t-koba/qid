@@ -702,7 +702,7 @@ impl CiamRepository for SqlRepository {
             audit,
             &snapshot.realm_id,
             &snapshot.user_id,
-            "ciam.attestation.put",
+            crate::domain::CIAM_ATTESTATION_PUT,
         )?;
         snapshot.validate_current(now)?;
         let claims = serde_json::to_string(&snapshot.claims).map_err(|_| QidError::Internal {
@@ -773,7 +773,7 @@ impl CiamRepository for SqlRepository {
             audit,
             realm.as_str(),
             user,
-            "ciam.attestation.revoke",
+            crate::domain::CIAM_ATTESTATION_REVOKE,
         )?;
         let mut tx = self
             .begin_write("BEGIN ISOLATION LEVEL READ COMMITTED")
@@ -804,7 +804,7 @@ impl CiamRepository for SqlRepository {
             audit,
             &enrollment.realm_id,
             &enrollment.user_id,
-            "aauth.agent_enrollment.put",
+            crate::domain::AAUTH_ENROLLMENT_PUT,
         )?;
         enrollment.validate()?;
         let public_key =
@@ -1020,7 +1020,7 @@ impl CiamRepository for SqlRepository {
             audit,
             realm.as_str(),
             expected,
-            "aauth.agent_enrollment.revoke",
+            crate::domain::AAUTH_ENROLLMENT_REVOKE,
         )?;
         let Some(mut updated) = bound else {
             // Unknown bindings still record the audit, mirroring
@@ -1534,7 +1534,7 @@ impl CiamRepository for SqlRepository {
             audit,
             realm.as_str(),
             user_id,
-            "aauth.person_token_consent.revoked",
+            crate::domain::AAUTH_PERSON_TOKEN_CONSENT_REVOKED,
         )?;
         if i64::try_from(revoked_at).is_err() {
             return Err(QidError::BadRequest {

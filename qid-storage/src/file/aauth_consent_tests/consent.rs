@@ -184,7 +184,7 @@ async fn file_and_sqlite_consent_approve_grant_and_single_use() {
                 id: format!("enr-v-{}", url.len()),
                 realm_id: Some("r".into()),
                 actor: "admin".into(),
-                action: "aauth.agent_enrollment.put".to_string(),
+                action: crate::domain::AAUTH_ENROLLMENT_PUT.to_string(),
                 target_type: "user".into(),
                 target_id: "v".into(),
                 reason: String::new(),

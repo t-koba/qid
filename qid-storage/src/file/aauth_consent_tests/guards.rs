@@ -259,7 +259,7 @@ async fn file_and_sqlite_consent_revoke_cleanup_and_purge() {
                         id: format!("rv-unknown-{}", url.len()),
                         realm_id: Some("r".into()),
                         actor: "admin".into(),
-                        action: "aauth.person_token_consent.revoked".into(),
+                        action: crate::domain::AAUTH_PERSON_TOKEN_CONSENT_REVOKED.into(),
                         target_type: "user".into(),
                         target_id: "u".into(),
                         reason: String::new(),

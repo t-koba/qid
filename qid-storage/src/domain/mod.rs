@@ -10,6 +10,13 @@ use qid_core::{
     },
 };
 
+/// Audit actions recorded for the CIAM and aauth transitions below.
+pub(crate) const CIAM_ATTESTATION_PUT: &str = "ciam.attestation.put";
+pub(crate) const CIAM_ATTESTATION_REVOKE: &str = "ciam.attestation.revoke";
+pub(crate) const AAUTH_ENROLLMENT_PUT: &str = "aauth.agent_enrollment.put";
+pub(crate) const AAUTH_ENROLLMENT_REVOKE: &str = "aauth.agent_enrollment.revoke";
+pub(crate) const AAUTH_PERSON_TOKEN_CONSENT_REVOKED: &str = "aauth.person_token_consent.revoked";
+
 pub(crate) fn validate_attestation_audit(
     event: &AuditEvent,
     realm: &str,

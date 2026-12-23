@@ -70,7 +70,7 @@ async fn file_and_sqlite_aauth_enrollment_lifecycle() {
             },
             audit("seed", "put"),
             AuditEvent {
-                action: "aauth.agent_enrollment.revoke".into(),
+                action: crate::domain::AAUTH_ENROLLMENT_REVOKE.into(),
                 ..audit("bad-action", "put")
             },
         ] {
@@ -259,7 +259,7 @@ async fn file_and_sqlite_aauth_enrollment_lifecycle() {
         for bad in [
             audit("revoke", "revoke"),
             AuditEvent {
-                action: "aauth.agent_enrollment.put".into(),
+                action: crate::domain::AAUTH_ENROLLMENT_PUT.into(),
                 ..audit("bad-action", "revoke")
             },
             AuditEvent {

@@ -749,7 +749,7 @@ impl CiamRepository for FileRepository {
             audit,
             &snapshot.realm_id,
             &snapshot.user_id,
-            "ciam.attestation.put",
+            crate::domain::CIAM_ATTESTATION_PUT,
         )?;
         snapshot.validate_current(now)?;
         let snapshot = snapshot.clone();
@@ -794,7 +794,7 @@ impl CiamRepository for FileRepository {
             audit,
             realm.as_str(),
             user,
-            "ciam.attestation.revoke",
+            crate::domain::CIAM_ATTESTATION_REVOKE,
         )?;
         self.change_attestations(Some(audit), |store| {
             Ok(store
@@ -832,7 +832,7 @@ impl CiamRepository for FileRepository {
             audit,
             &enrollment.realm_id,
             &enrollment.user_id,
-            "aauth.agent_enrollment.put",
+            crate::domain::AAUTH_ENROLLMENT_PUT,
         )?;
         enrollment.validate()?;
         let enrollment = enrollment.clone();
@@ -972,7 +972,7 @@ impl CiamRepository for FileRepository {
             audit,
             realm.as_str(),
             expected,
-            "aauth.agent_enrollment.revoke",
+            crate::domain::AAUTH_ENROLLMENT_REVOKE,
         )?;
         let key = enrollment_key(&realm.0, issuer, agent_id);
         self.change_aauth_enrollments(Some(audit), |store| {
@@ -1362,7 +1362,7 @@ impl CiamRepository for FileRepository {
             audit,
             realm.as_str(),
             user_id,
-            "aauth.person_token_consent.revoked",
+            crate::domain::AAUTH_PERSON_TOKEN_CONSENT_REVOKED,
         )?;
         if i64::try_from(revoked_at).is_err() {
             return Err(QidError::BadRequest {

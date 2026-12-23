@@ -492,3 +492,35 @@ impl Pagination {
 #[cfg(test)]
 #[path = "list_tests.rs"]
 mod tests;
+
+/// The query, sort and projection of a GET collection request; a malformed
+/// one is answered the same way for every SCIM resource.
+pub(crate) fn list_query_parts(
+    query: Result<axum::extract::Query<ListQuery>, axum::extract::rejection::QueryRejection>,
+    sort: Result<axum::extract::Query<SortQuery>, axum::extract::rejection::QueryRejection>,
+    raw: Option<&str>,
+) -> Result<(ListQuery, SortQuery, Projection), Box<Response>> {
+    let Some(query) = super::scim_query(query) else {
+        return Err(Box::new(super::malformed_scim_query_response()));
+    };
+    let Some(sort) = super::scim_query(sort) else {
+        return Err(Box::new(super::malformed_scim_query_response()));
+    };
+    validate_collection_query_keys(raw)
+        .map_err(|error| Box::new(super::scim_validation_error(error)))?;
+    Projection::from_query(raw)
+        .map(|projection| (query, sort, projection))
+        .map_err(|error| Box::new(super::scim_validation_error(error)))
+}
+
+/// The query, sort and projection of a POST `.search` request.
+pub(crate) fn search_query_parts(
+    query: Result<axum::extract::Query<SearchQuery>, axum::extract::rejection::QueryRejection>,
+    body: SearchRequest,
+) -> Result<(ListQuery, SortQuery, Projection), Box<Response>> {
+    let Some(query) = super::scim_query(query) else {
+        return Err(Box::new(super::malformed_scim_query_response()));
+    };
+    body.into_list(query)
+        .map_err(|error| Box::new(super::scim_validation_error(error)))
+}

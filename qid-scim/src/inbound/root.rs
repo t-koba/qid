@@ -32,12 +32,9 @@ pub(crate) async fn search_root<R: Repository>(
     super::ScimJson(body): super::ScimJson<SearchRequest>,
 ) -> Response {
     metrics::counter!("qid_scim_operations_total", "operation" => "search_root").increment(1);
-    let Some(query) = super::scim_query(query) else {
-        return super::malformed_scim_query_response();
-    };
-    let (query, sort, projection) = match body.into_list(query) {
-        Ok(query) => query,
-        Err(error) => return super::scim_validation_error(error),
+    let (query, sort, projection) = match super::list::search_query_parts(query, body) {
+        Ok(parts) => parts,
+        Err(response) => return *response,
     };
     let sort = match sort.resource_sort(None) {
         Ok(sort) => sort,

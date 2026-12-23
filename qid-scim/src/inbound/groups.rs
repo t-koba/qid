@@ -1,6 +1,6 @@
 use super::custom::Projection;
 use super::list::{
-    Pagination, SearchQuery, SearchRequest, SortQuery, validate_collection_query_keys,
+    Pagination, SearchQuery, SearchRequest, SortQuery, list_query_parts, search_query_parts,
 };
 use super::write::{self, Condition, WriteError, WriteResult};
 use axum::{
@@ -22,8 +22,8 @@ use crate::{
 };
 
 use super::{
-    CreateGroup, ListQuery, PatchOperation, PatchRequest, ScimJson, malformed_scim_query_response,
-    require_patch_value, scim_query, string_value,
+    CreateGroup, ListQuery, PatchOperation, PatchRequest, ScimJson, require_patch_value,
+    string_value,
 };
 
 pub(crate) async fn list_groups<R: Repository>(
@@ -34,18 +34,9 @@ pub(crate) async fn list_groups<R: Repository>(
     sort: Result<Query<SortQuery>, QueryRejection>,
     RawQuery(raw): RawQuery,
 ) -> Response {
-    let Some(query) = scim_query(query) else {
-        return malformed_scim_query_response();
-    };
-    let Some(sort) = scim_query(sort) else {
-        return malformed_scim_query_response();
-    };
-    if let Err(error) = validate_collection_query_keys(raw.as_deref()) {
-        return super::scim_validation_error(error);
-    }
-    let projection = match Projection::from_query(raw.as_deref()) {
-        Ok(projection) => projection,
-        Err(error) => return super::scim_validation_error(error),
+    let (query, sort, projection) = match list_query_parts(query, sort, raw.as_deref()) {
+        Ok(parts) => parts,
+        Err(response) => return *response,
     };
     groups(&state, uri.path(), context, query, sort, projection).await
 }
@@ -57,12 +48,9 @@ pub(crate) async fn search_groups<R: Repository>(
     query: Result<Query<SearchQuery>, QueryRejection>,
     ScimJson(body): ScimJson<SearchRequest>,
 ) -> Response {
-    let Some(query) = scim_query(query) else {
-        return malformed_scim_query_response();
-    };
-    let (query, sort, projection) = match body.into_list(query) {
-        Ok(query) => query,
-        Err(error) => return super::scim_validation_error(error),
+    let (query, sort, projection) = match search_query_parts(query, body) {
+        Ok(parts) => parts,
+        Err(response) => return *response,
     };
     groups(
         &state,

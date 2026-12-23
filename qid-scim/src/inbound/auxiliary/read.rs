@@ -112,12 +112,9 @@ pub(crate) async fn search<R: Repository, T: AuxiliaryResource>(
     query: Result<axum::extract::Query<SearchQuery>, axum::extract::rejection::QueryRejection>,
     ScimJson(body): ScimJson<SearchRequest>,
 ) -> Response {
-    let Some(query) = super::super::scim_query(query) else {
-        return super::super::malformed_scim_query_response();
-    };
-    let (query, sort, projection) = match body.into_list(query) {
+    let (query, sort, projection) = match super::super::list::search_query_parts(query, body) {
         Ok(parts) => parts,
-        Err(error) => return super::super::scim_validation_error(error),
+        Err(response) => return *response,
     };
     if let Err(error) = projection.validate_auxiliary(T::SCHEMA) {
         return super::super::scim_validation_error(error);

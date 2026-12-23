@@ -1,6 +1,6 @@
 use super::custom::{self, Projection};
 use super::list::{
-    Pagination, SearchQuery, SearchRequest, SortQuery, validate_collection_query_keys,
+    Pagination, SearchQuery, SearchRequest, SortQuery, list_query_parts, search_query_parts,
 };
 use super::write::{self, Condition, WriteError, WriteResult};
 use super::{enterprise, patch_path};
@@ -31,8 +31,8 @@ use crate::{
 
 use super::{
     CreateUser, ListQuery, PatchOperation, PatchRequest, ScimJson, bool_value,
-    malformed_scim_query_response, reject_unsupported_user_extensions, require_patch_value,
-    scim_query, string_value, unsupported_schema_error,
+    reject_unsupported_user_extensions, require_patch_value, string_value,
+    unsupported_schema_error,
 };
 
 pub(crate) async fn list_users<R: Repository>(
@@ -43,18 +43,9 @@ pub(crate) async fn list_users<R: Repository>(
     sort: Result<Query<SortQuery>, QueryRejection>,
     RawQuery(raw): RawQuery,
 ) -> Response {
-    let Some(query) = scim_query(query) else {
-        return malformed_scim_query_response();
-    };
-    let Some(sort) = scim_query(sort) else {
-        return malformed_scim_query_response();
-    };
-    if let Err(error) = validate_collection_query_keys(raw.as_deref()) {
-        return super::scim_validation_error(error);
-    }
-    let projection = match Projection::from_query(raw.as_deref()) {
-        Ok(projection) => projection,
-        Err(error) => return super::scim_validation_error(error),
+    let (query, sort, projection) = match list_query_parts(query, sort, raw.as_deref()) {
+        Ok(parts) => parts,
+        Err(response) => return *response,
     };
     users(&state, uri.path(), context, query, sort, projection).await
 }
@@ -66,12 +57,9 @@ pub(crate) async fn search_users<R: Repository>(
     query: Result<Query<SearchQuery>, QueryRejection>,
     ScimJson(body): ScimJson<SearchRequest>,
 ) -> Response {
-    let Some(query) = scim_query(query) else {
-        return malformed_scim_query_response();
-    };
-    let (query, sort, projection) = match body.into_list(query) {
-        Ok(query) => query,
-        Err(error) => return super::scim_validation_error(error),
+    let (query, sort, projection) = match search_query_parts(query, body) {
+        Ok(parts) => parts,
+        Err(response) => return *response,
     };
     users(
         &state,

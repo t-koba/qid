@@ -24,9 +24,6 @@ pub(super) fn normalize_saml_assertion_error(err: QidError) -> QidError {
     }
 }
 
-/// Translate only the grant errors whose message has an unambiguous RFC 6749
-/// §5.2 code. Grant validity, expiry, revocation and policy failures keep
-/// qid's existing response rather than being guessed from a message.
 pub(super) fn oauth_saml_subject_id(
     realm_id: &str,
     assertion: &qid_saml::SamlBearerAssertion,
@@ -52,11 +49,4 @@ pub(super) fn oauth_saml_subject_id(
         "saml2:v2:{}",
         qid_core::util::sha256_base64url(encoded)
     ))
-}
-
-pub(super) fn oauth_jwt_subject_id(realm_id: &str, issuer: &str, subject: &str) -> String {
-    let tuple = serde_json::json!([realm_id, issuer, subject]).to_string();
-    let mut encoded = b"qid:oauth:jwt-subject:v1\0".to_vec();
-    encoded.extend_from_slice(tuple.as_bytes());
-    format!("jwt:v1:{}", qid_core::util::sha256_base64url(encoded))
 }

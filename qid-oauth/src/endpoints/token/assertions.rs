@@ -592,3 +592,10 @@ pub(crate) async fn infer_authorization_code_client_id<R: Repository>(
         .await?
         .map(|code| code.client_id))
 }
+
+pub(super) fn oauth_jwt_subject_id(realm_id: &str, issuer: &str, subject: &str) -> String {
+    let tuple = serde_json::json!([realm_id, issuer, subject]).to_string();
+    let mut encoded = b"qid:oauth:jwt-subject:v1\0".to_vec();
+    encoded.extend_from_slice(tuple.as_bytes());
+    format!("jwt:v1:{}", qid_core::util::sha256_base64url(encoded))
+}

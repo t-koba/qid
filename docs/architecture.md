@@ -95,6 +95,11 @@ flowchart LR
 | `qid-migrate` | SQL migration plan/execution tool. |
 | `xtask` | Repository gates and maintenance tasks. |
 
+The workspace also contains three test/build-support members that carry no
+product responsibility: `qid-oauth-token-tests` and `qid-test-support-tests`
+hold shared test code, and `qid-dev-deps` pins the common features of shared
+dependencies for development and test builds.
+
 ## PEP Integration
 
 qid exposes provider-neutral PEP surfaces:

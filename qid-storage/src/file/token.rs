@@ -204,11 +204,7 @@ impl TokenRepository for FileRepository {
             .ok_or_else(|| QidError::NotFound {
                 resource: format!("authorization code {}", code.code_hash),
             })?;
-        if stored.used {
-            return Err(QidError::Conflict {
-                message: "authorization code already consumed".to_string(),
-            });
-        }
+        crate::domain::validate_authz_code_reuse(stored)?;
         stored.used = true;
         selectors.clear_code(stored);
         drop(store);

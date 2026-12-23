@@ -49,7 +49,7 @@ async fn assert_row(repo: &impl Repository, expected: &AuthorizationCode) {
     );
 }
 
-async fn assert_scope(repo: &impl Repository, sql: bool) {
+async fn assert_scope(repo: &impl Repository) {
     repo.create_realm(&"tenant".into(), &"b".into(), "https://b.example.com", None)
         .await
         .unwrap();
@@ -145,25 +145,15 @@ async fn assert_scope(repo: &impl Repository, sql: bool) {
     );
     expiring.id_token_verified_claims = None;
     assert_row(repo, &expiring).await;
-    // Sequential reuse keeps the backends' existing difference: File answers
-    // Conflict while SQL answers BadRequest from reuse validation.
+    // Sequential reuse is refused by the one shared decision.
     let reuse = repo.mark_authorization_code_used(&expected).await;
-    if sql {
-        assert!(
-            matches!(reuse, Err(QidError::BadRequest { .. })),
-            "SQL sequential reuse must stay BadRequest, got {reuse:?}"
-        );
-    } else {
-        assert!(
-            matches!(reuse, Err(QidError::Conflict { .. })),
-            "File sequential reuse must stay Conflict, got {reuse:?}"
-        );
-    }
+    assert!(
+        matches!(reuse, Err(QidError::BadRequest { .. })),
+        "sequential reuse must be BadRequest, got {reuse:?}"
+    );
     assert_row(repo, &expected).await;
     // Concurrent single-use: one winner consumes and no interleaving can
-    // consume twice. SQL returns Conflict when both pre-reads see unused;
-    // if serialized before the second pre-read, its sequential BadRequest is
-    // preserved. File serializes both cases as Conflict under its write lock.
+    // consume twice; the loser is told the code is already used.
     let race = auth_code("code-race", "b", "client-b", "user-b", now);
     repo.create_authorization_code(&race).await.unwrap();
     let (first, second) = tokio::join!(
@@ -180,15 +170,10 @@ async fn assert_scope(repo: &impl Repository, sql: bool) {
     );
     for result in [first, second] {
         if let Err(error) = result {
-            let expected = if sql {
-                matches!(
-                    error,
-                    QidError::Conflict { .. } | QidError::BadRequest { .. }
-                )
-            } else {
-                matches!(error, QidError::Conflict { .. })
-            };
-            assert!(expected, "unexpected concurrent loser error: {error:?}");
+            assert!(
+                matches!(error, QidError::BadRequest { .. }),
+                "unexpected concurrent loser error: {error:?}"
+            );
         }
     }
     let mut raced = race.clone();
@@ -199,8 +184,8 @@ async fn assert_scope(repo: &impl Repository, sql: bool) {
 #[tokio::test]
 async fn authorization_code_consumption_is_owner_bound_file_and_sql() {
     let sql = support::sql_repo().await;
-    assert_scope(&sql, true).await;
+    assert_scope(&sql).await;
     sql.close().await;
     let file = support::file_repo("authorization-code-scope").await;
-    assert_scope(&file, false).await;
+    assert_scope(&file).await;
 }

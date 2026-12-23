@@ -131,9 +131,10 @@ impl TokenRepository for SqlRepository {
         if result.rows_affected() == 1 {
             return Ok(());
         }
-        owned_code(self, code).await?;
+        let stored = owned_code(self, code).await?;
+        crate::domain::validate_authz_code_reuse(&stored)?;
         Err(QidError::Conflict {
-            message: "authorization code already consumed".to_string(),
+            message: "authorization code changed while being used".to_string(),
         })
     }
 

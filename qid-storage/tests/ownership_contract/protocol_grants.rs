@@ -177,3 +177,19 @@ async fn admin_elevation_without_source_session_stays_unbound_in_both_backends()
     let file = support::file_repo("ownership-contract-admin-elevation-unbound").await;
     support::assert_admin_elevation_without_source_session(&file).await;
 }
+
+#[tokio::test]
+async fn token_family_rotation_single_winner_holds_in_both_backends() {
+    let sql = support::sql_repo().await;
+    support::assert_token_family_rotation_single_winner(&sql).await;
+    let file = support::file_repo("ownership-contract-token-rotation").await;
+    support::assert_token_family_rotation_single_winner(&file).await;
+}
+
+#[tokio::test]
+async fn token_family_rotation_after_revocation_holds_in_both_backends() {
+    let sql = support::sql_repo().await;
+    support::assert_token_family_rotation_after_revocation(&sql).await;
+    let file = support::file_repo("ownership-contract-token-revoked").await;
+    support::assert_token_family_rotation_after_revocation(&file).await;
+}

@@ -243,9 +243,7 @@ impl IgaRepository for SqlRepository {
             .await
             .map_err(storage_to_qid_error)?;
             if parent.rows_affected() != 1 {
-                return Err(QidError::BadRequest {
-                    message: "IGA access request not found".to_string(),
-                });
+                return Err(crate::iga_grants::access_request_not_found());
             }
             let request: IgaAccessRequestRow = sqlx::query_as(
                 "SELECT * FROM iga_access_requests WHERE tenant_id = $1 AND id = $2",

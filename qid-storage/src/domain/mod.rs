@@ -116,6 +116,20 @@ pub fn validate_token_family_rotation(
     Ok(())
 }
 
+/// A serialized SCIM mutation may change a resource's attributes but not
+/// which resource it is: its ID and its realm stay the ones loaded.
+pub fn ensure_scim_mutation_keeps_identity(
+    current: (&str, Option<&str>),
+    replacement: (&str, Option<&str>),
+) -> QidResult<()> {
+    if current != replacement {
+        return Err(QidError::BadRequest {
+            message: "serialized mutation cannot change resource identity".into(),
+        });
+    }
+    Ok(())
+}
+
 /// Validate that an authorization code has not already been used (reuse detection).
 pub fn validate_authz_code_reuse(code: &AuthorizationCode) -> QidResult<()> {
     if code.used {

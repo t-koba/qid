@@ -474,9 +474,7 @@ impl FileRepository {
             .iga_access_requests
             .get(&first.request_id)
             .filter(|request| request.tenant_id == first.tenant_id)
-            .ok_or_else(|| QidError::BadRequest {
-                message: "IGA access request not found".to_string(),
-            })?;
+            .ok_or_else(crate::iga_grants::access_request_not_found)?;
         let incumbents: Vec<_> = store
             .iga_access_grants
             .values()

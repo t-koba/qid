@@ -27,9 +27,7 @@ impl FileRepository {
         let batch = batch.clone();
         tokio::spawn(async move { repo.commit_hr_inner(&batch).await })
             .await
-            .map_err(|_| QidError::Internal {
-                message: "HR commit outcome uncertain; retry identical sequence and body".into(),
-            })?
+            .map_err(|_| crate::hr::commit_outcome_uncertain())?
     }
 
     async fn commit_hr_inner(&self, batch: &HrBatch) -> QidResult<HrBatchResult> {

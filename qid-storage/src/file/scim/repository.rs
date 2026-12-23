@@ -675,14 +675,13 @@ impl FileRepository {
                 }));
             }
             ScimMutation::Replace(replacement) => {
-                if current.id() != replacement.id()
-                    || current.identity().map(|(realm, _)| realm)
-                        != replacement.identity().map(|(realm, _)| realm)
-                {
-                    return Err(QidError::BadRequest {
-                        message: "serialized mutation cannot change resource identity".into(),
-                    });
-                }
+                crate::domain::ensure_scim_mutation_keeps_identity(
+                    (current.id(), current.identity().map(|(realm, _)| realm)),
+                    (
+                        replacement.id(),
+                        replacement.identity().map(|(realm, _)| realm),
+                    ),
+                )?;
                 if resources
                     .iter()
                     .any(|(key, stored)| key != id && stored.identity() == replacement.identity())

@@ -13,6 +13,11 @@ fn invalid(message: &str) -> QidError {
     }
 }
 
+/// A grant refers to an access request that does not exist in its tenant.
+pub(crate) fn access_request_not_found() -> QidError {
+    invalid("IGA access request not found")
+}
+
 pub(crate) fn validate_candidates(
     candidates: &[IgaAccessGrantRecord],
 ) -> QidResult<&IgaAccessGrantRecord> {

@@ -101,9 +101,9 @@ impl SqlRepository {
         if advanced.rows_affected() != 1 {
             return Err(crate::hr::conflict());
         }
-        tx.commit().await.map_err(|_| QidError::Internal {
-            message: "HR commit outcome uncertain; retry identical sequence and body".into(),
-        })?;
+        tx.commit()
+            .await
+            .map_err(|_| crate::hr::commit_outcome_uncertain())?;
         Ok(HrBatchResult {
             summary: batch.receipt.summary.clone(),
             sequence: batch.receipt.sequence,

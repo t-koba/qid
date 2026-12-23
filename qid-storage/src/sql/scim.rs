@@ -218,11 +218,10 @@ impl ScimRepository for SqlRepository {
             ScimMutation::Reject => return Ok(None),
             ScimMutation::Unchanged => (current, false),
             ScimMutation::Replace(replacement) => {
-                if replacement.id != current.id || replacement.realm_id != current.realm_id {
-                    return Err(QidError::BadRequest {
-                        message: "serialized mutation cannot change resource identity".into(),
-                    });
-                }
+                crate::domain::ensure_scim_mutation_keeps_identity(
+                    (&current.id, Some(&current.realm_id)),
+                    (&replacement.id, Some(&replacement.realm_id)),
+                )?;
                 let update = sqlx::query("UPDATE scim_users SET external_id = $1, user_name = $2, name_json = $3, emails_json = $4, enterprise_json = $5, directory_provider_id = $6, deprovisioned_at = $7, active = $8, updated_at = $9, custom_attributes_json = $10, custom_filter_keys_json = $11, custom_numeric_bounds_json = $12, custom_substring_keys_json = $13, user_name_filter_key = $14, department_filter_key = $15, employee_number_filter_key = $16, cost_center_filter_key = $17, organization_filter_key = $18, division_filter_key = $19, user_name_sort_key = $20, external_id_sort_key = $21 WHERE id = $22")
                     .bind(&replacement.external_id)
                     .bind(&replacement.user_name)
@@ -352,11 +351,10 @@ impl ScimRepository for SqlRepository {
             ScimMutation::Reject => return Ok(None),
             ScimMutation::Unchanged => (current, false),
             ScimMutation::Replace(replacement) => {
-                if replacement.id != current.id || replacement.realm_id != current.realm_id {
-                    return Err(QidError::BadRequest {
-                        message: "serialized mutation cannot change resource identity".into(),
-                    });
-                }
+                crate::domain::ensure_scim_mutation_keeps_identity(
+                    (&current.id, Some(&current.realm_id)),
+                    (&replacement.id, Some(&replacement.realm_id)),
+                )?;
                 bind_scim_group_sort_keys(sqlx::query("UPDATE scim_groups SET display_name = $1, members_json = $2, updated_at = $3, external_id = $4, display_name_filter_key = $5, display_name_sort_key = $6, external_id_sort_key = $7 WHERE id = $8")
                     .bind(&replacement.display_name)
                     .bind(replacement.members_json.to_string())

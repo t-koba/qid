@@ -5,6 +5,13 @@ use qid_core::{
 };
 use serde::{Deserialize, Serialize};
 
+/// The commit may or may not have happened; the caller can retry the same batch.
+pub(crate) fn commit_outcome_uncertain() -> QidError {
+    QidError::Internal {
+        message: "HR commit outcome uncertain; retry identical sequence and body".into(),
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HrSummary {
     pub created: u32,

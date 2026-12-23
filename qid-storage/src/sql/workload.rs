@@ -27,9 +27,10 @@ impl WorkloadRepository for SqlRepository {
                 message: crate::domain::conflict::spiffe_identity_registered(),
             })
         })?;
-        crate::ownership::ensure_upsert_applied(result.rows_affected(), || {
-            "workload identity ID belongs to another identity".to_string()
-        })
+        crate::ownership::ensure_upsert_applied(
+            result.rows_affected(),
+            crate::domain::conflict::workload_identity_other_identity,
+        )
     }
 
     async fn get_workload_identity_by_spiffe(

@@ -100,7 +100,7 @@ mod authorize;
 mod discovery;
 #[path = "authorize_par/logout/mod.rs"]
 mod logout;
-#[path = "authorize_par/par.rs"]
+#[path = "authorize_par/par/mod.rs"]
 mod par;
 #[path = "authorize_par/push/mod.rs"]
 mod push;

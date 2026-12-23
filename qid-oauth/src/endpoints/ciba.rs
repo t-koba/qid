@@ -379,6 +379,17 @@ pub async fn backchannel_authentication_context<R: Repository>(
     ) {
         return qid_http::error_response(error);
     }
+    if let Err(error) = ensure_registration_is_current::<R>(
+        &state,
+        &grant.realm_id,
+        &grant.client_id,
+        grant.client_registration_id.as_deref(),
+        "backchannel authentication grant",
+    )
+    .await
+    {
+        return qid_http::error_response(error);
+    }
     let Some(approval_user_id) = grant.user_id.clone() else {
         return qid_http::error_response(QidError::Unauthorized {
             message: "approval subject does not match login_hint".to_string(),

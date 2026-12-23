@@ -253,29 +253,6 @@ pub async fn device_verification_page<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     Query(query): Query<DeviceVerificationQuery>,
 ) -> Response {
-    // A grant is shown only while it is live: unconsumed, unexpired and
-    // still bound to the current registration for its public client id.
-    // Anything else reuses the expired/unknown-usercode refusal below.
-    async fn grant_is_live<R: Repository>(
-        state: &SharedState<R>,
-        grant: &DeviceAuthorizationGrant,
-        now: u64,
-    ) -> bool {
-        if grant.consumed || grant.expires_at <= now {
-            return false;
-        }
-        match state
-            .repo
-            .get_client_by_client_id(&RealmId::from(grant.realm_id.clone()), &grant.client_id)
-            .await
-        {
-            Ok(Some(client)) => qid_core::oauth::client_registration_matches(
-                grant.client_registration_id.as_deref(),
-                &client,
-            ),
-            _ => false,
-        }
-    }
     let grant = match query.user_code.as_deref() {
         None => None,
         Some(code) => match super::error_response_or_return!(
@@ -289,10 +266,27 @@ pub async fn device_verification_page<R: Repository>(
                     oauth.device_authorization.enabled
                 }) =>
             {
-                if !grant_is_live(&state, &grant, qid_core::util::now_seconds()).await {
-                    return qid_http::error_response(QidError::NotFound {
-                        resource: "device authorization grant".to_string(),
-                    });
+                // A grant is shown only while it is live: unconsumed,
+                // unexpired and still bound to the current registration for
+                // its public client id.
+                if let Err(error) = ensure_grant_is_live(
+                    grant.consumed,
+                    grant.expires_at,
+                    qid_core::util::now_seconds(),
+                    "device authorization grant",
+                ) {
+                    return qid_http::error_response(error);
+                }
+                if let Err(error) = ensure_registration_is_current(
+                    &state,
+                    &grant.realm_id,
+                    &grant.client_id,
+                    grant.client_registration_id.as_deref(),
+                    "device authorization grant",
+                )
+                .await
+                {
+                    return qid_http::error_response(error);
                 }
                 Some(grant)
             }

@@ -8,20 +8,13 @@ use qid_core::{
 };
 use serde::{Deserialize, Serialize};
 
-fn default_scim_device_active() -> bool {
-    true
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ScimDeviceRecord {
     pub id: String,
     pub realm_id: String,
-    #[serde(default = "default_scim_device_active")]
     pub active: bool,
-    #[serde(default)]
     pub external_id: Option<String>,
     pub display_name: Option<String>,
-    #[serde(default)]
     pub mud_url: Option<String>,
     pub manufacturer: Option<String>,
     pub model: Option<String>,

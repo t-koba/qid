@@ -144,5 +144,4 @@ mod cancellation;
 mod ciam;
 mod creation;
 mod deletion;
-mod legacy;
 mod workload;

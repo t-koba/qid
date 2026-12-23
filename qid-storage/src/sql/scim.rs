@@ -579,11 +579,7 @@ impl ScimRepository for SqlRepository {
         after: &ScimResourceCursor,
         limit: usize,
     ) -> QidResult<(usize, Vec<ScimResource>)> {
-        if after.type_rank > 3 {
-            return Err(QidError::BadRequest {
-                message: "invalid cross-resource cursor key".into(),
-            });
-        }
+        after.validate()?;
         self.scim_root_page(realm_id, sort, filter, 0, Some(after), limit)
             .await
     }

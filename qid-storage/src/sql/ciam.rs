@@ -1596,11 +1596,7 @@ impl CiamRepository for SqlRepository {
         now: u64,
         limit: u32,
     ) -> QidResult<u64> {
-        if i64::try_from(now).is_err() || limit > 1000 {
-            return Err(QidError::BadRequest {
-                message: "invalid expiry cleanup bound".into(),
-            });
-        }
+        crate::domain::validate_cleanup_bound(now, limit)?;
         if limit == 0 {
             return Ok(0);
         }
@@ -1683,11 +1679,7 @@ impl CiamRepository for SqlRepository {
         expires_at: u64,
         now: u64,
     ) -> QidResult<bool> {
-        if i64::try_from(expires_at).is_err() || i64::try_from(now).is_err() {
-            return Err(QidError::BadRequest {
-                message: "invalid aauth replay signature time".into(),
-            });
-        }
+        crate::domain::validate_replay_signature_time(expires_at, now)?;
         sqlx::query("DELETE FROM aauth_replay_signatures WHERE expires_at < $1")
             .bind(now as i64)
             .execute(&self.pool)

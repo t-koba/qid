@@ -217,6 +217,27 @@ pub(crate) fn validate_federated_provisioning(
     Ok(())
 }
 
+/// A cleanup bound must fit signed storage and stay within the scan limit.
+pub(crate) fn validate_cleanup_bound(now: u64, limit: u32) -> QidResult<()> {
+    const MAX_CLEANUP_LIMIT: u32 = 1000;
+    if i64::try_from(now).is_err() || limit > MAX_CLEANUP_LIMIT {
+        return Err(QidError::BadRequest {
+            message: "invalid expiry cleanup bound".into(),
+        });
+    }
+    Ok(())
+}
+
+/// Replay-signature times are stored as signed seconds.
+pub(crate) fn validate_replay_signature_time(expires_at: u64, now: u64) -> QidResult<()> {
+    if i64::try_from(expires_at).is_err() || i64::try_from(now).is_err() {
+        return Err(QidError::BadRequest {
+            message: "invalid aauth replay signature time".into(),
+        });
+    }
+    Ok(())
+}
+
 /// Storage-side reset validation; no caller's earlier token read is authoritative.
 pub(crate) fn validate_password_reset(
     token: &qid_core::models::PasswordResetToken,

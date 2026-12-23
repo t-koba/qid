@@ -349,6 +349,18 @@ pub struct ScimResourceCursor {
     pub type_rank: u8,
 }
 
+impl ScimResourceCursor {
+    /// A cursor must name one of the resource types this store paginates.
+    pub fn validate(&self) -> QidResult<()> {
+        if self.type_rank > 3 {
+            return Err(QidError::BadRequest {
+                message: "invalid cross-resource cursor key".into(),
+            });
+        }
+        Ok(())
+    }
+}
+
 /// Exact root Search predicate applied before cross-resource pagination.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScimResourceFilter {

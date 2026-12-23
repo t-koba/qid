@@ -531,11 +531,7 @@ impl ScimRepository for FileRepository {
         after: &ScimResourceCursor,
         limit: usize,
     ) -> QidResult<(usize, Vec<ScimResource>)> {
-        if after.type_rank > 3 {
-            return Err(QidError::BadRequest {
-                message: "invalid cross-resource cursor key".into(),
-            });
-        }
+        after.validate()?;
         let store = self.store.read().await;
         Ok(global_resource_page(
             &store,

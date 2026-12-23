@@ -561,6 +561,9 @@ async fn approve_fixture_grant(
     .await;
     approve_code(fixture, &code).await;
     let thumbprint = qid_core::aauth::jwk_thumbprint(&fixture.public_jwk).expect("thumbprint");
+    // Read the clock after approval: `now` predates the round trip, and on a
+    // loaded runner `now + 1` can be earlier than the grant's `granted_at`.
+    let at = qid_core::util::now_seconds();
     fixture
         .state
         .repo
@@ -571,7 +574,7 @@ async fn approve_fixture_grant(
             &thumbprint,
             OWNER,
             RESOURCE,
-            now + 1,
+            at,
         )
         .await
         .expect("grant lookup")

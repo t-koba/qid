@@ -5,7 +5,7 @@ async fn issuance_without_subject_secret_is_unsupported_and_hidden() {
     let fixture = fixture_without_secret().await;
     let now = qid_core::util::now_seconds();
     let grant = approve_fixture_grant(&fixture, now, "no-secret").await;
-    assert!(grant.is_active_at(now + 1));
+    assert!(grant.is_active_at(qid_core::util::now_seconds()));
     // Discovery omits the endpoint when no subject secret is configured.
     let host = {
         let mut headers = HeaderMap::new();

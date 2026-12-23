@@ -153,7 +153,7 @@ impl CiamRepository for FileRepository {
                 || challenge.attempt_count >= max_attempts
             {
                 return Err(QidError::Conflict {
-                    message: "CIAM verification challenge unavailable".to_string(),
+                    message: crate::domain::conflict::ciam_verification_challenge_unavailable(),
                 });
             }
             let previous = challenge.clone();
@@ -1365,9 +1365,7 @@ impl CiamRepository for FileRepository {
             crate::domain::AAUTH_PERSON_TOKEN_CONSENT_REVOKED,
         )?;
         if i64::try_from(revoked_at).is_err() {
-            return Err(QidError::BadRequest {
-                message: "invalid aauth person token revocation time".into(),
-            });
+            return Err(crate::domain::person_token::invalid_revocation_time());
         }
         let grant_key = person_token_grant_key(
             &realm.0,
@@ -1393,9 +1391,7 @@ impl CiamRepository for FileRepository {
                 });
             }
             if revoked_at < existing.granted_at {
-                return Err(QidError::BadRequest {
-                    message: "invalid aauth person token consent grant revocation time".into(),
-                });
+                return Err(crate::domain::person_token::invalid_consent_grant_revocation_time());
             }
         }
         let audit_len = store.audit_events.len();

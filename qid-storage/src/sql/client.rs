@@ -116,9 +116,9 @@ impl ClientRepository for SqlRepository {
             if live_u64 > cap_u64 {
                 tx.rollback().await.map_err(storage_to_qid_error)?;
                 return Err(QidError::Conflict {
-                    message: format!(
-                        "open registration limit of {cap} clients reached in realm {}",
-                        client.realm_id
+                    message: crate::domain::conflict::open_registration_limit(
+                        cap,
+                        &client.realm_id,
                     ),
                 });
             }
@@ -245,7 +245,7 @@ impl ClientRepository for SqlRepository {
                     .await
                     .map_err(storage_to_qid_error)?
                     .ok_or_else(|| QidError::NotFound {
-                        resource: format!("client {}", client.id),
+                        resource: crate::domain::resource::client(&client.id),
                     })?;
             crate::ownership::ensure_same_binding(
                 Some(incumbent),

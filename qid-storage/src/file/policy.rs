@@ -19,7 +19,7 @@ impl PolicyRepository for FileRepository {
                 .policy_bundles
                 .values()
                 .filter(|b| b.realm_id == realm_id.0 && b.active),
-            "multiple active policy bundles; repair externally",
+            crate::domain::conflict::MULTIPLE_ACTIVE_POLICY_BUNDLES,
         )?
         .cloned())
     }

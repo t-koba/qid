@@ -35,6 +35,30 @@ pub(crate) fn aauth_person_token_interaction() -> String {
     duplicate("aauth person token interaction")
 }
 
+/// A CIAM verification challenge that was already used, expired or out of attempts.
+pub(crate) fn ciam_verification_challenge_unavailable() -> String {
+    "CIAM verification challenge unavailable".to_string()
+}
+
+/// Open dynamic client registration reached the realm's cap.
+pub(crate) fn open_registration_limit(cap: usize, realm_id: &str) -> String {
+    format!("open registration limit of {cap} clients reached in realm {realm_id}")
+}
+
+/// A device authorization grant that was approved before.
+pub(crate) fn device_grant_already_approved() -> String {
+    "device authorization grant is already approved".to_string()
+}
+
+/// A token family whose browser session is no longer active.
+pub(crate) fn browser_session_not_active() -> String {
+    "token family browser session is not active".to_string()
+}
+
+/// More than one active policy bundle for a realm; the data needs repair.
+pub(crate) const MULTIPLE_ACTIVE_POLICY_BUNDLES: &str =
+    "multiple active policy bundles; repair externally";
+
 pub(crate) fn password_reset_token(id: &str) -> String {
     duplicate_id("Password reset token", id)
 }

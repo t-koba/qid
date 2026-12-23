@@ -83,7 +83,7 @@ impl UserRepository for FileRepository {
         let mut store = self.store.clone().write_owned().await;
         if realm.is_some_and(|realm| store.users.get(id).is_none_or(|u| u.realm_id != realm)) {
             return Err(QidError::NotFound {
-                resource: format!("user {id}"),
+                resource: crate::domain::resource::user(id),
             });
         }
         let users = std::collections::HashSet::from([id.to_owned()]);

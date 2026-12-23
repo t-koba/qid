@@ -171,7 +171,7 @@ impl CiamRepository for SqlRepository {
                 });
             }
             return Err(QidError::Conflict {
-                message: "CIAM verification challenge unavailable".to_string(),
+                message: crate::domain::conflict::ciam_verification_challenge_unavailable(),
             });
         }
         Ok(())
@@ -1537,9 +1537,7 @@ impl CiamRepository for SqlRepository {
             crate::domain::AAUTH_PERSON_TOKEN_CONSENT_REVOKED,
         )?;
         if i64::try_from(revoked_at).is_err() {
-            return Err(QidError::BadRequest {
-                message: "invalid aauth person token revocation time".into(),
-            });
+            return Err(crate::domain::person_token::invalid_revocation_time());
         }
         let mut tx = self
             .begin_write("BEGIN ISOLATION LEVEL READ COMMITTED")
@@ -1567,9 +1565,7 @@ impl CiamRepository for SqlRepository {
             return Ok(false);
         };
         if (revoked_at as i64) < granted {
-            return Err(QidError::BadRequest {
-                message: "invalid aauth person token consent grant revocation time".into(),
-            });
+            return Err(crate::domain::person_token::invalid_consent_grant_revocation_time());
         }
         if revoked.is_none() {
             sqlx::query(

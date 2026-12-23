@@ -42,7 +42,7 @@ impl PolicyRepository for SqlRepository {
         .map_err(storage_to_qid_error)?;
         if rows.len() > 1 {
             return Err(QidError::Conflict {
-                message: "multiple active policy bundles; repair externally".into(),
+                message: crate::domain::conflict::MULTIPLE_ACTIVE_POLICY_BUNDLES.into(),
             });
         }
         Ok(rows.into_iter().next().map(Into::into))

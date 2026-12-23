@@ -166,7 +166,7 @@ impl TokenRepository for SqlRepository {
             if session.is_none() {
                 transaction.rollback().await.map_err(storage_to_qid_error)?;
                 return Err(QidError::Conflict {
-                    message: "token family browser session is not active".into(),
+                    message: crate::domain::conflict::browser_session_not_active(),
                 });
             }
         }
@@ -555,11 +555,11 @@ impl TokenRepository for SqlRepository {
             .map_err(storage_to_qid_error)?;
         if present.is_none() {
             return Err(QidError::NotFound {
-                resource: "device authorization grant".to_string(),
+                resource: crate::domain::resource::DEVICE_AUTHORIZATION_GRANT.to_string(),
             });
         }
         Err(QidError::Conflict {
-            message: "device authorization grant is already approved".to_string(),
+            message: crate::domain::conflict::device_grant_already_approved(),
         })
     }
 

@@ -6,6 +6,10 @@
 
 pub(crate) const CUSTOM_DOMAIN: &str = "custom domain";
 
+pub(crate) const CIAM_BRAND: &str = "CIAM brand";
+
+pub(crate) const DEVICE_AUTHORIZATION_GRANT: &str = "device authorization grant";
+
 pub(crate) fn ciam_verification_challenge(id: &str) -> String {
     format!("CIAM verification challenge {id}")
 }
@@ -23,7 +27,7 @@ pub(crate) fn authorization_code(code_hash: &str) -> String {
 }
 
 pub(crate) fn device_authorization_grant(code_hash: &str) -> String {
-    format!("device authorization grant {code_hash}")
+    format!("{DEVICE_AUTHORIZATION_GRANT} {code_hash}")
 }
 
 pub(crate) fn backchannel_authentication_grant(auth_req_id_hash: &str) -> String {
@@ -56,6 +60,14 @@ pub(crate) fn siem_delivery(id: &str) -> String {
 
 pub(crate) fn token_family(id: &str) -> String {
     format!("token family {id}")
+}
+
+pub(crate) fn user(id: &str) -> String {
+    format!("user {id}")
+}
+
+pub(crate) fn client(id: &str) -> String {
+    format!("client {id}")
 }
 
 pub(crate) fn workload_certificate(id: &str) -> String {

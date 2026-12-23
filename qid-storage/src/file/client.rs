@@ -53,9 +53,9 @@ impl ClientRepository for FileRepository {
                     .count();
                 if live >= cap {
                     return Err(QidError::Conflict {
-                        message: format!(
-                            "open registration limit of {cap} clients reached in realm {}",
-                            client.realm_id
+                        message: crate::domain::conflict::open_registration_limit(
+                            cap,
+                            &client.realm_id,
                         ),
                     });
                 }
@@ -177,7 +177,7 @@ impl ClientRepository for FileRepository {
             .get(&client.id)
             .map(|stored| (stored.realm_id.clone(), stored.client_id.clone()))
             .ok_or_else(|| QidError::NotFound {
-                resource: format!("client {}", client.id),
+                resource: crate::domain::resource::client(&client.id),
             })?;
         crate::ownership::ensure_same_binding(
             Some((incumbent.0.as_str(), incumbent.1.as_str())),

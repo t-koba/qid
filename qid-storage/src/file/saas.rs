@@ -116,7 +116,7 @@ impl SaasRepository for FileRepository {
         crate::domain::validate_realm_placement(
             store.realm_tenants.get(&brand.realm_id).map(String::as_str),
             &brand.tenant_id,
-            "CIAM brand",
+            crate::domain::resource::CIAM_BRAND,
         )?;
         crate::ownership::ensure_same_binding(
             store

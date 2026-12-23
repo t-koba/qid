@@ -97,7 +97,7 @@ impl SaasRepository for SqlRepository {
         crate::domain::validate_realm_placement(
             realm_tenant.as_ref().map(|(tenant,)| tenant.as_str()),
             &brand.tenant_id,
-            "CIAM brand",
+            crate::domain::resource::CIAM_BRAND,
         )?;
         let result = sqlx::query(
             "INSERT INTO ciam_brands (id, tenant_id, realm_id, display_name, primary_color, logo_uri, privacy_policy_uri, support_uri, terms_version, active) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \

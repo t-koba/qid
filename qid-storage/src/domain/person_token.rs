@@ -21,6 +21,20 @@ pub(crate) fn validate_decision_time(now: u64) -> QidResult<()> {
     Ok(())
 }
 
+/// A revocation time the stored representation cannot hold.
+pub(crate) fn invalid_revocation_time() -> QidError {
+    QidError::BadRequest {
+        message: "invalid aauth person token revocation time".into(),
+    }
+}
+
+/// A consent grant revoked before it was granted.
+pub(crate) fn invalid_consent_grant_revocation_time() -> QidError {
+    QidError::BadRequest {
+        message: "invalid aauth person token consent grant revocation time".into(),
+    }
+}
+
 /// Mark a pending interaction expired at `now`; `false` while it is still live.
 pub(crate) fn expire_interaction(
     existing: &mut PersonTokenInteraction,

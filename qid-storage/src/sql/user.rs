@@ -146,7 +146,7 @@ impl UserRepository for SqlRepository {
                 .map_err(storage_to_qid_error)?;
             if result.rows_affected() == 0 {
                 return Err(QidError::NotFound {
-                    resource: format!("user {id}"),
+                    resource: crate::domain::resource::user(id),
                 });
             }
         }

@@ -1,4 +1,7 @@
 #[cfg(feature = "otel-otlp")]
+use super::*;
+
+#[cfg(feature = "otel-otlp")]
 #[tokio::test]
 async fn https_tracing_uses_the_daemon_crypto_provider() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();

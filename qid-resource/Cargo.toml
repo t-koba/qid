@@ -47,5 +47,9 @@ qid-storage = { workspace = true }
 tower = { workspace = true }
 urlencoding = { workspace = true }
 
+[[test]]
+name = "par"
+path = "tests/par/mod.rs"
+
 [lints]
 workspace = true

@@ -416,3 +416,11 @@ async fn webauthn_duplicate_record_id_counter_update_fails_without_changes() {
     assert_eq!(std::fs::read(&path).unwrap(), before);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[tokio::test]
+async fn audit_chain_integrity_holds_in_both_backends() {
+    let sql = support::sql_repo().await;
+    support::assert_audit_chain_integrity(&sql).await;
+    let file = support::file_repo("ownership-contract-audit-chain").await;
+    support::assert_audit_chain_integrity(&file).await;
+}

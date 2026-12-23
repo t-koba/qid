@@ -149,3 +149,98 @@ pub async fn assert_audit_retention_stream_identity<R: AuditRepository>(repo: &R
         }
     }
 }
+
+/// The audit chain belongs to the repository: an appended event continues its
+/// own stream from the stored tail, supplied hashes are ignored, and
+/// verification covers one stream or the whole store.
+pub async fn assert_audit_chain_integrity<R>(repo: &R)
+where
+    R: AuditRepository + RealmRepository,
+{
+    let realm = RealmId("realm-audit-chain".to_string());
+    let other = RealmId("realm-audit-chain-other".to_string());
+    for (tenant, realm_id) in [
+        ("tenant-audit-chain", &realm),
+        ("tenant-audit-chain-other", &other),
+    ] {
+        repo.create_realm(
+            &TenantId(tenant.to_string()),
+            realm_id,
+            &format!("https://{}.example.com", realm_id.0),
+            None,
+        )
+        .await
+        .expect("create audit chain realm failed");
+    }
+    let event = |id: &str, realm: &RealmId, created_at: u64| AuditEvent {
+        id: id.to_string(),
+        realm_id: Some(realm.0.clone()),
+        actor: "admin@example.com".to_string(),
+        action: "user.create".to_string(),
+        target_type: "user".to_string(),
+        target_id: "user-1".to_string(),
+        reason: format!("ticket-{id}"),
+        metadata_json: serde_json::json!({ "id": id }),
+        created_at,
+        previous_hash: Some("supplied".to_string()),
+        event_hash: Some("supplied".to_string()),
+    };
+    let first = event("audit-chain-1", &realm, 1_000);
+    let other_first = event("audit-chain-other-1", &other, 1_001);
+    let second = event("audit-chain-2", &realm, 1_002);
+    for event in [&first, &other_first, &second] {
+        repo.append_audit_event(event)
+            .await
+            .expect("append audit event failed");
+    }
+
+    let stored = repo
+        .list_audit_events(Some(&realm), 10)
+        .await
+        .expect("list audit events failed");
+    assert_eq!(stored.len(), 2, "only this stream is listed");
+    let first_stored = stored
+        .iter()
+        .find(|event| event.id == first.id)
+        .expect("first audit event missing");
+    let second_stored = stored
+        .iter()
+        .find(|event| event.id == second.id)
+        .expect("second audit event missing");
+    assert_eq!(
+        first_stored.previous_hash, None,
+        "the first event of a stream starts the chain"
+    );
+    assert_ne!(
+        first_stored.event_hash.as_deref(),
+        Some("supplied"),
+        "the repository computes the event hash"
+    );
+    assert_eq!(
+        second_stored.previous_hash, first_stored.event_hash,
+        "the next event continues its stream's chain"
+    );
+    assert_eq!(second_stored.metadata_json["id"], "audit-chain-2");
+    let other_stored = repo
+        .list_audit_events(Some(&other), 10)
+        .await
+        .expect("list other audit events failed");
+    assert_eq!(
+        other_stored[0].previous_hash, None,
+        "another stream has its own chain"
+    );
+
+    let stream = repo
+        .verify_audit_chain(Some(&realm))
+        .await
+        .expect("verify audit stream failed");
+    assert!(stream.valid, "audit stream must verify: {stream:?}");
+    assert_eq!(stream.checked_events, 2);
+    assert_eq!(stream.last_event_id.as_deref(), Some("audit-chain-2"));
+    let whole = repo
+        .verify_audit_chain(None)
+        .await
+        .expect("verify whole audit chain failed");
+    assert!(whole.valid, "whole audit chain must verify: {whole:?}");
+    assert_eq!(whole.checked_events, 3);
+}

@@ -1,8 +1,6 @@
 #![cfg(test)]
 
-use qid_core::models::{
-    AuditEvent, AuthorizationCode, CiamVerificationChallengeRecord, Session, User,
-};
+use qid_core::models::{AuthorizationCode, CiamVerificationChallengeRecord, Session, User};
 use qid_core::tenant::{RealmId, TenantId};
 use qid_storage::{
     AnyRepository, FileFlushMode, FileRepository, SiemDeliveryRecord, SiemDeliveryStatus,

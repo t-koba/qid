@@ -23,7 +23,7 @@ async fn setup_with_repo() -> (common::TestStoreDir, Router, Arc<FileRepository>
     setup_app("qid-iga", Some("test"), "security-admin").await
 }
 
-#[path = "iga_routes/approvals_jit.rs"]
+#[path = "iga_routes/approvals_jit/mod.rs"]
 mod approvals_jit;
 #[path = "iga_routes/certification_reviews.rs"]
 mod certification_reviews;

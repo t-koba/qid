@@ -21,9 +21,10 @@ impl SiemDeliveryRepository for SqlRepository {
         .execute(&self.pool)
         .await
         .map_err(storage_to_qid_error)?;
-        crate::ownership::ensure_upsert_applied(result.rows_affected(), || {
-            "SIEM delivery ID belongs to a different realm scope".to_string()
-        })
+        crate::ownership::ensure_upsert_applied(
+            result.rows_affected(),
+            crate::domain::conflict::siem_delivery_other_realm,
+        )
     }
 
     async fn get_siem_delivery(&self, id: &str) -> QidResult<Option<SiemDeliveryRecord>> {

@@ -379,7 +379,7 @@ impl IgaRepository for SqlRepository {
         .await
         .map_err(storage_to_qid_error)?;
         crate::ownership::ensure_upsert_applied(result.rows_affected(), || {
-            "IGA JIT privilege grant ID already exists".into()
+            crate::domain::conflict::iga_jit_privilege_grant(&grant.id)
         })
     }
 

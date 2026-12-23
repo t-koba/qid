@@ -10,7 +10,7 @@ impl SiemDeliveryRepository for FileRepository {
         crate::ownership::ensure_same_binding(
             incumbent.map(|existing| &existing.realm_id),
             &delivery.realm_id,
-            || "SIEM delivery ID belongs to a different realm scope".to_string(),
+            crate::domain::conflict::siem_delivery_other_realm,
         )?;
         let mut stored = delivery.clone();
         stored.created_at = incumbent.map_or(delivery.created_at, |existing| existing.created_at);

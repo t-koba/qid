@@ -627,11 +627,10 @@ impl SqlRepository {
         .map_err(storage_to_qid_error)?;
         crate::ownership::ensure_upsert_applied(result.rows_affected(), || {
             if create_only {
-                "SCIM device ID already exists"
+                crate::domain::conflict::scim_device()
             } else {
-                "SCIM device ID belongs to another realm"
+                crate::domain::conflict::scim_device_other_realm()
             }
-            .to_string()
         })
     }
 
@@ -656,11 +655,10 @@ impl SqlRepository {
         .map_err(storage_to_qid_error)?;
         crate::ownership::ensure_upsert_applied(result.rows_affected(), || {
             if create_only {
-                "SCIM event subscription ID already exists"
+                crate::domain::conflict::scim_event_subscription()
             } else {
-                "SCIM event subscription ID belongs to another realm"
+                crate::domain::conflict::scim_event_subscription_other_realm()
             }
-            .to_string()
         })
     }
 

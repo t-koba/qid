@@ -27,7 +27,7 @@ impl SamlRepository for FileRepository {
         });
         if existing.is_some() && !same_owner {
             return Err(QidError::Conflict {
-                message: "SAML persistent NameID binding key belongs to another issuer".into(),
+                message: crate::domain::conflict::saml_name_id_binding_other_issuer(),
             });
         }
         store

@@ -356,7 +356,7 @@ impl ScimRepository for FileRepository {
         let mut store = self.store.write().await;
         if store.scim_devices.contains_key(&device.id) {
             return Err(QidError::Conflict {
-                message: "SCIM device ID already exists".to_string(),
+                message: crate::domain::conflict::scim_device(),
             });
         }
         store
@@ -374,7 +374,7 @@ impl ScimRepository for FileRepository {
                 .get(&device.id)
                 .map(|existing| &existing.realm_id),
             &device.realm_id,
-            || "SCIM device ID belongs to another realm".to_string(),
+            crate::domain::conflict::scim_device_other_realm,
         )?;
         store
             .scim_devices
@@ -428,7 +428,7 @@ impl ScimRepository for FileRepository {
             .contains_key(&subscription.id)
         {
             return Err(QidError::Conflict {
-                message: "SCIM event subscription ID already exists".to_string(),
+                message: crate::domain::conflict::scim_event_subscription(),
             });
         }
         store
@@ -448,7 +448,7 @@ impl ScimRepository for FileRepository {
         crate::ownership::ensure_same_binding(
             existing.map(|existing| &existing.realm_id),
             &subscription.realm_id,
-            || "SCIM event subscription ID belongs to another realm".to_string(),
+            crate::domain::conflict::scim_event_subscription_other_realm,
         )?;
         subscription.created_at = existing.map_or(subscription.created_at, |s| s.created_at);
         store

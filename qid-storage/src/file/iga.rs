@@ -236,7 +236,7 @@ impl IgaRepository for FileRepository {
             |store| &mut store.iga_jit_privilege_grants,
             grant.id.clone(),
             grant.clone(),
-            || format!("IGA JIT privilege grant ID {} already exists", grant.id),
+            || crate::domain::conflict::iga_jit_privilege_grant(&grant.id),
         )
         .await
     }

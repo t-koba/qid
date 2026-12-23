@@ -110,3 +110,36 @@ pub(crate) fn service_account() -> String {
 pub(crate) fn workload_certificate_thumbprint() -> String {
     duplicate("workload certificate thumbprint")
 }
+
+/// A record whose owner field is taken by another owner.
+fn ownership(record: &str, owner: &str) -> String {
+    format!("{record} belongs to {owner}")
+}
+
+pub(crate) fn iga_jit_privilege_grant(id: &str) -> String {
+    duplicate_id("IGA JIT privilege grant", id)
+}
+
+pub(crate) fn scim_device() -> String {
+    duplicate("SCIM device ID")
+}
+
+pub(crate) fn scim_device_other_realm() -> String {
+    ownership("SCIM device ID", "another realm")
+}
+
+pub(crate) fn scim_event_subscription() -> String {
+    duplicate("SCIM event subscription ID")
+}
+
+pub(crate) fn scim_event_subscription_other_realm() -> String {
+    ownership("SCIM event subscription ID", "another realm")
+}
+
+pub(crate) fn saml_name_id_binding_other_issuer() -> String {
+    ownership("SAML persistent NameID binding key", "another issuer")
+}
+
+pub(crate) fn siem_delivery_other_realm() -> String {
+    ownership("SIEM delivery ID", "a different realm scope")
+}

@@ -57,9 +57,10 @@ impl SamlRepository for SqlRepository {
             .await
             .map_err(storage_to_qid_error)?
             .rows_affected();
-        crate::ownership::ensure_upsert_applied(written, || {
-            "SAML persistent NameID binding key belongs to another issuer".into()
-        })
+        crate::ownership::ensure_upsert_applied(
+            written,
+            crate::domain::conflict::saml_name_id_binding_other_issuer,
+        )
     }
 
     async fn get_saml_persistent_name_id(

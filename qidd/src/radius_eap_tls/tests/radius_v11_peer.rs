@@ -25,12 +25,11 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-use super::support::{configure_peer_realm, write_identity};
+use super::support::{configure_peer_realm, run_eapol_test, write_identity};
 use super::*;
 
 const UDP_SECRET: &str = "radius-v11-peer-udp-test";
 const TLS_HOME_SECRET: &str = "radius-v11-peer-tls-test";
-const MATCHING_KEYS: &str = "MPPE keys OK: 1 mismatch: 0";
 const PEER_TIMEOUT: Duration = Duration::from_secs(15);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -438,72 +437,35 @@ realm NULL {{
         user_leaf: &str,
         expected: Option<RadiusCode>,
     ) -> anyhow::Result<()> {
-        let output = timeout(
+        let run = run_eapol_test(
+            self.dir,
+            self.eapol,
+            addr,
+            user_leaf,
+            UDP_SECRET,
             PEER_TIMEOUT,
-            Command::new(self.eapol)
-                .current_dir(self.dir)
-                .args([
-                    "-c",
-                    &format!("{user_leaf}.conf"),
-                    "-a",
-                    "127.0.0.1",
-                    "-p",
-                    &addr.port().to_string(),
-                ])
-                .args(["-s", UDP_SECRET, "-t", "8"])
-                .kill_on_drop(true)
-                .output(),
         )
-        .await
-        .context("eapol_test exceeded its deadline")??;
-        let log = format!(
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let terminal = log
-            .lines()
-            .rev()
-            .map(str::trim)
-            .find(|line| matches!(*line, "SUCCESS" | "FAILURE"));
-        let codes: Vec<u8> = log
-            .lines()
-            .filter_map(|line| {
-                let (_, message) = line.split_once("RADIUS message: code=")?;
-                message.split_whitespace().next()?.parse().ok()
-            })
-            .collect();
-        let seen = |code: RadiusCode| codes.contains(&code.as_byte());
-        let challenges = codes
-            .iter()
-            .filter(|&&code| code == RadiusCode::AccessChallenge.as_byte())
-            .count();
-        let success = output.status.success() && terminal == Some("SUCCESS");
-        let matching_keys = log.lines().any(|line| {
-            line.split_ascii_whitespace()
-                .eq(MATCHING_KEYS.split_ascii_whitespace())
-        });
-        let failure = output.status.code().is_some()
-            && !output.status.success()
-            && terminal == Some("FAILURE");
+        .await?;
+        let seen = |code: RadiusCode| run.seen(code);
+        let challenges = run.challenges();
         let matched = match expected {
             Some(RadiusCode::AccessAccept) => {
-                success
-                    && matching_keys
+                run.success()
+                    && run.matching_keys()
                     && challenges >= 2
                     && seen(RadiusCode::AccessAccept)
                     && !seen(RadiusCode::AccessReject)
             }
             Some(RadiusCode::AccessReject) => {
-                failure
+                run.failure()
                     && challenges >= 2
                     && seen(RadiusCode::AccessReject)
                     && !seen(RadiusCode::AccessAccept)
             }
             None => {
-                failure
+                run.failure()
                     && !seen(RadiusCode::AccessAccept)
-                    && codes.iter().all(|&code| {
+                    && run.codes.iter().all(|&code| {
                         code == RadiusCode::AccessRequest.as_byte()
                             || code == RadiusCode::AccessReject.as_byte()
                     })
@@ -512,8 +474,9 @@ realm NULL {{
         };
         ensure!(
             matched && seen(RadiusCode::AccessRequest),
-            "{case}: unexpected eapol_test outcome ({}):\n{log}",
-            output.status
+            "{case}: unexpected eapol_test outcome ({}):\n{}",
+            run.status,
+            run.log
         );
         println!(
             "{case}: {challenges} Access-Challenge replies, expected terminal response {expected:?}"

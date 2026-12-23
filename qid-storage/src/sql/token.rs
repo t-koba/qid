@@ -29,6 +29,9 @@ impl SqlRepository {
         cimd: bool,
     ) -> QidResult<()> {
         crate::domain::validate_code_selectors(code)?;
+        if cimd != code.client_registration_id.is_none() {
+            return Err(crate::ownership::incorrect_code_identity());
+        }
         // The insert and the registration check form one statement, so a
         // client deleted between authentication and code creation leaves no
         // grant behind under a recycled public client id.
@@ -63,6 +66,21 @@ impl SqlRepository {
         .await
         .map_err(storage_to_qid_error)?;
         if result.rows_affected() == 0 {
+            // The statement refused the write; the read names why. A CIMD
+            // code is refused because its public client id is taken.
+            if cimd {
+                let registered: Option<String> = sqlx::query_scalar(
+                    "SELECT id FROM clients WHERE realm_id = $1 AND client_id = $2",
+                )
+                .bind(&code.realm_id)
+                .bind(&code.client_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(storage_to_qid_error)?;
+                if registered.is_some() {
+                    return Err(crate::ownership::cimd_client_registered());
+                }
+            }
             return Err(crate::ownership::client_registration_conflict(
                 code.client_registration_id.as_deref(),
                 &code.client_id,

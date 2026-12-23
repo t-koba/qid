@@ -217,3 +217,11 @@ async fn token_family_round_trip_holds_in_both_backends() {
     let file = support::file_repo("ownership-contract-token-round-trip").await;
     support::assert_token_family_round_trip(&file).await;
 }
+
+#[tokio::test]
+async fn authorization_code_identity_is_named_in_both_backends() {
+    let sql = support::sql_repo().await;
+    support::assert_authorization_code_identity_is_named(&sql).await;
+    let file = support::file_repo("ownership-contract-code-identity").await;
+    support::assert_authorization_code_identity_is_named(&file).await;
+}

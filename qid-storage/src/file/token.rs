@@ -70,9 +70,7 @@ impl FileRepository {
         crate::domain::validate_code_selectors(code)?;
         let mut store = self.store.write().await;
         if cimd != code.client_registration_id.is_none() {
-            return Err(QidError::Conflict {
-                message: "incorrect code identity".into(),
-            });
+            return Err(crate::ownership::incorrect_code_identity());
         }
         if cimd {
             if store
@@ -80,9 +78,7 @@ impl FileRepository {
                 .values()
                 .any(|c| c.realm_id == code.realm_id && c.client_id == code.client_id)
             {
-                return Err(QidError::Conflict {
-                    message: "CIMD client already registered".into(),
-                });
+                return Err(crate::ownership::cimd_client_registered());
             }
         } else {
             Self::client_registration_live(

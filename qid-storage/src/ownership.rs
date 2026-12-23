@@ -30,6 +30,21 @@ pub(super) fn client_registration_conflict(
     }
 }
 
+/// Refuse a code whose stated identity is inconsistent: a code backed by a
+/// registration must name one, and a CIMD code must not.
+pub(super) fn incorrect_code_identity() -> QidError {
+    QidError::Conflict {
+        message: "incorrect code identity".into(),
+    }
+}
+
+/// Refuse a CIMD code for a public client id that is already registered.
+pub(super) fn cimd_client_registered() -> QidError {
+    QidError::Conflict {
+        message: "CIMD client already registered".into(),
+    }
+}
+
 /// Refuse a write the statement itself refused.
 ///
 /// Use after an atomic SQL statement that returns zero rows because a

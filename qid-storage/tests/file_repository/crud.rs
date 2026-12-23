@@ -71,27 +71,6 @@ async fn file_authorization_code_single_use() {
 }
 
 #[tokio::test]
-async fn file_token_family_reuse_detected() {
-    let repo = setup().await;
-    let now = qid_core::util::now_seconds();
-    let family = test_family("tf-1", "hash-v1", now, Some(now + 86_400));
-    repo.create_client(&sample_client("client-1", "test", "client-1"))
-        .await
-        .unwrap();
-    repo.create_token_family(&family).await.unwrap();
-    let fetched = repo.get_token_family("tf-1").await.unwrap().unwrap();
-    assert_eq!(fetched.refresh_expires_at, family.refresh_expires_at);
-    // Same hash presented twice must be detected
-    let result = repo
-        .update_token_family_refresh_hash("tf-1", "test", "hash-v1", "hash-v1", 7200)
-        .await;
-    assert!(
-        result.is_err(),
-        "same hash reuse must be rejected as replay"
-    );
-}
-
-#[tokio::test]
 async fn file_audit_chain_hash_integrity() {
     let repo = setup().await;
     let now = qid_core::util::now_seconds();

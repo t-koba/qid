@@ -1,5 +1,5 @@
 use super::*;
-use qid_core::models::{TokenFamily, User};
+use qid_core::models::{Session, TokenFamily, User};
 use qid_core::test_helpers::sample_cross_realm_client;
 
 fn rotation_family(id: &str, user_id: &str, realm_id: &str, hash: &str) -> TokenFamily {
@@ -132,4 +132,105 @@ where
         rotated.is_err(),
         "no successful consumption after revocation, got {rotated:?}"
     );
+}
+
+/// A token family keeps every field it was created with, rotates only from
+/// its current hash, and stays revoked once revoked.
+pub async fn assert_token_family_round_trip<R>(repo: &R)
+where
+    R: ClientRepository + RealmRepository + SessionRepository + UserRepository + TokenRepository,
+{
+    let realm = "realm-family-round-trip";
+    let user = "user-family-round-trip";
+    rotation_fixture(repo, realm, user).await;
+    repo.create_session(&Session {
+        id: "sess-family".into(),
+        realm_id: realm.into(),
+        user_id: user.into(),
+        auth_time: 100,
+        acr: None,
+        amr: vec!["pwd".into()],
+        idle_expires_at: 5_000,
+        absolute_expires_at: 5_000,
+        revoked: false,
+        created_at: 100,
+        cnf: None,
+    })
+    .await
+    .expect("create family session failed");
+
+    let mut family = rotation_family("tf-round-trip", user, realm, "hash1");
+    family.refresh_expires_at = Some(4600);
+    family.session_id = Some("sess-family".to_string());
+    family.scopes = vec!["read".to_string(), "write".to_string()];
+    family.auth_time = Some(1234);
+    family.acr = Some("urn:qid:acr:password".to_string());
+    family.amr = vec!["pwd".to_string()];
+    family.audience = vec!["api://orders".to_string()];
+    family.resource = vec!["https://api.example.com/orders".to_string()];
+    family.authorization_details = Some(serde_json::json!([
+        {"type":"payment_initiation","actions":["read"]}
+    ]));
+    family.sender_constraint = Some(serde_json::json!({"jkt":"refresh-thumbprint"}));
+    repo.create_token_family(&family)
+        .await
+        .expect("create round-trip family failed");
+
+    let fetched = repo
+        .get_token_family("tf-round-trip")
+        .await
+        .expect("get round-trip family")
+        .expect("round-trip family missing");
+    assert_eq!(fetched.current_refresh_hash, "hash1");
+    assert_eq!(fetched.refresh_expires_at, Some(4600));
+    assert_eq!(fetched.session_id, Some("sess-family".to_string()));
+    assert_eq!(
+        fetched.scopes,
+        vec!["read".to_string(), "write".to_string()]
+    );
+    assert_eq!(fetched.auth_time, Some(1234));
+    assert_eq!(fetched.acr, Some("urn:qid:acr:password".to_string()));
+    assert_eq!(fetched.amr, vec!["pwd".to_string()]);
+    assert_eq!(fetched.audience, vec!["api://orders"]);
+    assert_eq!(fetched.resource, vec!["https://api.example.com/orders"]);
+    assert_eq!(
+        fetched.authorization_details,
+        Some(serde_json::json!([
+            {"type":"payment_initiation","actions":["read"]}
+        ]))
+    );
+    assert_eq!(
+        fetched.sender_constraint,
+        Some(serde_json::json!({"jkt":"refresh-thumbprint"}))
+    );
+
+    // Presenting the current hash as its own replacement is replay, not a rotation.
+    let replay = repo
+        .update_token_family_refresh_hash("tf-round-trip", realm, "hash1", "hash1", 7200)
+        .await;
+    assert!(
+        replay.is_err(),
+        "same hash reuse must be rejected as replay"
+    );
+
+    repo.update_token_family_refresh_hash("tf-round-trip", realm, "hash1", "hash2", 4600)
+        .await
+        .expect("rotate round-trip family");
+    let updated = repo
+        .get_token_family("tf-round-trip")
+        .await
+        .expect("get rotated family")
+        .expect("rotated family missing");
+    assert_eq!(updated.current_refresh_hash, "hash2");
+    assert_eq!(updated.refresh_expires_at, Some(4600));
+
+    repo.revoke_token_family("tf-round-trip", realm)
+        .await
+        .expect("revoke round-trip family");
+    let revoked = repo
+        .get_token_family("tf-round-trip")
+        .await
+        .expect("get revoked family")
+        .expect("revoked family missing");
+    assert!(revoked.revoked, "family must stay revoked");
 }

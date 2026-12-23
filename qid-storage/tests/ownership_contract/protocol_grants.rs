@@ -193,3 +193,11 @@ async fn token_family_rotation_after_revocation_holds_in_both_backends() {
     let file = support::file_repo("ownership-contract-token-revoked").await;
     support::assert_token_family_rotation_after_revocation(&file).await;
 }
+
+#[tokio::test]
+async fn token_family_round_trip_holds_in_both_backends() {
+    let sql = support::sql_repo().await;
+    support::assert_token_family_round_trip(&sql).await;
+    let file = support::file_repo("ownership-contract-token-round-trip").await;
+    support::assert_token_family_round_trip(&file).await;
+}

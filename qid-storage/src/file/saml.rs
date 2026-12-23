@@ -66,17 +66,17 @@ impl SamlRepository for FileRepository {
     ) -> QidResult<u64> {
         state::validate_lookup(now, limit)?;
         let mut store = self.store.write().await;
-        let mut expired: Vec<_> = store
+        let mut expired: Vec<(u64, String)> = store
             .saml_persistent_name_ids
             .iter()
             .filter(|(_, row)| row.expires_at <= now)
-            .map(|(key, _)| key.clone())
+            .map(|(key, row)| (row.expires_at, key.clone()))
             .collect();
         expired.sort_unstable();
         expired.truncate(limit as usize);
         let removed = expired
             .into_iter()
-            .filter_map(|key| store.saml_persistent_name_ids.remove(&key).map(|_| key))
+            .filter_map(|(_, key)| store.saml_persistent_name_ids.remove(&key))
             .count() as u64;
         drop(store);
         if removed > 0 {

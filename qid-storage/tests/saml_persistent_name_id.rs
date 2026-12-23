@@ -219,6 +219,45 @@ async fn contract(repo: &impl SamlRepository) {
             .unwrap(),
         2
     );
+
+    // A bounded cleanup takes the soonest-expired row first, even when its
+    // lookup key sorts last.
+    let soonest = SamlPersistentNameIdBinding {
+        expires_at: 500,
+        ..binding(&"f".repeat(64), "soonest")
+    };
+    let latest = SamlPersistentNameIdBinding {
+        expires_at: 900,
+        ..binding(&"0".repeat(64), "latest")
+    };
+    for row in [&soonest, &latest] {
+        repo.store_saml_persistent_name_id(row, 100).await.unwrap();
+    }
+    assert_eq!(
+        repo.cleanup_expired_saml_persistent_name_ids(1000, 1)
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(
+        repo.get_saml_persistent_name_id(&realm, &soonest.sp_entity_id, &soonest.lookup_key, 150)
+            .await
+            .unwrap()
+            .is_none(),
+        "the soonest-expired row must be cleaned first"
+    );
+    assert_eq!(
+        repo.get_saml_persistent_name_id(&realm, &latest.sp_entity_id, &latest.lookup_key, 150)
+            .await
+            .unwrap(),
+        Some(latest.clone())
+    );
+    assert_eq!(
+        repo.cleanup_expired_saml_persistent_name_ids(1000, 1000)
+            .await
+            .unwrap(),
+        1
+    );
 }
 
 #[tokio::test]

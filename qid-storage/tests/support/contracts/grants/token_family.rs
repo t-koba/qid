@@ -83,21 +83,26 @@ where
         "exactly one overlapping rotation must win, got {first:?} / {second:?}"
     );
 
-    let stale = repo
-        .update_token_family_refresh_hash("tf-race", realm, "hash-v0", "hash-v3", 7000)
-        .await;
-    assert!(stale.is_err(), "stale expected hash must be rejected");
-
     let stored = repo
         .get_token_family("tf-race")
         .await
         .expect("get rotation family")
         .expect("rotation family missing");
+    assert!(
+        stored.current_refresh_hash == "hash-v1" || stored.current_refresh_hash == "hash-v2",
+        "the winner's hash must be stored, got {}",
+        stored.current_refresh_hash
+    );
     assert_eq!(
         stored.refresh_expires_at,
         Some(7000),
         "rotation must pin the deadline"
     );
+
+    let stale = repo
+        .update_token_family_refresh_hash("tf-race", realm, "hash-v0", "hash-v3", 7000)
+        .await;
+    assert!(stale.is_err(), "stale expected hash must be rejected");
 }
 
 /// Revocation is final: revoking twice stays idempotent and a rotation from

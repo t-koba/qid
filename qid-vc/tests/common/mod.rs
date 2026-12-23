@@ -627,3 +627,94 @@ pub async fn verifier_fixture(
         db,
     }
 }
+
+pub const NONCE_URI: &str = "/vc/v1/nonce/realms/issuer";
+pub const DC_SD_JWT_CONFIGURATION_ID: &str = "qid_identity_dc_sd_jwt";
+
+/// Wallet credential from qid's real OID4VCI nonce and credential routes
+/// with the fresh ephemeral holder key and a valid proof.
+pub async fn issue_holder_credential(
+    state: &SharedState<SqlRepository>,
+    app: &Router,
+    holder: &HolderKeys,
+    holder_user: &User,
+) -> String {
+    let holder_token = issue_holder_credential_token(state, holder_user).await;
+    let c_nonce = fetch_c_nonce(app, NONCE_URI).await;
+    let proof = oid4vci_proof_jwt(&holder.private_pem, &holder.cnf_jwk, &c_nonce);
+    let credential_request = Request::builder()
+        .method(Method::POST)
+        .uri("/vc/v1/credential")
+        .header("authorization", format!("Bearer {holder_token}"))
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::json!({
+                "credential_configuration_id": DC_SD_JWT_CONFIGURATION_ID,
+                "proofs": { "jwt": [proof] }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let credential_response = app.clone().oneshot(credential_request).await.unwrap();
+    assert_eq!(credential_response.status(), StatusCode::OK);
+    let credential_bytes = credential_response
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes();
+    let credential_json: serde_json::Value = serde_json::from_slice(&credential_bytes).unwrap();
+    let compact = credential_json["credentials"][0]["credential"]
+        .as_str()
+        .expect("compact credential")
+        .to_string();
+    assert!(compact.contains('~'), "dc+sd-jwt compact uses ~ separators");
+    compact
+}
+
+/// The wallet-facing values of a verification request initiated through
+/// qid's real request endpoint.
+pub struct Initiation {
+    pub request_uri: String,
+    pub client_id: String,
+    pub state: String,
+}
+
+pub async fn initiate_verification(
+    state: &SharedState<SqlRepository>,
+    app: &Router,
+    verifier_user: &User,
+) -> Initiation {
+    let token = issue_request_token(state, verifier_user).await;
+    let initiation = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/vc/v1/verifier/request")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(initiation.status(), StatusCode::OK);
+    let body = initiation.into_body().collect().await.unwrap().to_bytes();
+    let initiation_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let initiation = Initiation {
+        request_uri: initiation_json["request_uri"].as_str().unwrap().to_string(),
+        client_id: initiation_json["client_id"].as_str().unwrap().to_string(),
+        state: initiation_json["state"].as_str().unwrap().to_string(),
+    };
+    // The initiation response carries the exact wallet-facing `client_id`
+    // from configuration; the wallet launch must use that value verbatim.
+    assert_eq!(
+        initiation.client_id, CLIENT_ID,
+        "initiation client_id must match configuration"
+    );
+    assert!(
+        initiation.request_uri.starts_with(REQUEST_URI_BASE),
+        "request_uri keeps its qid path"
+    );
+    initiation
+}

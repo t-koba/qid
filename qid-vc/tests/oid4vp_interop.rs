@@ -24,9 +24,9 @@ use axum::{
     http::{Method, Request, StatusCode},
 };
 use common::{
-    CLIENT_ID, REQUEST_URI_BASE, RESPONSE_URI, VCT, VERIFIER_DNS, VerifierFixture,
-    ephemeral_holder, ephemeral_verifier_chain, fetch_c_nonce, issue_holder_credential_token,
-    issue_request_token, oid4vci_proof_jwt, verifier_config, verifier_fixture,
+    CLIENT_ID, Initiation, REQUEST_URI_BASE, RESPONSE_URI, VCT, VERIFIER_DNS, VerifierFixture,
+    ephemeral_holder, ephemeral_verifier_chain, initiate_verification, issue_holder_credential,
+    issue_request_token, verifier_config, verifier_fixture,
 };
 use http_body_util::BodyExt;
 use qid_core::util;
@@ -35,8 +35,6 @@ use tower::ServiceExt;
 use x509_cert::{Certificate, der::Decode};
 
 const QUERY_ID: &str = "qid_identity";
-const DC_SD_JWT_CONFIGURATION_ID: &str = "qid_identity_dc_sd_jwt";
-const NONCE_URI: &str = "/vc/v1/nonce/realms/issuer";
 const REQUEST_OBJECT_TYP: &str = "oauth-authz-req+jwt";
 const REQUEST_OBJECT_AUDIENCE: &str = "https://self-issued.me/v2";
 const CLIENT_ID_PREFIX: &str = "x509_san_dns:";
@@ -568,38 +566,7 @@ async fn in_file_wallet_presentation_round_trip() {
         db,
     } = verifier_fixture(verifier_config(verifier_x5c), &verifier_pem).await;
 
-    // Wallet credential from qid's real OID4VCI nonce and credential routes
-    // with the fresh ephemeral holder key and a valid proof.
-    let holder_token = issue_holder_credential_token(&state, &holder_user).await;
-    let c_nonce = fetch_c_nonce(&app, NONCE_URI).await;
-    let proof = oid4vci_proof_jwt(&holder.private_pem, &holder.cnf_jwk, &c_nonce);
-    let credential_request = Request::builder()
-        .method(Method::POST)
-        .uri("/vc/v1/credential")
-        .header("authorization", format!("Bearer {holder_token}"))
-        .header("content-type", "application/json")
-        .body(Body::from(
-            serde_json::json!({
-                "credential_configuration_id": DC_SD_JWT_CONFIGURATION_ID,
-                "proofs": { "jwt": [proof] }
-            })
-            .to_string(),
-        ))
-        .unwrap();
-    let credential_response = app.clone().oneshot(credential_request).await.unwrap();
-    assert_eq!(credential_response.status(), StatusCode::OK);
-    let credential_bytes = credential_response
-        .into_body()
-        .collect()
-        .await
-        .unwrap()
-        .to_bytes();
-    let credential_json: serde_json::Value = serde_json::from_slice(&credential_bytes).unwrap();
-    let compact = credential_json["credentials"][0]["credential"]
-        .as_str()
-        .expect("compact credential")
-        .to_string();
-    assert!(compact.contains('~'), "dc+sd-jwt compact uses ~ separators");
+    let compact = issue_holder_credential(&state, &app, &holder, &holder_user).await;
     // Split the compact credential into its issuer JWT and disclosures.
     let compact_parts: Vec<&str> = compact.split('~').collect();
     assert!(compact_parts.len() >= 3, "credential carries disclosures");
@@ -630,32 +597,11 @@ async fn in_file_wallet_presentation_round_trip() {
         );
     }
 
-    // Initiate through the real request endpoint.
-    let token = issue_request_token(&state, &verifier_user).await;
-    let initiation = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/vc/v1/verifier/request")
-                .header("authorization", format!("Bearer {token}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(initiation.status(), StatusCode::OK);
-    let body = initiation.into_body().collect().await.unwrap().to_bytes();
-    let initiation_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    let request_uri = initiation_json["request_uri"].as_str().unwrap().to_string();
-    let wallet_client_id = initiation_json["client_id"].as_str().unwrap().to_string();
-    let state_token = initiation_json["state"].as_str().unwrap().to_string();
-    // The initiation response carries the exact wallet-facing `client_id`
-    // from configuration; the wallet launch must use that value verbatim.
-    assert_eq!(
-        wallet_client_id, CLIENT_ID,
-        "initiation client_id must match configuration"
-    );
+    let Initiation {
+        request_uri,
+        client_id: wallet_client_id,
+        state: state_token,
+    } = initiate_verification(&state, &app, &verifier_user).await;
 
     // In-file wallet launch over an in-process adapter (no network): the
     // outer authorize URL carries the wallet-facing `client_id` and a

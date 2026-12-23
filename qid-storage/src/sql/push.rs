@@ -36,18 +36,8 @@ fn decode_authenticator_row(
         return Err(invalid_record());
     }
     state::authenticator_record(&record, &id)?;
-    match &record {
-        // Admission time must lie within the JSON lifecycle; activation preserves it.
-        PushAuthenticatorRecord::Pending(c) => {
-            if issued < c.authenticator.created_at || issued >= c.expires_at {
-                return Err(invalid_record());
-            }
-        }
-        PushAuthenticatorRecord::Enrolled(a) => {
-            if issued == 0 || issued > a.created_at {
-                return Err(invalid_record());
-            }
-        }
+    if !state::registration_issued_valid(&record, issued) {
+        return Err(invalid_record());
     }
     let a = record.authenticator();
     if a.realm_id != realm || a.user_id != user {
@@ -235,7 +225,7 @@ impl PushRepository for SqlRepository {
         let Some(mut a) = lock_auth(&mut tx, &realm.0, user, id).await? else {
             return Ok(false);
         };
-        if a.revoked_at.is_some() || now < a.created_at {
+        if !state::revocable(&a, now) {
             return Ok(false);
         }
         a.revoked_at = Some(now);
@@ -541,7 +531,7 @@ impl SqlRepository {
             return Ok(None);
         };
         let now = clock.sample();
-        if now < c.created_at || now >= c.expires_at {
+        if !state::live(c.created_at, c.expires_at, now) {
             return Ok(None);
         }
         let start = state::quota_window_start(

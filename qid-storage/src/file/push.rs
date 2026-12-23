@@ -24,13 +24,7 @@ fn registration_issued(store: &Store, id: &str, row: &PushAuthenticatorRecord) -
         .get(id)
         .copied()
         .ok_or_else(state::corrupt)?;
-    let valid = match row {
-        PushAuthenticatorRecord::Pending(c) => {
-            c.authenticator.created_at <= issued && issued < c.expires_at
-        }
-        PushAuthenticatorRecord::Enrolled(a) => issued != 0 && issued <= a.created_at,
-    };
-    if !valid {
+    if !state::registration_issued_valid(row, issued) {
         return Err(state::corrupt());
     }
     Ok(issued)
@@ -260,11 +254,7 @@ impl PushRepository for FileRepository {
             let PushAuthenticatorRecord::Enrolled(a) = a else {
                 return Ok(false);
             };
-            if a.realm_id != realm.0
-                || a.user_id != user
-                || a.revoked_at.is_some()
-                || now < a.created_at
-            {
+            if a.realm_id != realm.0 || a.user_id != user || !state::revocable(a, now) {
                 return Ok(false);
             }
             a.revoked_at = Some(now);
@@ -317,11 +307,7 @@ impl PushRepository for FileRepository {
         let (expected, binding) = (expected.clone(), binding_verifier.to_owned());
         self.mutate_push(move |s| {
             state::validate_login_record(&expected)?;
-            if binding.len() != 64
-                || !binding
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            {
+            if !state::verifier(&binding) {
                 return Ok(false);
             }
             update_current_login(s, &expected, |c| state::redeem(c, &expected, &binding, now))
@@ -544,7 +530,7 @@ impl FileRepository {
         self.mutate_push_value(move |s| {
             let now = clock.sample();
             // Expired/refused resends are not malformed initial issuances.
-            if now < expected.created_at || now >= expected.expires_at {
+            if !state::live(expected.created_at, expected.expires_at, now) {
                 return Ok((false, None));
             }
             let start = state::quota_window_start(

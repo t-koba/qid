@@ -23,7 +23,7 @@ pub(super) fn corrupt() -> QidError {
 fn nonempty(s: &str) -> bool {
     !s.trim().is_empty()
 }
-fn verifier(s: &str) -> bool {
+pub(super) fn verifier(s: &str) -> bool {
     s.len() == 64
         && s.bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
@@ -108,6 +108,16 @@ pub(super) fn validate_registration_record(c: &PushRegistrationChallenge) -> Qid
     Ok(())
 }
 
+/// Admission time must lie within the recorded lifecycle; activation preserves it.
+pub(super) fn registration_issued_valid(row: &PushAuthenticatorRecord, issued: u64) -> bool {
+    match row {
+        PushAuthenticatorRecord::Pending(c) => {
+            c.authenticator.created_at <= issued && issued < c.expires_at
+        }
+        PushAuthenticatorRecord::Enrolled(a) => issued != 0 && issued <= a.created_at,
+    }
+}
+
 /// Validate persisted state before it can be read or used to authorize a login.
 pub(super) fn validate_login_record(c: &PushLoginChallenge) -> QidResult<()> {
     if !login_fields_valid(c)
@@ -139,8 +149,12 @@ pub(super) fn current(a: &PushAuthenticator, c: &PushLoginChallenge) -> bool {
         && c.created_at >= a.created_at
         && a.revoked_at.is_none()
 }
-fn live(created: u64, expires: u64, now: u64) -> bool {
+pub(super) fn live(created: u64, expires: u64, now: u64) -> bool {
     now >= created && now < expires
+}
+/// A revocation applies once, and never before the authenticator was created.
+pub(super) fn revocable(a: &PushAuthenticator, now: u64) -> bool {
+    a.revoked_at.is_none() && now >= a.created_at
 }
 /// Validate both lifecycle variants, including map/SQL identity, before projection.
 pub(super) fn authenticator_record<'a>(

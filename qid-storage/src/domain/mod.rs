@@ -246,14 +246,15 @@ pub(crate) fn validate_federated_provisioning(
 }
 
 /// A cleanup bound must fit signed storage and stay within the scan limit.
-pub(crate) fn validate_cleanup_bound(now: u64, limit: u32) -> QidResult<()> {
+/// Returns whether the limit admits any work; zero is valid and deletes nothing.
+pub(crate) fn validate_cleanup_bound(now: u64, limit: u32) -> QidResult<bool> {
     const MAX_CLEANUP_LIMIT: u32 = 1000;
     if i64::try_from(now).is_err() || limit > MAX_CLEANUP_LIMIT {
         return Err(QidError::BadRequest {
             message: "invalid expiry cleanup bound".into(),
         });
     }
-    Ok(())
+    Ok(limit > 0)
 }
 
 /// Replay-signature times are stored as signed seconds.
@@ -387,6 +388,33 @@ pub(crate) fn delivery_token_matches(stored: &str, candidate: &str, purpose: &st
         token.as_bytes(),
         candidate_token.as_bytes(),
     ))
+}
+
+/// The channel a redeemable delivered-secret purpose uses; `None` when the
+/// purpose cannot be redeemed.
+pub(crate) fn delivery_channel(purpose: &str) -> Option<&'static str> {
+    match purpose {
+        "email_magic_link" => Some("email"),
+        "sms_recovery" => Some("phone"),
+        _ => None,
+    }
+}
+
+/// SMS recovery is attemptable only strictly before its deadline.
+pub(crate) fn delivery_is_sms(purpose: &str) -> bool {
+    purpose == "sms_recovery"
+}
+
+/// Only magic links require the account's address to be verified when a
+/// challenge is issued; email verification requires it unverified, and SMS
+/// ignores it.
+pub(crate) fn delivery_issue_requires_verified_email(purpose: &str) -> bool {
+    purpose == "email_magic_link"
+}
+
+/// A delivered-secret attempt time must fit the stored signed timestamp.
+pub(crate) fn delivery_attempt_time(attempted_at: u64) -> Option<i64> {
+    i64::try_from(attempted_at).ok()
 }
 
 /// Global audit retention is separate from every realm, including `__global__`.

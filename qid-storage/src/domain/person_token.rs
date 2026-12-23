@@ -28,6 +28,14 @@ pub(crate) fn invalid_revocation_time() -> QidError {
     }
 }
 
+/// Reject a revocation time the stored representation cannot hold.
+pub(crate) fn validate_revocation_time(revoked_at: u64) -> QidResult<()> {
+    if i64::try_from(revoked_at).is_err() {
+        return Err(invalid_revocation_time());
+    }
+    Ok(())
+}
+
 /// A consent grant revoked before it was granted.
 pub(crate) fn invalid_consent_grant_revocation_time() -> QidError {
     QidError::BadRequest {

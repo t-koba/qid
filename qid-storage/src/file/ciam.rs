@@ -292,9 +292,12 @@ impl CiamRepository for FileRepository {
             )?;
             if !store.users.get(&challenge.user_id).is_some_and(|user| {
                 user.realm_id == challenge.realm_id
-                    && (challenge.purpose == "sms_recovery"
+                    && (crate::domain::delivery_is_sms(&challenge.purpose)
                         || user.email.as_deref() == Some(challenge.address.as_str())
-                            && user.email_verified == (challenge.purpose == "email_magic_link"))
+                            && user.email_verified
+                                == crate::domain::delivery_issue_requires_verified_email(
+                                    &challenge.purpose,
+                                ))
             }) {
                 return Ok(false);
             }
@@ -317,7 +320,7 @@ impl CiamRepository for FileRepository {
                 .ciam_verification_challenges
                 .values()
                 .filter(|c| {
-                    challenge.purpose == "sms_recovery"
+                    crate::domain::delivery_is_sms(&challenge.purpose)
                         && c.purpose == challenge.purpose
                         && c.realm_id == challenge.realm_id
                         && c.user_id == challenge.user_id
@@ -356,9 +359,10 @@ impl CiamRepository for FileRepository {
         max_attempts: u32,
         purpose: &str,
     ) -> QidResult<Option<User>> {
-        if !matches!(purpose, "email_magic_link" | "sms_recovery")
-            || i64::try_from(attempted_at).is_err()
-        {
+        let Some(channel) = crate::domain::delivery_channel(purpose) else {
+            return Ok(None);
+        };
+        if crate::domain::delivery_attempt_time(attempted_at).is_none() {
             return Ok(None);
         }
         let repo = self.clone();
@@ -373,17 +377,13 @@ impl CiamRepository for FileRepository {
                 .get(&id)
                 .filter(|c| {
                     c.realm_id == realm_id.0
-                        && c.channel
-                            == if purpose == "sms_recovery" {
-                                "phone"
-                            } else {
-                                "email"
-                            }
+                        && c.channel == channel
                         && c.purpose == purpose
                         && c.consumed_at_epoch_seconds.is_none()
                         && c.created_at_epoch_seconds <= attempted_at
                         && attempted_at <= c.expires_at_epoch_seconds
-                        && (purpose != "sms_recovery" || attempted_at < c.expires_at_epoch_seconds)
+                        && (!crate::domain::delivery_is_sms(&purpose)
+                            || attempted_at < c.expires_at_epoch_seconds)
                         && c.attempt_count < max_attempts
                 })
                 .cloned()
@@ -395,7 +395,7 @@ impl CiamRepository for FileRepository {
                 .get(&challenge.user_id)
                 .filter(|u| {
                     u.realm_id == realm_id.0
-                        && (purpose == "sms_recovery"
+                        && (crate::domain::delivery_is_sms(&purpose)
                             || u.email.as_deref() == Some(challenge.address.as_str())
                                 && u.email_verified)
                 })
@@ -1364,9 +1364,7 @@ impl CiamRepository for FileRepository {
             user_id,
             crate::domain::AAUTH_PERSON_TOKEN_CONSENT_REVOKED,
         )?;
-        if i64::try_from(revoked_at).is_err() {
-            return Err(crate::domain::person_token::invalid_revocation_time());
-        }
+        crate::domain::person_token::validate_revocation_time(revoked_at)?;
         let grant_key = person_token_grant_key(
             &realm.0,
             issuer,
@@ -1439,8 +1437,7 @@ impl CiamRepository for FileRepository {
         now: u64,
         limit: u32,
     ) -> QidResult<u64> {
-        crate::domain::validate_cleanup_bound(now, limit)?;
-        if limit == 0 {
+        if !crate::domain::validate_cleanup_bound(now, limit)? {
             return Ok(0);
         }
         let guard = self.save_lock.clone().lock_owned().await;

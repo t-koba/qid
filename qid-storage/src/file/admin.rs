@@ -25,7 +25,7 @@ impl AdminRepository for FileRepository {
                 .get(&admin.id)
                 .map(|a| (&a.tenant_id, &a.subject)),
             (&admin.tenant_id, &admin.subject),
-            || format!("Admin ID {} belongs to another identity", admin.id),
+            || crate::domain::conflict::admin_other_identity(&admin.id),
         )?;
         let matches = store
             .admins

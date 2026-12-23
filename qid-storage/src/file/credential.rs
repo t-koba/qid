@@ -24,7 +24,7 @@ impl CredentialRepository for FileRepository {
                 .values()
                 .flatten()
                 .any(|c| c.id == cred.id || c.credential_id == cred.credential_id),
-            || format!("WebAuthn credential ID conflicts for record {}", cred.id),
+            || crate::domain::conflict::webauthn_credential_conflict(&cred.id),
         )?;
         credentials
             .entry(cred.user_id.clone())

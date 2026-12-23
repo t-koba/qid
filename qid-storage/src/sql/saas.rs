@@ -60,9 +60,10 @@ impl SaasRepository for SqlRepository {
         .execute(&self.pool)
         .await
         .map_err(storage_to_qid_error)?;
-        crate::ownership::ensure_upsert_applied(result.rows_affected(), || {
-            "custom domain ID already belongs to another tenant".to_string()
-        })
+        crate::ownership::ensure_upsert_applied(
+            result.rows_affected(),
+            crate::domain::conflict::custom_domain_other_tenant,
+        )
     }
 
     async fn list_custom_domains(&self, tenant_id: &str) -> QidResult<Vec<CustomDomain>> {
@@ -116,9 +117,10 @@ impl SaasRepository for SqlRepository {
         .execute(&self.pool)
         .await
         .map_err(storage_to_qid_error)?;
-        crate::ownership::ensure_upsert_applied(result.rows_affected(), || {
-            "CIAM brand ID already belongs to another tenant".to_string()
-        })
+        crate::ownership::ensure_upsert_applied(
+            result.rows_affected(),
+            crate::domain::conflict::ciam_brand_other_tenant,
+        )
     }
 
     async fn list_ciam_brands(&self, tenant_id: &str) -> QidResult<Vec<CiamBrand>> {
@@ -408,9 +410,10 @@ impl SaasRepository for SqlRepository {
         .execute(&self.pool)
         .await
         .map_err(storage_to_qid_error)?;
-        crate::ownership::ensure_upsert_applied(result.rows_affected(), || {
-            "delegated tenant admin ID is foreign or revoked".to_string()
-        })
+        crate::ownership::ensure_upsert_applied(
+            result.rows_affected(),
+            crate::domain::conflict::delegated_admin_foreign_or_revoked,
+        )
     }
 
     async fn list_delegated_tenant_admins(

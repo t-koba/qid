@@ -24,7 +24,7 @@ impl WorkloadRepository for SqlRepository {
         .await
         .map_err(|error| {
             unique_violation_to_qid_error(error, || QidError::BadRequest {
-                message: "SPIFFE identity already registered in this realm".to_string(),
+                message: crate::domain::conflict::spiffe_identity_registered(),
             })
         })?;
         crate::ownership::ensure_upsert_applied(result.rows_affected(), || {
@@ -113,9 +113,10 @@ impl WorkloadRepository for SqlRepository {
                 message: crate::domain::conflict::workload_certificate_thumbprint(),
             })
         })?;
-        crate::ownership::ensure_upsert_applied(result.rows_affected(), || {
-            "workload certificate ID is revoked or belongs to another identity".to_string()
-        })
+        crate::ownership::ensure_upsert_applied(
+            result.rows_affected(),
+            crate::domain::conflict::workload_certificate_conflict,
+        )
     }
 
     async fn list_workload_certificates(

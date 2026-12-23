@@ -36,7 +36,7 @@ admin_repository! {
     get_admin_approval(id): AdminApprovalRow => AdminApproval = "SELECT * FROM admin_approvals WHERE id = $1";
     ]
     async fn upsert_admin(&self, admin: &Admin) -> QidResult<()> {
-        let conflict = || format!("Admin ID {} belongs to another identity", admin.id);
+        let conflict = || crate::domain::conflict::admin_other_identity(&admin.id);
         let result = sqlx::query(
             "INSERT INTO admins (id, tenant_id, subject, roles_json, created_at) VALUES ($1, $2, $3, $4, $5) \
              ON CONFLICT(tenant_id, subject) DO UPDATE SET roles_json = excluded.roles_json \

@@ -250,7 +250,7 @@ impl ClientRepository for SqlRepository {
             crate::ownership::ensure_same_binding(
                 Some(incumbent),
                 (client.realm_id.clone(), client.client_id.clone()),
-                || "client ID belongs to another identity".to_string(),
+                crate::domain::conflict::client_other_identity,
             )?;
         }
         Ok(())

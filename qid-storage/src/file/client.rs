@@ -182,7 +182,7 @@ impl ClientRepository for FileRepository {
         crate::ownership::ensure_same_binding(
             Some((incumbent.0.as_str(), incumbent.1.as_str())),
             (client.realm_id.as_str(), client.client_id.as_str()),
-            || "client ID belongs to another identity".to_string(),
+            crate::domain::conflict::client_other_identity,
         )?;
         store.clients.insert(client.id.clone(), client.clone());
         drop(store);

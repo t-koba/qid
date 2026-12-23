@@ -80,7 +80,7 @@ impl SaasRepository for FileRepository {
                 .get(&domain.id)
                 .map(|existing| &existing.tenant_id),
             &domain.tenant_id,
-            || "custom domain ID already belongs to another tenant".to_string(),
+            crate::domain::conflict::custom_domain_other_tenant,
         )?;
         let mut stored = domain.clone();
         if let Some(existing) = store.custom_domains.get(&domain.id) {
@@ -124,7 +124,7 @@ impl SaasRepository for FileRepository {
                 .get(&brand.id)
                 .map(|existing| &existing.tenant_id),
             &brand.tenant_id,
-            || "CIAM brand ID already belongs to another tenant".to_string(),
+            crate::domain::conflict::ciam_brand_other_tenant,
         )?;
         let mut stored = brand.clone();
         if let Some(existing) = store.ciam_brands.get(&brand.id) {
@@ -341,7 +341,7 @@ impl SaasRepository for FileRepository {
         crate::ownership::ensure_same_binding(
             existing.map(|existing| (&existing.tenant_id, !existing.revoked)),
             (&admin.tenant_id, true),
-            || "delegated tenant admin ID is foreign or revoked".to_string(),
+            crate::domain::conflict::delegated_admin_foreign_or_revoked,
         )?;
         store
             .delegated_tenant_admins

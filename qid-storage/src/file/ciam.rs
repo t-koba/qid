@@ -31,7 +31,7 @@ impl CiamRepository for FileRepository {
                 .get(&grant.id)
                 .map(|existing| (&existing.realm_id, &existing.user_id, &existing.client_id)),
             (&grant.realm_id, &grant.user_id, &grant.client_id),
-            || format!("CIAM consent grant {} belongs to another owner", grant.id),
+            || crate::domain::conflict::ciam_consent_grant_owner(&grant.id),
         )?;
         store
             .ciam_consent_grants

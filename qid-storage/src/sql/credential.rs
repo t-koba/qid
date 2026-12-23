@@ -36,7 +36,7 @@ impl CredentialRepository for SqlRepository {
         .await
         .map_err(storage_to_qid_error)?;
         crate::ownership::ensure_upsert_applied(result.rows_affected(), || {
-            format!("WebAuthn credential ID conflicts for record {}", cred.id)
+            crate::domain::conflict::webauthn_credential_conflict(&cred.id)
         })
     }
 

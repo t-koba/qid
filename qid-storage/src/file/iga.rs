@@ -494,7 +494,7 @@ impl FileRepository {
                     || incumbent.entitlement != candidate.entitlement)
             {
                 return Err(QidError::BadRequest {
-                    message: "IGA grant ID belongs to another binding".to_string(),
+                    message: crate::domain::conflict::iga_grant_other_binding(),
                 });
             }
         }

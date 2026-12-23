@@ -50,7 +50,7 @@ impl CiamRepository for SqlRepository {
             ));
         }
         crate::ownership::ensure_upsert_applied(result.rows_affected(), || {
-            format!("CIAM consent grant {} belongs to another owner", grant.id)
+            crate::domain::conflict::ciam_consent_grant_owner(&grant.id)
         })
     }
 

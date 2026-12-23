@@ -12,13 +12,13 @@ impl WorkloadRepository for FileRepository {
                 .get(&wi.id)
                 .map(|stored| (&stored.realm_id, &stored.spiffe_id)),
             (&wi.realm_id, &wi.spiffe_id),
-            || "workload identity ID belongs to another identity".to_string(),
+            crate::domain::conflict::workload_identity_other_identity,
         )?;
         if store.workload_identities.values().any(|stored| {
             stored.id != wi.id && stored.realm_id == wi.realm_id && stored.spiffe_id == wi.spiffe_id
         }) {
             return Err(QidError::BadRequest {
-                message: "SPIFFE identity already registered in this realm".to_string(),
+                message: crate::domain::conflict::spiffe_identity_registered(),
             });
         }
         store.workload_identities.insert(wi.id.clone(), wi.clone());
@@ -88,8 +88,7 @@ impl WorkloadRepository for FileRepository {
             .is_some_and(|stored| stored.revoked_at.is_some())
         {
             return Err(QidError::Conflict {
-                message: "workload certificate ID is revoked or belongs to another identity"
-                    .to_string(),
+                message: crate::domain::conflict::workload_certificate_conflict(),
             });
         }
         crate::ownership::ensure_same_binding(
@@ -102,7 +101,7 @@ impl WorkloadRepository for FileRepository {
                 &certificate.workload_id,
                 &certificate.spiffe_id,
             ),
-            || "workload certificate ID is revoked or belongs to another identity".to_string(),
+            crate::domain::conflict::workload_certificate_conflict,
         )?;
         if store.workload_certificates.values().any(|stored| {
             stored.id != certificate.id

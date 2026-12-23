@@ -167,3 +167,47 @@ pub(crate) fn backchannel_grant_consumed() -> String {
 pub(crate) fn password_reset_consumed() -> String {
     "password reset token already consumed".to_string()
 }
+
+pub(crate) fn admin_other_identity(id: &str) -> String {
+    format!("Admin ID {id} belongs to another identity")
+}
+
+pub(crate) fn ciam_brand_other_tenant() -> String {
+    "CIAM brand ID already belongs to another tenant".to_string()
+}
+
+pub(crate) fn ciam_consent_grant_owner(id: &str) -> String {
+    format!("CIAM consent grant {id} belongs to another owner")
+}
+
+pub(crate) fn client_other_identity() -> String {
+    "client ID belongs to another identity".to_string()
+}
+
+pub(crate) fn custom_domain_other_tenant() -> String {
+    "custom domain ID already belongs to another tenant".to_string()
+}
+
+pub(crate) fn delegated_admin_foreign_or_revoked() -> String {
+    "delegated tenant admin ID is foreign or revoked".to_string()
+}
+
+pub(crate) fn iga_grant_other_binding() -> String {
+    "IGA grant ID belongs to another binding".to_string()
+}
+
+pub(crate) fn spiffe_identity_registered() -> String {
+    "SPIFFE identity already registered in this realm".to_string()
+}
+
+pub(crate) fn webauthn_credential_conflict(id: &str) -> String {
+    format!("WebAuthn credential ID conflicts for record {id}")
+}
+
+pub(crate) fn workload_identity_other_identity() -> String {
+    "workload identity ID belongs to another identity".to_string()
+}
+
+pub(crate) fn workload_certificate_conflict() -> String {
+    "workload certificate ID is revoked or belongs to another identity".to_string()
+}

@@ -824,7 +824,7 @@ fn bulk_error_item(
 }
 
 #[cfg(test)]
-#[path = "conditional_tests.rs"]
+#[path = "conditional_tests/mod.rs"]
 mod conditional_tests;
 
 #[cfg(test)]

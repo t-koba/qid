@@ -7,7 +7,8 @@ use qid_core::{
     aauth::{PersonTokenInteraction, PersonTokenInteractionStatus},
     models::{
         AppCatalogEntry, AuditEvent, AuthorizationCode, BackchannelAuthenticationGrant,
-        CiamConsentGrant, CiamIdentityLink, MarketplaceConnectorType, TokenFamily, User,
+        CiamConsentGrant, CiamIdentityLink, DeviceAuthorizationGrant, MarketplaceConnectorType,
+        TokenFamily, User,
     },
 };
 
@@ -158,6 +159,25 @@ pub(crate) fn validate_backchannel_grant_approval(
     if grant.approved_at.is_some() || grant.consumed || grant.expires_at <= approved_at {
         return Err(QidError::Conflict {
             message: conflict::backchannel_grant_already_approved(),
+        });
+    }
+    Ok(())
+}
+
+/// A device grant may be approved only while it is pending and live:
+/// no approver recorded yet, not consumed, and not expired at the approval
+/// instant (`approved_at` doubles as `now`).
+pub(crate) fn validate_device_grant_approval(
+    grant: &DeviceAuthorizationGrant,
+    approved_at: u64,
+) -> QidResult<()> {
+    if grant.user_id.is_some()
+        || grant.approved_at.is_some()
+        || grant.consumed
+        || grant.expires_at <= approved_at
+    {
+        return Err(QidError::Conflict {
+            message: conflict::device_grant_already_approved(),
         });
     }
     Ok(())

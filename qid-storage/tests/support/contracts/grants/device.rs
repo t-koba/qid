@@ -457,4 +457,34 @@ where
         matches!(error, QidError::Conflict { .. }),
         "orphaned grant approval returned {error:?}"
     );
+    // Unregistered grant: a pending, live grant with no client registration
+    // refuses as an unregistered client, not as an already-approved grant.
+    let unregistered = DeviceAuthorizationGrant {
+        device_code_hash: "device-liveness-unregistered-hash".into(),
+        user_code: "DEVICE-LIVENESS-UNREGISTERED".into(),
+        client_registration_id: None,
+        expires_at: 3000,
+        created_at: 1,
+        ..expired.clone()
+    };
+    repo.store_device_authorization_grant(&unregistered)
+        .await
+        .expect("store unregistered grant");
+    let error = repo
+        .approve_device_authorization_grant(&unregistered.user_code, "device-liveness-user", 1200)
+        .await
+        .expect_err("unregistered grant must not approve");
+    match error {
+        QidError::Conflict { message } => assert!(
+            message.contains("is not registered"),
+            "unregistered grant approval returned {message:?}"
+        ),
+        other => panic!("unregistered grant approval returned {other:?}"),
+    }
+    let stored = repo
+        .get_device_authorization_grant_by_user_code(&unregistered.user_code)
+        .await
+        .expect("get unregistered device grant")
+        .expect("unregistered device grant missing");
+    assert!(stored.user_id.is_none() && stored.approved_at.is_none() && !stored.consumed);
 }

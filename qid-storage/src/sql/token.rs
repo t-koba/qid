@@ -562,21 +562,23 @@ impl TokenRepository for SqlRepository {
         if result.rows_affected() == 1 {
             return Ok(());
         }
-        // The guarded update also affects no row when the user code is gone.
-        // Distinguish that case so a missing grant stays a NotFound.
-        let present = sqlx::query("SELECT 1 FROM device_authorization_grants WHERE user_code = $1")
-            .bind(user_code)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(storage_to_qid_error)?;
-        if present.is_none() {
-            return Err(QidError::NotFound {
+        // The guarded update also affects no row when the user code is gone,
+        // the grant is no longer pending and live, or its client registration
+        // is not registered. Classify with the shared approval rule so a
+        // missing grant stays NotFound and an unregistered client is not
+        // reported as an already-approved grant.
+        let grant = self
+            .get_device_authorization_grant_by_user_code(user_code)
+            .await?
+            .ok_or(QidError::NotFound {
                 resource: crate::domain::resource::DEVICE_AUTHORIZATION_GRANT.to_string(),
-            });
-        }
-        Err(QidError::Conflict {
-            message: crate::domain::conflict::device_grant_already_approved(),
-        })
+            })?;
+        crate::domain::validate_device_grant_approval(&grant, approved_at)?;
+        Err(crate::ownership::client_registration_conflict(
+            grant.client_registration_id.as_deref(),
+            &grant.client_id,
+            &grant.realm_id,
+        ))
     }
 
     async fn record_device_authorization_poll(

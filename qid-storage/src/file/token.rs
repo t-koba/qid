@@ -497,18 +497,9 @@ impl TokenRepository for FileRepository {
         .ok_or(QidError::NotFound {
             resource: crate::domain::resource::DEVICE_AUTHORIZATION_GRANT.into(),
         })?;
-        if snapshot.user_id.is_some() || snapshot.approved_at.is_some() {
-            return Err(QidError::Conflict {
-                message: crate::domain::conflict::device_grant_already_approved(),
-            });
-        }
         // `approved_at` is the approval instant, so it doubles as `now` for
         // the liveness check.
-        if snapshot.consumed || snapshot.expires_at <= approved_at {
-            return Err(QidError::Conflict {
-                message: crate::domain::conflict::device_grant_already_approved(),
-            });
-        }
+        crate::domain::validate_device_grant_approval(&snapshot, approved_at)?;
         if !snapshot
             .client_registration_id
             .as_deref()
@@ -535,11 +526,7 @@ impl TokenRepository for FileRepository {
             resource: crate::domain::resource::DEVICE_AUTHORIZATION_GRANT.into(),
         })?;
         // Re-check the one-shot transition under the same lock before writing.
-        if grant.user_id.is_some() || grant.approved_at.is_some() {
-            return Err(QidError::Conflict {
-                message: crate::domain::conflict::device_grant_already_approved(),
-            });
-        }
+        crate::domain::validate_device_grant_approval(grant, approved_at)?;
         grant.user_id = Some(user_id.to_string());
         grant.approved_at = Some(approved_at);
         drop(store);

@@ -1697,6 +1697,7 @@ impl CiamRepository for SqlRepository {
 }
 
 impl SqlRepository {
+    #[allow(clippy::too_many_arguments)]
     fn agent_enrollment_from_row(
         realm: &RealmId,
         issuer: &str,

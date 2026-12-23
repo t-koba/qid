@@ -62,7 +62,7 @@ mod connection;
 mod credentials_grants_tokens;
 #[path = "sql_repository/governance_tenancy/mod.rs"]
 mod governance_tenancy;
-#[path = "sql_repository/identity.rs"]
+#[path = "sql_repository/identity/mod.rs"]
 mod identity;
 #[path = "sql_repository/migrations.rs"]
 mod migrations;

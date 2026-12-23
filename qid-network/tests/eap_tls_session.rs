@@ -1,6 +1,6 @@
 #![cfg(feature = "radius-tls")]
 
-#[path = "eap_tls_session/radius.rs"]
+#[path = "eap_tls_session/radius/mod.rs"]
 mod radius;
 use std::error::Error;
 use std::io::{Read, Write};

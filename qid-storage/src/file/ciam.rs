@@ -1032,22 +1032,14 @@ impl CiamRepository for FileRepository {
             &interaction.person_server_issuer,
             &interaction.agent_id,
         );
-        // Auth-facing gate: legacy enrollments failing current validation
-        // can never back a new interaction, even with matching key material.
-        let matches_enrollment = store
-            .aauth_agent_enrollments
-            .get(&enrollment_key)
-            .filter(|enrollment| {
-                enrollment.realm_id == interaction.realm_id
-                    && enrollment.person_server_issuer == interaction.person_server_issuer
-                    && enrollment.agent_id == interaction.agent_id
-                    && enrollment.user_id == interaction.user_id
-                    && enrollment.validate().is_ok()
-            })
-            .is_some_and(|enrollment| {
-                enrollment_thumbprint(enrollment).as_deref()
-                    == Some(interaction.agent_key_thumbprint.as_str())
-            });
+        // Auth-facing gate: the stored enrollment must still satisfy the
+        // current rules and bind the interaction's key.
+        let enrollment = store.aauth_agent_enrollments.get(&enrollment_key);
+        let matches_enrollment = crate::domain::person_token::enrollment_binds_interaction(
+            enrollment,
+            enrollment.and_then(enrollment_thumbprint).as_deref(),
+            &interaction,
+        );
         if !matches_enrollment {
             return Err(QidError::NotFound {
                 resource: "aauth person token interaction owner".into(),
@@ -1217,29 +1209,17 @@ impl CiamRepository for FileRepository {
             &existing.person_server_issuer,
             &existing.agent_id,
         );
-        // Auth-facing gate: a legacy enrollment can never approve a
-        // pending interaction; the request stays unavailable.
-        let enrollment = store
-            .aauth_agent_enrollments
-            .get(&enrollment_key)
-            .filter(|enrollment| {
-                enrollment.realm_id == existing.realm_id
-                    && enrollment.person_server_issuer == existing.person_server_issuer
-                    && enrollment.agent_id == existing.agent_id
-                    && enrollment.validate().is_ok()
-            });
+        // Auth-facing gate: only an enrollment that still satisfies the
+        // current rules can approve a pending interaction.
+        let enrollment = store.aauth_agent_enrollments.get(&enrollment_key);
         let thumbprint = enrollment.and_then(enrollment_thumbprint);
-        let usable = crate::domain::person_token::enrollment_usable(
-            enrollment.map(|enrollment| crate::domain::person_token::EnrollmentFacts {
-                user_id: &enrollment.user_id,
-                thumbprint: thumbprint.as_deref(),
-                created_at: enrollment.created_at_epoch_seconds,
-                expires_at: enrollment.expires_at_epoch_seconds,
-                revoked_at: enrollment.revoked_at_epoch_seconds,
-            }),
-            &existing,
-            now,
-        );
+        let facts = enrollment.and_then(|enrollment| {
+            crate::domain::person_token::EnrollmentFacts::servable(
+                enrollment,
+                thumbprint.as_deref(),
+            )
+        });
+        let usable = crate::domain::person_token::enrollment_usable(facts, &existing, now);
         if !usable {
             return Ok(PersonTokenConsentDecisionOutcome::Unavailable(existing));
         }

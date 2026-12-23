@@ -6,8 +6,8 @@
 use qid_core::{
     QidError, QidResult,
     aauth::{
-        PersonTokenConsentDecision, PersonTokenConsentGrant, PersonTokenInteraction,
-        PersonTokenInteractionStatus, consent_grant_expiry,
+        AgentEnrollment, PersonTokenConsentDecision, PersonTokenConsentGrant,
+        PersonTokenInteraction, PersonTokenInteractionStatus, consent_grant_expiry,
     },
 };
 
@@ -44,6 +44,42 @@ pub(crate) struct EnrollmentFacts<'a> {
     pub created_at: u64,
     pub expires_at: u64,
     pub revoked_at: Option<u64>,
+}
+
+impl<'a> EnrollmentFacts<'a> {
+    /// Facts of a stored enrollment that still satisfies the current rules.
+    /// A record the rules reject can never back an interaction, so it yields
+    /// no facts at all.
+    pub(crate) fn servable(
+        enrollment: &'a AgentEnrollment,
+        thumbprint: Option<&'a str>,
+    ) -> Option<Self> {
+        enrollment.validate().ok()?;
+        Some(Self {
+            user_id: &enrollment.user_id,
+            thumbprint,
+            created_at: enrollment.created_at_epoch_seconds,
+            expires_at: enrollment.expires_at_epoch_seconds,
+            revoked_at: enrollment.revoked_at_epoch_seconds,
+        })
+    }
+}
+
+/// A stored enrollment may back a new interaction only when it still
+/// satisfies the current rules and its key is the interaction's key.
+pub(crate) fn enrollment_binds_interaction(
+    enrollment: Option<&AgentEnrollment>,
+    thumbprint: Option<&str>,
+    interaction: &PersonTokenInteraction,
+) -> bool {
+    enrollment.is_some_and(|enrollment| {
+        enrollment.validate().is_ok()
+            && enrollment.realm_id == interaction.realm_id
+            && enrollment.person_server_issuer == interaction.person_server_issuer
+            && enrollment.agent_id == interaction.agent_id
+            && enrollment.user_id == interaction.user_id
+            && thumbprint == Some(interaction.agent_key_thumbprint.as_str())
+    })
 }
 
 /// A live enrollment bound to the interaction's user and agent key may approve.

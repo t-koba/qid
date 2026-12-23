@@ -883,31 +883,35 @@ impl CiamRepository for SqlRepository {
         issuer: &str,
         thumbprint: &str,
     ) -> QidResult<Option<AgentEnrollment>> {
-        // Ties on shared key material resolve to the smallest `agent_id` so
-        // file and SQL backends agree.
-        let row: Option<(String, String, String, i64, i64, Option<i64>)> = sqlx::query_as(
-            "SELECT a.user_id, a.agent_id, a.public_key_jwk, a.created_at, a.expires_at, a.revoked_at FROM aauth_agent_enrollments a JOIN users u ON u.id = a.user_id AND u.realm_id = a.realm_id WHERE a.realm_id = $1 AND a.person_server_issuer = $2 AND a.key_thumbprint = $3 ORDER BY a.agent_id ASC LIMIT 1",
+        // Ties on shared key material resolve to the smallest `agent_id`
+        // among the rows current rules accept, so file and SQL backends agree.
+        let rows: Vec<(String, String, String, i64, i64, Option<i64>)> = sqlx::query_as(
+            "SELECT a.user_id, a.agent_id, a.public_key_jwk, a.created_at, a.expires_at, a.revoked_at FROM aauth_agent_enrollments a JOIN users u ON u.id = a.user_id AND u.realm_id = a.realm_id WHERE a.realm_id = $1 AND a.person_server_issuer = $2 AND a.key_thumbprint = $3 ORDER BY a.agent_id ASC",
         )
         .bind(realm.as_str())
         .bind(issuer)
         .bind(thumbprint)
-        .fetch_optional(&self.pool)
+        .fetch_all(&self.pool)
         .await
         .map_err(storage_to_qid_error)?;
-        let Some((user_id, agent_id, public_key, created, expires, revoked)) = row else {
-            return Ok(None);
-        };
-        let enrollment = Self::agent_enrollment_from_row(
-            realm,
-            issuer,
-            agent_id,
-            user_id,
-            &public_key,
-            created,
-            expires,
-            revoked,
-        )?;
-        Ok(enrollment.validate().is_ok().then_some(enrollment))
+        Ok(rows
+            .into_iter()
+            .filter_map(
+                |(user_id, agent_id, public_key, created, expires, revoked)| {
+                    Self::agent_enrollment_from_row(
+                        realm,
+                        issuer,
+                        agent_id,
+                        user_id,
+                        &public_key,
+                        created,
+                        expires,
+                        revoked,
+                    )
+                    .ok()
+                },
+            )
+            .find(|enrollment| enrollment.validate().is_ok()))
     }
 
     async fn list_aauth_agent_enrollments(
@@ -1098,20 +1102,27 @@ impl CiamRepository for SqlRepository {
             .fetch_optional(&mut *tx)
             .await
             .map_err(storage_to_qid_error)?;
-        let Some((enrollment_user, enrollment_jwk, _, _, _)) = enrollment else {
-            return Err(QidError::NotFound {
-                resource: "aauth person token interaction owner".into(),
-            });
-        };
-        if enrollment_user != interaction.user_id {
-            return Err(QidError::NotFound {
-                resource: "aauth person token interaction owner".into(),
-            });
-        }
-        let thumbprint = serde_json::from_str::<serde_json::Value>(&enrollment_jwk)
+        let enrollment = enrollment.and_then(|(user_id, public_key, created, expires, revoked)| {
+            Self::agent_enrollment_from_row(
+                &RealmId::from(interaction.realm_id.as_str()),
+                &interaction.person_server_issuer,
+                interaction.agent_id.clone(),
+                user_id,
+                &public_key,
+                created,
+                expires,
+                revoked,
+            )
             .ok()
-            .and_then(|jwk| qid_core::aauth::jwk_thumbprint(&jwk));
-        if thumbprint.as_deref() != Some(interaction.agent_key_thumbprint.as_str()) {
+        });
+        let thumbprint = enrollment
+            .as_ref()
+            .and_then(|enrollment| qid_core::aauth::jwk_thumbprint(&enrollment.public_key_jwk));
+        if !crate::domain::person_token::enrollment_binds_interaction(
+            enrollment.as_ref(),
+            thumbprint.as_deref(),
+            interaction,
+        ) {
             return Err(QidError::NotFound {
                 resource: "aauth person token interaction owner".into(),
             });
@@ -1380,22 +1391,29 @@ impl CiamRepository for SqlRepository {
         }
         let enrollment =
             Self::load_person_token_enrollment(&mut tx, self.database_kind, &existing).await?;
+        let enrollment = enrollment.and_then(|(user_id, public_key, created, expires, revoked)| {
+            Self::agent_enrollment_from_row(
+                &RealmId::from(existing.realm_id.as_str()),
+                &existing.person_server_issuer,
+                existing.agent_id.clone(),
+                user_id,
+                &public_key,
+                created,
+                expires,
+                revoked,
+            )
+            .ok()
+        });
         let thumbprint = enrollment
             .as_ref()
-            .and_then(|(_, jwk, _, _, _)| serde_json::from_str::<serde_json::Value>(jwk).ok())
-            .and_then(|jwk| qid_core::aauth::jwk_thumbprint(&jwk));
+            .and_then(|enrollment| qid_core::aauth::jwk_thumbprint(&enrollment.public_key_jwk));
         let usable = crate::domain::person_token::enrollment_usable(
-            enrollment
-                .as_ref()
-                .map(|(user_id, _, created, expires, revoked)| {
-                    crate::domain::person_token::EnrollmentFacts {
-                        user_id,
-                        thumbprint: thumbprint.as_deref(),
-                        created_at: *created as u64,
-                        expires_at: *expires as u64,
-                        revoked_at: revoked.map(|value| value as u64),
-                    }
-                }),
+            enrollment.as_ref().and_then(|enrollment| {
+                crate::domain::person_token::EnrollmentFacts::servable(
+                    enrollment,
+                    thumbprint.as_deref(),
+                )
+            }),
             &existing,
             now,
         );

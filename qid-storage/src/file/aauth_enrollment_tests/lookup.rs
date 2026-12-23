@@ -159,6 +159,24 @@ async fn sqlite_unservable_stored_key_is_not_served_but_stays_revocable() {
             .is_none(),
         "unservable stored key must not authenticate"
     );
+    // A valid enrollment sharing the same key material is still served:
+    // current validity decides before the smallest `agent_id` does, so the
+    // unservable row cannot hide it.
+    let zoe = AgentEnrollment {
+        agent_id: "aauth:zoe@example.com".into(),
+        expires_at_epoch_seconds: 60,
+        ..enrollment()
+    };
+    repo.put_aauth_agent_enrollment(&zoe, &audit("seed-zoe", "put"))
+        .await
+        .unwrap();
+    assert_eq!(
+        repo.aauth_agent_enrollment_by_thumbprint(&realm, ISSUER, &thumbprint)
+            .await
+            .unwrap()
+            .map(|enrollment| enrollment.agent_id),
+        Some("aauth:zoe@example.com".to_string())
+    );
     assert!(
         repo.aauth_agent_enrollment(&realm, ISSUER, "aauth:alice@example.com")
             .await
@@ -183,5 +201,51 @@ async fn sqlite_unservable_stored_key_is_not_served_but_stays_revocable() {
             .unwrap()
             .and_then(|enrollment| enrollment.revoked_at_epoch_seconds),
         Some(15)
+    );
+}
+
+#[tokio::test]
+async fn sqlite_unservable_enrollment_cannot_back_an_interaction() {
+    // An earlier writer could store an enrollment whose revocation predates
+    // its creation while its key and thumbprint are fine. Current rules
+    // reject the record, so it must not create a person-token interaction -
+    // the same guarantee the file backend asserts for its stored rows.
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite:{}", dir.path().join("gate.db").display());
+    let repo = AnyRepository::connect(&url).await.unwrap();
+    seed(&repo).await;
+    let thumbprint = qid_core::aauth::jwk_thumbprint(&enrollment().public_key_jwk).unwrap();
+    let mut interaction = qid_core::aauth::PersonTokenInteraction {
+        id: "servable-i".into(),
+        code_hash: "servable-h".into(),
+        realm_id: "r".into(),
+        person_server_issuer: ISSUER.into(),
+        agent_id: "aauth:alice@example.com".into(),
+        agent_key_thumbprint: thumbprint,
+        user_id: "u".into(),
+        resource: "https://api.example.com".into(),
+        status: qid_core::aauth::PersonTokenInteractionStatus::Pending,
+        created_at: 1000,
+        expires_at: 1600,
+        decided_at: None,
+    };
+    repo.put_aauth_person_token_interaction(&interaction)
+        .await
+        .unwrap();
+    let mut conn = sqlx::AnyConnection::connect(&url).await.unwrap();
+    sqlx::query(
+        "UPDATE aauth_agent_enrollments SET revoked_at = 5 WHERE realm_id = 'r' AND person_server_issuer = $1 AND agent_id = 'aauth:alice@example.com'",
+    )
+    .bind(ISSUER)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    interaction.id = "unservable-i".into();
+    interaction.code_hash = "unservable-h".into();
+    assert!(
+        repo.put_aauth_person_token_interaction(&interaction)
+            .await
+            .is_err(),
+        "unservable stored enrollment must not back a new interaction"
     );
 }

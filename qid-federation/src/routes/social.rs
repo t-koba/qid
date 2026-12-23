@@ -439,5 +439,5 @@ fn broker_login_response(
 }
 
 #[cfg(test)]
-#[path = "social/tests.rs"]
+#[path = "social/tests/mod.rs"]
 mod tests;

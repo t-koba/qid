@@ -58,7 +58,7 @@ mod ciam;
 mod client;
 #[path = "sql_repository/connection/mod.rs"]
 mod connection;
-#[path = "sql_repository/credentials_grants_tokens.rs"]
+#[path = "sql_repository/credentials_grants_tokens/mod.rs"]
 mod credentials_grants_tokens;
 #[path = "sql_repository/governance_tenancy/mod.rs"]
 mod governance_tenancy;

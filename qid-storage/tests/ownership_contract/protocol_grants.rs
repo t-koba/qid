@@ -57,6 +57,14 @@ async fn device_authorization_grant_approval_requires_live_grant_in_both_backend
 }
 
 #[tokio::test]
+async fn missing_grant_consumption_is_not_a_replay_in_both_backends() {
+    let sql = support::sql_repo().await;
+    support::assert_missing_grant_consumption_is_not_found(&sql).await;
+    let file = support::file_repo("ownership-contract-grant-consumption").await;
+    support::assert_missing_grant_consumption_is_not_found(&file).await;
+}
+
+#[tokio::test]
 async fn backchannel_authentication_grant_create_only_holds_in_both_backends() {
     let sql = support::sql_repo().await;
     support::assert_backchannel_authentication_grant_create_only(&sql).await;

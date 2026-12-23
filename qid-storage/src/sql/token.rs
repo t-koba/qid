@@ -589,6 +589,16 @@ impl TokenRepository for SqlRepository {
         .execute(&self.pool)
         .await
         .map_err(storage_to_qid_error)?;
+        if result.rows_affected() == 0
+            && self
+                .get_device_authorization_grant(device_code_hash)
+                .await?
+                .is_none()
+        {
+            return Err(QidError::NotFound {
+                resource: crate::domain::resource::device_authorization_grant(device_code_hash),
+            });
+        }
         crate::ownership::ensure_upsert_applied(
             result.rows_affected(),
             crate::domain::conflict::device_grant_consumed,
@@ -708,6 +718,18 @@ impl TokenRepository for SqlRepository {
         .execute(&self.pool)
         .await
         .map_err(storage_to_qid_error)?;
+        if result.rows_affected() == 0
+            && self
+                .get_backchannel_authentication_grant(auth_req_id_hash)
+                .await?
+                .is_none()
+        {
+            return Err(QidError::NotFound {
+                resource: crate::domain::resource::backchannel_authentication_grant(
+                    auth_req_id_hash,
+                ),
+            });
+        }
         crate::ownership::ensure_upsert_applied(
             result.rows_affected(),
             crate::domain::conflict::backchannel_grant_consumed,

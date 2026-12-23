@@ -571,7 +571,7 @@ impl TokenRepository for FileRepository {
             .device_authorization_grants
             .get_mut(device_code_hash)
             .ok_or_else(|| QidError::NotFound {
-                resource: format!("device authorization grant {device_code_hash}"),
+                resource: crate::domain::resource::device_authorization_grant(device_code_hash),
             })?;
         if grant.consumed {
             return Err(QidError::Conflict {
@@ -654,7 +654,9 @@ impl TokenRepository for FileRepository {
             .backchannel_authentication_grants
             .get_mut(auth_req_id_hash)
             .ok_or_else(|| QidError::NotFound {
-                resource: format!("backchannel authentication grant {auth_req_id_hash}"),
+                resource: crate::domain::resource::backchannel_authentication_grant(
+                    auth_req_id_hash,
+                ),
             })?;
         if grant.consumed {
             return Err(QidError::Conflict {

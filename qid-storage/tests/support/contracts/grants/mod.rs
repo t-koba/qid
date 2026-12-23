@@ -4,12 +4,15 @@
 use qid_storage::prelude::*;
 
 mod backchannel;
+mod consumption;
 mod device;
 mod par;
 mod token_family;
 
 #[allow(unused_imports)]
 pub use backchannel::*;
+#[allow(unused_imports)]
+pub use consumption::*;
 #[allow(unused_imports)]
 pub use device::*;
 #[allow(unused_imports)]

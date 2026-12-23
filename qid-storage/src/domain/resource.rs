@@ -22,6 +22,14 @@ pub(crate) fn authorization_code(code_hash: &str) -> String {
     format!("authorization code {code_hash}")
 }
 
+pub(crate) fn device_authorization_grant(code_hash: &str) -> String {
+    format!("device authorization grant {code_hash}")
+}
+
+pub(crate) fn backchannel_authentication_grant(auth_req_id_hash: &str) -> String {
+    format!("backchannel authentication grant {auth_req_id_hash}")
+}
+
 pub(crate) fn delegated_tenant_admin(id: &str) -> String {
     format!("delegated tenant admin {id}")
 }

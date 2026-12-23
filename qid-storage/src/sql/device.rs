@@ -37,11 +37,13 @@ impl DeviceRepository for SqlRepository {
     }
 
     async fn get_user_devices(&self, user_id: &str) -> QidResult<Vec<Device>> {
-        let rows: Vec<DeviceRow> = sqlx::query_as("SELECT * FROM devices WHERE user_id = $1")
-            .bind(user_id)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(storage_to_qid_error)?;
+        let rows: Vec<DeviceRow> = sqlx::query_as(
+            "SELECT * FROM devices WHERE user_id = $1 ORDER BY registered_at ASC, id ASC",
+        )
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(storage_to_qid_error)?;
         Ok(rows.into_iter().map(Into::into).collect())
     }
 

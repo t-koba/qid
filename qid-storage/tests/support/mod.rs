@@ -16,7 +16,7 @@ mod sqlite_schema;
 #[allow(unused_imports)]
 pub use contracts::{
     admin_audit::*, ciam::*, clients::*, credentials::*, governance::*, grants::*, identity::*,
-    tenancy::*,
+    list_ordering::*, tenancy::*,
 };
 #[allow(unused_imports)]
 pub use qid_core::test_helpers::sample_cross_realm_client;

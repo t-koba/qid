@@ -32,7 +32,11 @@ impl PolicyRepository for FileRepository {
             .filter(|b| b.realm_id == realm_id.0)
             .cloned()
             .collect();
-        bundles.sort_by_key(|bundle| std::cmp::Reverse(bundle.version));
+        bundles.sort_by(|a, b| {
+            std::cmp::Reverse(a.version)
+                .cmp(&std::cmp::Reverse(b.version))
+                .then_with(|| a.id.cmp(&b.id))
+        });
         Ok(bundles)
     }
 

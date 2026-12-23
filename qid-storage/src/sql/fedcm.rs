@@ -30,7 +30,7 @@ impl FedCmRepository for SqlRepository {
         account_id: &str,
     ) -> QidResult<Vec<FedCmIdentity>> {
         let rows: Vec<FedCmIdentityRow> = sqlx::query_as(
-            "SELECT * FROM fedcm_identities WHERE realm_id = $1 AND account_id = $2",
+            "SELECT * FROM fedcm_identities WHERE realm_id = $1 AND account_id = $2 ORDER BY id ASC",
         )
         .bind(realm_id.as_str())
         .bind(account_id)

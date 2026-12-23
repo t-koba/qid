@@ -16,12 +16,14 @@ impl SsfRepository for FileRepository {
 
     async fn list_ssf_streams(&self, realm_id: &str) -> QidResult<Vec<SsfStreamRecord>> {
         let store = self.store.read().await;
-        Ok(store
+        let mut streams: Vec<_> = store
             .ssf_streams
             .values()
             .filter(|stream| stream.realm_id == realm_id)
             .cloned()
-            .collect())
+            .collect();
+        streams.sort_by(|a, b| a.stream_id.cmp(&b.stream_id));
+        Ok(streams)
     }
 
     async fn get_ssf_stream(

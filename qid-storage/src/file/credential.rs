@@ -13,7 +13,9 @@ impl CredentialRepository for FileRepository {
                 "ambiguous WebAuthn credential ID; repair externally".into()
             })?;
         }
-        Ok(credentials.get(user_id).cloned().unwrap_or_default())
+        let mut stored = credentials.get(user_id).cloned().unwrap_or_default();
+        stored.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
+        Ok(stored)
     }
 
     async fn store_webauthn_credential(&self, cred: &WebAuthnCredential) -> QidResult<()> {

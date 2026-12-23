@@ -98,6 +98,7 @@ pub struct SiemDeliveryRecord {
 #[async_trait]
 pub trait SsfRepository: Send + Sync + 'static {
     async fn upsert_ssf_stream(&self, stream: &SsfStreamRecord) -> QidResult<()>;
+    /// Every backend returns streams by stream ID ascending.
     async fn list_ssf_streams(&self, realm_id: &str) -> QidResult<Vec<SsfStreamRecord>>;
     async fn get_ssf_stream(
         &self,

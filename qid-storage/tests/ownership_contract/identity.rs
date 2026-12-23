@@ -424,3 +424,11 @@ async fn audit_chain_integrity_holds_in_both_backends() {
     let file = support::file_repo("ownership-contract-audit-chain").await;
     support::assert_audit_chain_integrity(&file).await;
 }
+
+#[tokio::test]
+async fn backend_list_ordering_holds_in_both_backends() {
+    let sql = support::sql_repo().await;
+    support::assert_backend_list_ordering(&sql).await;
+    let file = support::file_repo("ownership-contract-list-ordering").await;
+    support::assert_backend_list_ordering(&file).await;
+}

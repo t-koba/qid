@@ -10,4 +10,5 @@ pub mod credentials;
 pub mod governance;
 pub mod grants;
 pub mod identity;
+pub mod list_ordering;
 pub mod tenancy;

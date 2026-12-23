@@ -48,10 +48,11 @@ impl RealmRepository for SqlRepository {
     }
 
     async fn list_realms(&self) -> QidResult<Vec<(String, String)>> {
-        let rows: Vec<(String, String)> = sqlx::query_as("SELECT id, issuer FROM realms")
-            .fetch_all(&self.pool)
-            .await
-            .map_err(storage_to_qid_error)?;
+        let rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT id, issuer FROM realms ORDER BY id ASC")
+                .fetch_all(&self.pool)
+                .await
+                .map_err(storage_to_qid_error)?;
         Ok(rows)
     }
 

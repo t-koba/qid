@@ -18,6 +18,7 @@ pub trait RealmRepository: Send + Sync + 'static {
     ) -> QidResult<()>;
     async fn get_realm_issuer(&self, id: &RealmId) -> QidResult<Option<String>>;
     async fn get_realm_tenant(&self, id: &RealmId) -> QidResult<Option<String>>;
+    /// Every backend returns realms by realm ID ascending.
     async fn list_realms(&self) -> QidResult<Vec<(String, String)>>;
     /// Idempotently remove realm-owned live state and user dependents; preserve
     /// audit/retention/delivery history and tenant/global records. ID reuse clears
@@ -200,6 +201,7 @@ pub trait TokenRepository: Send + Sync + 'static {
 
 #[async_trait]
 pub trait CredentialRepository: Send + Sync + 'static {
+    /// Every backend returns credentials by (created_at, id) ascending.
     async fn get_webauthn_credentials(&self, user_id: &str) -> QidResult<Vec<WebAuthnCredential>>;
     async fn store_webauthn_credential(&self, cred: &WebAuthnCredential) -> QidResult<()>;
     /// Atomically accept a verified assertion only while the exact credential

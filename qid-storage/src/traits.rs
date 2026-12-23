@@ -92,6 +92,7 @@ pub trait PolicyRepository: Send + Sync + 'static {
     /// Return the sole active bundle, `None` if absent, or `Conflict` if ambiguous; never mutate.
     async fn get_active_policy_bundle(&self, realm_id: &RealmId)
     -> QidResult<Option<PolicyBundle>>;
+    /// Every backend returns bundles by version descending, then ID ascending.
     async fn list_policy_bundles(&self, realm_id: &RealmId) -> QidResult<Vec<PolicyBundle>>;
     async fn delete_policy_bundle(&self, id: &str) -> QidResult<()>;
 }
@@ -130,6 +131,7 @@ pub trait AuditRepository: Send + Sync + 'static {
 pub trait DeviceRepository: Send + Sync + 'static {
     async fn register_device(&self, device: &Device) -> QidResult<()>;
     async fn get_device(&self, device_id: &str) -> QidResult<Option<Device>>;
+    /// Every backend returns devices by (registered_at, id) ascending.
     async fn get_user_devices(&self, user_id: &str) -> QidResult<Vec<Device>>;
     /// Set only a newer `last_seen_at` when ID, realm and user match atomically.
     /// Missing IDs and foreign owners are silent no-ops.
@@ -144,6 +146,7 @@ pub(crate) use scim::{AuxScimRow, scim_type_windows};
 #[async_trait]
 pub trait FedCmRepository: Send + Sync + 'static {
     async fn store_fedcm_identity(&self, identity: &FedCmIdentity) -> QidResult<()>;
+    /// Every backend returns identities by ID ascending.
     async fn get_fedcm_identities(
         &self,
         realm_id: &RealmId,

@@ -26,7 +26,7 @@ impl DeviceRepository for FileRepository {
             .filter(|d| d.user_id == user_id)
             .cloned()
             .collect();
-        devices.sort_by_key(|device| device.registered_at);
+        devices.sort_by(|a, b| (a.registered_at, &a.id).cmp(&(b.registered_at, &b.id)));
         Ok(devices)
     }
 

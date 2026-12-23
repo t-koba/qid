@@ -5,12 +5,13 @@ use super::*;
 #[async_trait]
 impl CredentialRepository for SqlRepository {
     async fn get_webauthn_credentials(&self, user_id: &str) -> QidResult<Vec<WebAuthnCredential>> {
-        let rows: Vec<WebAuthnCredentialRow> =
-            sqlx::query_as("SELECT * FROM credentials_webauthn WHERE user_id = $1")
-                .bind(user_id)
-                .fetch_all(&self.pool)
-                .await
-                .map_err(storage_to_qid_error)?;
+        let rows: Vec<WebAuthnCredentialRow> = sqlx::query_as(
+            "SELECT * FROM credentials_webauthn WHERE user_id = $1 ORDER BY created_at ASC, id ASC",
+        )
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(storage_to_qid_error)?;
         rows.into_iter()
             .map(TryInto::try_into)
             .collect::<Result<Vec<_>, _>>()

@@ -49,12 +49,13 @@ impl PolicyRepository for SqlRepository {
     }
 
     async fn list_policy_bundles(&self, realm_id: &RealmId) -> QidResult<Vec<PolicyBundle>> {
-        let rows: Vec<PolicyBundleRow> =
-            sqlx::query_as("SELECT * FROM policy_bundles WHERE realm_id = $1")
-                .bind(realm_id.as_str())
-                .fetch_all(&self.pool)
-                .await
-                .map_err(storage_to_qid_error)?;
+        let rows: Vec<PolicyBundleRow> = sqlx::query_as(
+            "SELECT * FROM policy_bundles WHERE realm_id = $1 ORDER BY version DESC, id ASC",
+        )
+        .bind(realm_id.as_str())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(storage_to_qid_error)?;
         Ok(rows.into_iter().map(Into::into).collect())
     }
 

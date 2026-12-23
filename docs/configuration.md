@@ -911,6 +911,29 @@ they cannot be configured as required. `returned` is `default` unless otherwise
 set to `always`, `never`, or `request`. `writeOnly` attributes must use `never`,
 which is their default. See the [SCIM API](http-api.md#scim) for wire behavior.
 
+### OAuth token lifetimes
+
+`realms[].protocols.oauth.tokens` sets one lifetime, in seconds, per issued
+artifact. Every field is optional and defaults independently when omitted:
+
+| Setting | Default | Artifact |
+| --- | ---: | --- |
+| `access_token_ttl_seconds` | 3600 | Access tokens |
+| `refresh_token_ttl_seconds` | 86400 | Refresh tokens |
+| `id_token_ttl_seconds` | 3600 | ID tokens |
+| `auth_code_ttl_seconds` | 300 | Authorization codes |
+| `par_request_ttl_seconds` | 300 | Pushed authorization requests |
+| `device_code_ttl_seconds` | 1800 | Device authorization codes |
+| `backchannel_authentication_ttl_seconds` | 600 | CIBA backchannel authentication requests |
+
+All seven must be positive, and each must stay representable as an `i64` epoch
+expiry; zero or an unrepresentable value is a load-time configuration error
+naming `protocols.oauth.tokens`. The refresh lifetime is persisted with each
+token family at issuance as its initial expiration: rotation never extends a
+family past it, and raising the configured value later does not extend grants
+already issued. `access_token_format` defaults to `jwt`; `opaque` selects
+opaque reference access tokens instead.
+
 ### OAuth 2.1 code redemption
 
 `realms[].protocols.oauth.oauth2_1_code_redemption_client_ids` defaults to an

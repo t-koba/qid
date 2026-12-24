@@ -562,3 +562,37 @@ async fn test_file_iga_repository_round_trip() {
     let repo = file_repo("test_iga").await;
     assert_iga_repository_round_trip(&repo).await;
 }
+
+#[tokio::test]
+async fn sql_iga_entitlement_with_malformed_conflicts_is_an_error_not_empty() {
+    let url = db_url();
+    let repo = SqlRepository::connect(&url)
+        .await
+        .expect("connect fixture database");
+    repo.migrate().await.expect("migrate fixture database");
+    repo.store_iga_entitlement(&sample_iga_entitlement("crm:malformed", "high"))
+        .await
+        .expect("store IGA entitlement failed");
+
+    let pool = sqlx::SqlitePool::connect(&url)
+        .await
+        .expect("connect fixture pool");
+    sqlx::query(
+        "UPDATE iga_entitlements SET conflicting_entitlements_json = 'not json' WHERE id = $1",
+    )
+    .bind("crm:malformed")
+    .execute(&pool)
+    .await
+    .expect("corrupt stored conflicting_entitlements_json");
+    pool.close().await;
+
+    let error = repo
+        .list_iga_entitlements("tenant-iga")
+        .await
+        .expect_err("malformed stored JSON must fail closed");
+    assert!(
+        matches!(error, qid_core::QidError::Storage { .. }),
+        "expected a storage error, got {error:?}"
+    );
+    repo.close().await;
+}

@@ -64,6 +64,25 @@ async fn push_cleanup_command_is_bounded_and_independent_of_audit() {
     stored["store"]["aauth_agent_enrollments"]["1:22:23:rhttps://ps.example.comaauth:alice@example.com"] = serde_json::json!({"realm_id":"r", "person_server_issuer":"https://ps.example.com", "agent_id":"aauth:alice@example.com", "user_id":"u", "public_key_jwk":{"kty":"OKP","crv":"Ed25519","x":"abc"}, "created_at_epoch_seconds":1, "expires_at_epoch_seconds":2, "revoked_at_epoch_seconds":null});
     stored["store"]["dcr_iat_uses"] =
         serde_json::json!({"fixture-fingerprint": {"expires_at": 1, "registrations": 1}});
+    stored["store"]["backchannel_authentication_grants"]["expired-ciba"] = serde_json::json!({
+        "auth_req_id_hash": "expired-ciba",
+        "client_id": "ciba-client",
+        "client_registration_id": null,
+        "realm_id": "r",
+        "login_hint": "u@example.com",
+        "binding_message": null,
+        "client_notification_token": "expired-notification-secret",
+        "scopes": ["openid"],
+        "resource": [],
+        "audience": [],
+        "user_id": "u",
+        "expires_at": 1,
+        "approved_at": null,
+        "consumed": false,
+        "last_poll_at": null,
+        "poll_interval_seconds": 5,
+        "created_at": 1
+    });
     std::fs::write(&store, serde_json::to_vec(&stored).unwrap()).unwrap();
     // Seed AAuth person-token consent state through the repository API so key
     // shapes stay canonical: one expired pending interaction approved into an
@@ -178,7 +197,8 @@ async fn push_cleanup_command_is_bounded_and_independent_of_audit() {
     .unwrap();
     let result = run(args).await.unwrap();
     assert_eq!(result["command"], "push_cleanup");
-    assert_eq!(result["deleted"], 6);
+    assert_eq!(result["deleted"], 7);
+    assert_eq!(result["ciba_grants_deleted"], 1);
     assert_eq!(result["selector_rows_cleared"], 0);
     assert_eq!(result["ciam_attestations_deleted"], 1);
     assert_eq!(result["aauth_agent_enrollments_deleted"], 1);
@@ -190,6 +210,12 @@ async fn push_cleanup_command_is_bounded_and_independent_of_audit() {
         .unwrap();
     assert!(
         repo.get_admin_elevation("expired-elevation")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        repo.get_backchannel_authentication_grant("expired-ciba")
             .await
             .unwrap()
             .is_none()

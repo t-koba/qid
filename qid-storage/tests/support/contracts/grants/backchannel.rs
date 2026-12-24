@@ -1,5 +1,5 @@
 use super::*;
-use qid_core::models::{BackchannelAuthenticationGrant, User};
+use qid_core::models::{BackchannelAuthenticationGrant, ClientNotificationToken, User};
 use qid_core::tenant::{RealmId, TenantId};
 use qid_core::test_helpers::sample_cross_realm_client;
 
@@ -57,6 +57,7 @@ where
         consumed: false,
         last_poll_at: None,
         poll_interval_seconds: 5,
+        client_notification_token: None,
         created_at: 1,
     };
     repo.store_backchannel_authentication_grant(&incumbent)
@@ -109,6 +110,7 @@ where
         consumed: false,
         last_poll_at: None,
         poll_interval_seconds: 5,
+        client_notification_token: None,
         created_at: 2,
     };
     let error = repo
@@ -193,6 +195,9 @@ where
         binding_message: None,
         scopes: vec!["openid".to_string()],
         user_id: Some("backchannel-approval-first".into()),
+        client_notification_token: Some(ClientNotificationToken::new(
+            "ciba-notification-secret".into(),
+        )),
         expires_at: 3000,
         approved_at: None,
         consumed: false,
@@ -203,13 +208,30 @@ where
     repo.store_backchannel_authentication_grant(&pending)
         .await
         .expect("store pending backchannel grant");
-    repo.approve_backchannel_authentication_grant(
-        &pending.auth_req_id_hash,
-        "backchannel-approval-first",
-        1200,
-    )
-    .await
-    .expect("first approval must succeed");
+    let notification_token = repo
+        .approve_backchannel_authentication_grant(
+            &pending.auth_req_id_hash,
+            "backchannel-approval-first",
+            1200,
+        )
+        .await
+        .expect("first approval must succeed");
+    assert_eq!(
+        notification_token,
+        Some(ClientNotificationToken::new(
+            "ciba-notification-secret".into()
+        ))
+    );
+    assert!(
+        !format!("{notification_token:?}").contains("ciba-notification-secret"),
+        "notification credentials must not appear in Debug output"
+    );
+    let stored = repo
+        .get_backchannel_authentication_grant(&pending.auth_req_id_hash)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.client_notification_token, None);
     let error = repo
         .approve_backchannel_authentication_grant(
             &pending.auth_req_id_hash,
@@ -298,5 +320,115 @@ where
     assert!(
         matches!(error, qid_core::error::QidError::NotFound { .. }),
         "unknown grant approval returned {error:?}"
+    );
+}
+
+/// Expired CIBA grants, including their notification credentials, are removed
+/// in bounded expiry order; live grants and credentials remain unchanged.
+pub async fn assert_backchannel_authentication_grant_expiry_cleanup<R>(repo: &R)
+where
+    R: ClientRepository + RealmRepository + TokenRepository,
+{
+    let realm = RealmId("realm-backchannel-cleanup-contract".to_string());
+    repo.create_realm(
+        &TenantId("tenant-backchannel-cleanup-contract".to_string()),
+        &realm,
+        "https://backchannel-cleanup-contract.example.com",
+        None,
+    )
+    .await
+    .expect("create backchannel cleanup realm failed");
+    repo.create_client(&sample_cross_realm_client(
+        "backchannel-cleanup-client",
+        "realm-backchannel-cleanup-contract",
+        "backchannel-cleanup-client",
+    ))
+    .await
+    .unwrap();
+    let grant = |hash: &str, expires_at| BackchannelAuthenticationGrant {
+        auth_req_id_hash: hash.into(),
+        client_id: "backchannel-cleanup-client".into(),
+        client_registration_id: Some("backchannel-cleanup-client".into()),
+        realm_id: "realm-backchannel-cleanup-contract".into(),
+        login_hint: "user@example.com".into(),
+        binding_message: None,
+        client_notification_token: Some(ClientNotificationToken::new(format!(
+            "notification-{hash}"
+        ))),
+        scopes: vec!["openid".into()],
+        resource: Vec::new(),
+        audience: Vec::new(),
+        user_id: None,
+        expires_at,
+        approved_at: None,
+        consumed: false,
+        last_poll_at: None,
+        poll_interval_seconds: 5,
+        created_at: 1,
+    };
+    let oldest = grant("backchannel-cleanup-old", 99);
+    let newer = grant("backchannel-cleanup-new", 100);
+    let live = grant("backchannel-cleanup-live", 101);
+    for row in [&oldest, &newer, &live] {
+        repo.store_backchannel_authentication_grant(row)
+            .await
+            .expect("store backchannel cleanup grant");
+    }
+    assert_eq!(
+        repo.cleanup_expired_backchannel_authentication_grants(100, 0)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        repo.cleanup_expired_backchannel_authentication_grants(100, 1)
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(
+        repo.get_backchannel_authentication_grant(&oldest.auth_req_id_hash)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        repo.get_backchannel_authentication_grant(&newer.auth_req_id_hash)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let live_stored = repo
+        .get_backchannel_authentication_grant(&live.auth_req_id_hash)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        live_stored.client_notification_token,
+        live.client_notification_token
+    );
+    assert_eq!(
+        repo.cleanup_expired_backchannel_authentication_grants(100, 1)
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(
+        repo.get_backchannel_authentication_grant(&newer.auth_req_id_hash)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        repo.cleanup_expired_backchannel_authentication_grants(101, 1)
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(
+        repo.get_backchannel_authentication_grant(&live.auth_req_id_hash)
+            .await
+            .unwrap()
+            .is_none()
     );
 }

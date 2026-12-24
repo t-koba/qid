@@ -127,6 +127,7 @@ where
             consumed: false,
             last_poll_at: None,
             poll_interval_seconds: 5,
+            client_notification_token: None,
             created_at: 100,
         }
     }

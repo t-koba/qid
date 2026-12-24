@@ -624,7 +624,7 @@ impl TokenRepository for SqlRepository {
         grant: &BackchannelAuthenticationGrant,
     ) -> QidResult<()> {
         let result = sqlx::query(
-            fenced_insert!(self, "INSERT INTO backchannel_authentication_grants (auth_req_id_hash, client_id, client_registration_id, realm_id, login_hint, binding_message, scopes, user_id, expires_at, approved_at, consumed, last_poll_at, poll_interval_seconds, created_at, resource, audience) SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16", "$3", "$4", "$2", ") ON CONFLICT (auth_req_id_hash) DO NOTHING"),
+            fenced_insert!(self, "INSERT INTO backchannel_authentication_grants (auth_req_id_hash, client_id, client_registration_id, realm_id, login_hint, binding_message, scopes, user_id, expires_at, approved_at, consumed, last_poll_at, poll_interval_seconds, created_at, resource, audience, client_notification_token) SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17", "$3", "$4", "$2", ") ON CONFLICT (auth_req_id_hash) DO NOTHING"),
         )
         .bind(&grant.auth_req_id_hash)
         .bind(&grant.client_id)
@@ -642,6 +642,7 @@ impl TokenRepository for SqlRepository {
         .bind(grant.created_at as i64)
         .bind(serde_json::to_string(&grant.resource).unwrap_or_default())
         .bind(serde_json::to_string(&grant.audience).unwrap_or_default())
+        .bind(grant.client_notification_token.as_ref().map(ClientNotificationToken::as_str))
         .execute(&self.pool)
         .await
         .map_err(storage_to_qid_error)?;
@@ -687,22 +688,31 @@ impl TokenRepository for SqlRepository {
         auth_req_id_hash: &str,
         user_id: &str,
         approved_at: u64,
-    ) -> QidResult<()> {
-        // `approved_at` is the approval instant, so it doubles as `now` for
-        // the expiry check. Only a pending, live grant is approved, so a
-        // later approver cannot replace the first one.
-        let result = sqlx::query(
-            "UPDATE backchannel_authentication_grants SET user_id = $1, approved_at = $2 WHERE auth_req_id_hash = $3 AND approved_at IS NULL AND consumed = 0 AND expires_at > $2",
+    ) -> QidResult<Option<ClientNotificationToken>> {
+        // Capture and clear the one-shot callback credential in the same
+        // transaction as approval; a later approver cannot obtain it.
+        let mut tx = self.pool.begin().await.map_err(storage_to_qid_error)?;
+        let notification_token: Option<Option<String>> = sqlx::query_scalar(
+            "UPDATE backchannel_authentication_grants SET user_id = $1, approved_at = $2 WHERE auth_req_id_hash = $3 AND approved_at IS NULL AND consumed = 0 AND expires_at > $2 RETURNING client_notification_token",
         )
         .bind(user_id)
         .bind(approved_at as i64)
         .bind(auth_req_id_hash)
-        .execute(&self.pool)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(storage_to_qid_error)?;
-        if result.rows_affected() == 1 {
-            return Ok(());
+        if let Some(notification_token) = notification_token {
+            sqlx::query(
+                "UPDATE backchannel_authentication_grants SET client_notification_token = NULL WHERE auth_req_id_hash = $1",
+            )
+            .bind(auth_req_id_hash)
+            .execute(&mut *tx)
+            .await
+            .map_err(storage_to_qid_error)?;
+            tx.commit().await.map_err(storage_to_qid_error)?;
+            return Ok(notification_token.map(ClientNotificationToken::new));
         }
+        tx.rollback().await.map_err(storage_to_qid_error)?;
         // The guarded update also affects no row when the grant is gone or
         // is no longer pending and live. Classify with the shared approval
         // rule so a missing grant stays NotFound.
@@ -741,7 +751,7 @@ impl TokenRepository for SqlRepository {
         auth_req_id_hash: &str,
     ) -> QidResult<()> {
         let result = sqlx::query(
-            "UPDATE backchannel_authentication_grants SET consumed = 1 WHERE auth_req_id_hash = $1 AND consumed = 0",
+            "UPDATE backchannel_authentication_grants SET consumed = 1, client_notification_token = NULL WHERE auth_req_id_hash = $1 AND consumed = 0",
         )
         .bind(auth_req_id_hash)
         .execute(&self.pool)
@@ -758,5 +768,25 @@ impl TokenRepository for SqlRepository {
             || crate::domain::resource::backchannel_authentication_grant(auth_req_id_hash),
             crate::domain::conflict::backchannel_grant_consumed,
         )
+    }
+
+    async fn cleanup_expired_backchannel_authentication_grants(
+        &self,
+        now: u64,
+        limit: u32,
+    ) -> QidResult<u64> {
+        if !crate::domain::validate_cleanup_bound(now, limit)? {
+            return Ok(0);
+        }
+        let deleted = sqlx::query(
+            "DELETE FROM backchannel_authentication_grants WHERE auth_req_id_hash IN (SELECT auth_req_id_hash FROM backchannel_authentication_grants WHERE expires_at <= $1 ORDER BY expires_at, auth_req_id_hash LIMIT $2)",
+        )
+        .bind(now as i64)
+        .bind(i64::from(limit))
+        .execute(&self.pool)
+        .await
+        .map_err(storage_to_qid_error)?
+        .rows_affected();
+        Ok(deleted)
     }
 }

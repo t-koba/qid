@@ -186,6 +186,7 @@ async fn concurrent_ciba_grant_consumption_detected() {
         consumed: false,
         last_poll_at: None,
         poll_interval_seconds: 5,
+        client_notification_token: None,
         created_at: now,
     };
     repo.store_backchannel_authentication_grant(&grant)

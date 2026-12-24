@@ -104,6 +104,13 @@ pub trait TokenRepository: Send + Sync + 'static {
         now: u64,
         limit: u32,
     ) -> QidResult<u64>;
+    /// Delete up to `limit` CIBA grants whose `expires_at` is at or before `now`.
+    /// The bound is shared with other maintenance cleanup (0 is a no-op).
+    async fn cleanup_expired_backchannel_authentication_grants(
+        &self,
+        now: u64,
+        limit: u32,
+    ) -> QidResult<u64>;
     async fn create_authorization_code(&self, code: &AuthorizationCode) -> QidResult<()>;
     /// Only for admitted metadata-document clients, which have no registration.
     async fn create_cimd_authorization_code(&self, code: &AuthorizationCode) -> QidResult<()>;
@@ -188,13 +195,14 @@ pub trait TokenRepository: Send + Sync + 'static {
     /// `approved_at` is refused with `Conflict` and left unchanged; an
     /// unknown `auth_req_id_hash` is `NotFound`. The check and write form
     /// one atomic transition, so a later approver cannot replace the first
-    /// one before the client redeems the grant.
+    /// one before the client redeems the grant. A stored Ping notification
+    /// token is returned to the winning approver and cleared from storage.
     async fn approve_backchannel_authentication_grant(
         &self,
         auth_req_id_hash: &str,
         user_id: &str,
         approved_at: u64,
-    ) -> QidResult<()>;
+    ) -> QidResult<Option<ClientNotificationToken>>;
     async fn record_backchannel_authentication_poll(
         &self,
         auth_req_id_hash: &str,

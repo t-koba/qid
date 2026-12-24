@@ -592,7 +592,7 @@ impl TokenRepository for FileRepository {
         auth_req_id_hash: &str,
         user_id: &str,
         approved_at: u64,
-    ) -> QidResult<()> {
+    ) -> QidResult<Option<ClientNotificationToken>> {
         let mut store = self.store.write().await;
         let grant = store
             .backchannel_authentication_grants
@@ -600,13 +600,15 @@ impl TokenRepository for FileRepository {
             .ok_or_else(|| QidError::NotFound {
                 resource: "backchannel authentication grant".to_string(),
             })?;
-        // One-shot transition under the write lock: a pending, live grant
-        // is approved by its first caller; later approvals change nothing.
+        // One-shot transition under the write lock: only the winning
+        // approver receives the Ping credential, which is removed from storage.
         crate::domain::validate_backchannel_grant_approval(grant, approved_at)?;
         grant.user_id = Some(user_id.to_string());
         grant.approved_at = Some(approved_at);
+        let notification_token = grant.client_notification_token.take();
         drop(store);
-        self.save().await
+        self.save().await?;
+        Ok(notification_token)
     }
 
     async fn record_backchannel_authentication_poll(
@@ -643,7 +645,67 @@ impl TokenRepository for FileRepository {
             crate::domain::conflict::backchannel_grant_consumed,
         )?;
         grant.consumed = true;
+        grant.client_notification_token = None;
         drop(store);
         self.save().await
+    }
+
+    async fn cleanup_expired_backchannel_authentication_grants(
+        &self,
+        now: u64,
+        limit: u32,
+    ) -> QidResult<u64> {
+        if !crate::domain::validate_cleanup_bound(now, limit)? {
+            return Ok(0);
+        }
+        let repo = self.clone();
+        tokio::spawn(async move {
+            let save_guard = repo.save_lock.lock().await;
+            let mut store = repo.store.write().await;
+            let mut oldest =
+                std::collections::BinaryHeap::<(u64, String)>::with_capacity(limit as usize);
+            for (id, grant) in &store.backchannel_authentication_grants {
+                if grant.expires_at <= now {
+                    let candidate = (grant.expires_at, id.clone());
+                    if oldest.len() < limit as usize {
+                        oldest.push(candidate);
+                    } else if oldest.peek().is_some_and(|last| candidate < *last) {
+                        oldest.pop();
+                        oldest.push(candidate);
+                    }
+                }
+            }
+            let mut expired = oldest.into_vec();
+            expired.sort_unstable();
+            let removed: Vec<_> = expired
+                .into_iter()
+                .filter_map(|(_, id)| {
+                    store
+                        .backchannel_authentication_grants
+                        .remove(&id)
+                        .map(|grant| (id, grant))
+                })
+                .collect();
+            let deleted = removed.len() as u64;
+            if deleted == 0 {
+                return Ok(0);
+            }
+            let written = async {
+                let content = encode_store_document(&store)?;
+                repo.write_store_content_locked(&save_guard, &content).await
+            }
+            .await;
+            if let Err(error) = written {
+                for (id, grant) in removed {
+                    store.backchannel_authentication_grants.insert(id, grant);
+                }
+                return Err(error);
+            }
+            Ok(deleted)
+        })
+        .await
+        .map_err(|_| QidError::Internal {
+            message: "CIBA grant cleanup task failed".into(),
+        })?
     }
 }

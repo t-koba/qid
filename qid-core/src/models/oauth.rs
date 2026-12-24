@@ -310,6 +310,29 @@ pub fn default_device_poll_interval_seconds() -> u64 {
     5
 }
 
+/// Bearer credential returned to a CIBA Ping client notification endpoint.
+/// The value is serialized only while its pending grant is live; Debug never
+/// reveals the credential.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct ClientNotificationToken(String);
+
+impl ClientNotificationToken {
+    pub fn new(value: String) -> Self {
+        Self(value)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for ClientNotificationToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ClientNotificationToken(<redacted>)")
+    }
+}
+
 /// An OpenID Connect CIBA backchannel authentication grant record.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackchannelAuthenticationGrant {
@@ -321,6 +344,8 @@ pub struct BackchannelAuthenticationGrant {
     pub realm_id: String,
     pub login_hint: String,
     pub binding_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_notification_token: Option<ClientNotificationToken>,
     pub scopes: Vec<String>,
     #[serde(default)]
     pub resource: Vec<String>,

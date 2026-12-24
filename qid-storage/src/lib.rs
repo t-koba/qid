@@ -251,6 +251,7 @@ delegate!(SessionRepository {
 
 delegate!(TokenRepository {
     cleanup_expired_verified_claims_selectors(&self, now:u64, limit:u32) -> QidResult<u64>;
+    cleanup_expired_backchannel_authentication_grants(&self, now:u64, limit:u32) -> QidResult<u64>;
     create_authorization_code(&self, code: &qid_core::models::AuthorizationCode) -> QidResult<()>;
     create_cimd_authorization_code(&self, code: &qid_core::models::AuthorizationCode) -> QidResult<()>;
     get_authorization_code(&self, code_hash: &str) -> QidResult<Option<qid_core::models::AuthorizationCode>>;
@@ -275,7 +276,7 @@ delegate!(TokenRepository {
     consume_device_authorization_grant(&self, device_code_hash: &str) -> QidResult<()>;
     store_backchannel_authentication_grant(&self, grant: &qid_core::models::BackchannelAuthenticationGrant) -> QidResult<()>;
     get_backchannel_authentication_grant(&self, auth_req_id_hash: &str) -> QidResult<Option<qid_core::models::BackchannelAuthenticationGrant>>;
-    approve_backchannel_authentication_grant(&self, auth_req_id_hash: &str, user_id: &str, approved_at: u64) -> QidResult<()>;
+    approve_backchannel_authentication_grant(&self, auth_req_id_hash: &str, user_id: &str, approved_at: u64) -> QidResult<Option<qid_core::models::ClientNotificationToken>>;
     record_backchannel_authentication_poll(&self, auth_req_id_hash: &str, polled_at: u64, poll_interval_seconds: u64) -> QidResult<()>;
     consume_backchannel_authentication_grant(&self, auth_req_id_hash: &str) -> QidResult<()>;
 });

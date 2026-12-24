@@ -408,6 +408,7 @@ pub(in crate::sql) struct BackchannelAuthenticationGrantRow {
     consumed: i64,
     last_poll_at: Option<i64>,
     poll_interval_seconds: i64,
+    client_notification_token: Option<String>,
     created_at: i64,
 }
 
@@ -431,6 +432,9 @@ impl TryFrom<BackchannelAuthenticationGrantRow> for BackchannelAuthenticationGra
             consumed: row.consumed != 0,
             last_poll_at: row.last_poll_at.map(|polled_at| polled_at as u64),
             poll_interval_seconds: row.poll_interval_seconds as u64,
+            client_notification_token: row
+                .client_notification_token
+                .map(ClientNotificationToken::new),
             created_at: row.created_at as u64,
         })
     }

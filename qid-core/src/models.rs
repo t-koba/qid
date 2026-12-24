@@ -35,10 +35,10 @@ pub use iga::{
     IgaCertificationRecord, IgaEntitlementRecord, IgaFindingRecord, IgaJitPrivilegeGrantRecord,
 };
 pub use oauth::{
-    AccessToken, AuthorizationCode, BackchannelAuthenticationGrant, Device,
-    DeviceAuthorizationGrant, ParRequest, ServiceAccount, Session, TokenFamily, TokenFormat,
-    TotpCredential, VcCredentialStatusRecord, VerifiedClaimsSelector, WebAuthnCredential,
-    default_device_poll_interval_seconds,
+    AccessToken, AuthorizationCode, BackchannelAuthenticationGrant, ClientNotificationToken,
+    Device, DeviceAuthorizationGrant, ParRequest, ServiceAccount, Session, TokenFamily,
+    TokenFormat, TotpCredential, VcCredentialStatusRecord, VerifiedClaimsSelector,
+    WebAuthnCredential, default_device_poll_interval_seconds,
 };
 pub use oidc_continuation::{OIDC_CONTINUATION_CONTEXT_MAX_BYTES, OidcAuthorizationContinuation};
 pub use push::{

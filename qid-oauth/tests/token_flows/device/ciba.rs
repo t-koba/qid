@@ -153,6 +153,7 @@ async fn ciba_approval_context_returns_bound_target_without_approving() {
             consumed: false,
             last_poll_at: None,
             poll_interval_seconds: 5,
+            client_notification_token: None,
             created_at: util::now_seconds().saturating_sub(700),
         })
         .await

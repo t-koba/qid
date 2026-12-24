@@ -395,6 +395,7 @@ async fn reregistered_client_cannot_redeem_deleted_ciba_grant() {
         consumed: false,
         last_poll_at: None,
         poll_interval_seconds: 5,
+        client_notification_token: None,
         created_at: now,
     })
     .await
@@ -424,6 +425,7 @@ async fn reregistered_client_cannot_redeem_deleted_ciba_grant() {
         consumed: false,
         last_poll_at: None,
         poll_interval_seconds: 5,
+        client_notification_token: None,
         created_at: now,
     })
     .await

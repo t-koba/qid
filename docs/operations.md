@@ -551,9 +551,9 @@ never authoritative and must never be promoted as a backup.
 `qid-worker push-cleanup` is a one-shot, bounded cleanup operation. Configure an
 external scheduler to invoke it repeatedly with the current QID configuration;
 QID does not schedule the command. Each invocation deletes up to `--limit`
-expired records independently for push, OIDC authorization continuations, CIAM attestations,
-AAuth agent enrollments, AAuth person-token interactions and grants, admin
-elevations, and DCR initial access token usage (default `100`, range
+expired records independently for push, OIDC authorization continuations, CIBA
+grants, CIAM attestations, AAuth agent enrollments, AAuth person-token
+interactions and grants, admin elevations, and DCR initial access token usage (default `100`, range
 `1..=1000`). With file storage, the worker can open the store only when the
 server or another process does not hold its exclusive lock. The live file store
 therefore also reclaims up to 100 expired DCR counters inside each successful
@@ -566,6 +566,10 @@ expired token families (`refresh_expires_at`). It preserves the grant rows and
 reports `selector_rows_cleared` separately from `deleted`. Spending a code or
 revoking a family clears its selectors immediately. Issuance does not yet
 populate these fields.
+
+Expired CIBA grants are removed in their own bounded batch. This also deletes
+any unconsumed Ping notification credential; schedule cleanup so completed or
+abandoned grants do not retain callback secrets past their configured TTL.
 
 Pending push records remain available through the maximum quota-retention
 horizon: login rows are retained

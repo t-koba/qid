@@ -71,6 +71,10 @@ suffix. `https://rp.example.com` and `https://rp.example.com:443` match;
 HTTP, HTTPS and non-default ports are distinct. Callback endpoints may have paths
 and queries, but not userinfo, fragments, whitespace or control characters.
 Absent optional callback metadata causes neither authorization nor a request.
+CIBA Ping mode requires a registered `backchannel_client_notification_endpoint`
+and a `client_notification_token` on each initiation request; qid sends the
+notification credential as a bearer token and applies this policy again at
+send time. Poll mode does not use the callback endpoint.
 
 DCR create and update reject unauthorized callback metadata with HTTP 400
 `invalid_client_metadata`, even when the callback feature is disabled. Rejected

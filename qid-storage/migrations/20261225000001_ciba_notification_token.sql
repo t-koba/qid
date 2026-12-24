@@ -1,0 +1,1 @@
+ALTER TABLE backchannel_authentication_grants ADD COLUMN client_notification_token TEXT;

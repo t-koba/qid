@@ -33,7 +33,11 @@ failures return an error; if the commit outcome is ambiguous, any intents that
 did commit remain worker-owned rather than being reported as successful.
 Remote terminal failures are recorded in warning logs. Redirects are never
 followed, even to allowed origins; logout HTTP requests and CIBA requests retain
-their five- and ten-second timeouts.
+their five- and ten-second timeouts. CIBA Ping requires a registered notification
+endpoint and an RFC 6750 bearer-token `client_notification_token` no longer than
+1024 characters. qid keeps that secret only on the pending grant, returns and
+clears it on the first successful approval, and removes expired grants through
+scheduled `push-cleanup`.
 
 Use trusted HTTPS origins in normal deployments. Nothing infers trust from the
 issuer, redirect URIs, tokens, client authentication, localhost, another realm or

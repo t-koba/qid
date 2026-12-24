@@ -8,7 +8,7 @@ use qid_core::web::JsonObject;
 use qid_core::{
     config::CibaMode,
     error::{QidError, QidResult},
-    models::{BackchannelAuthenticationGrant, ClientType},
+    models::{BackchannelAuthenticationGrant, ClientNotificationToken, ClientType},
     state::SharedState,
     tenant::RealmId,
 };
@@ -24,10 +24,11 @@ use super::{
     issue_id_token, issue_token_pair, oauth_feature_enabled, verify_client_secret,
 };
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub struct BackchannelAuthenticationRequest {
     pub client_id: String,
     pub client_secret: Option<String>,
+    pub client_notification_token: Option<String>,
     pub scope: Option<String>,
     pub resource: Option<String>,
     pub login_hint: String,
@@ -124,6 +125,28 @@ async fn create_backchannel_authentication_grant<R: Repository>(
         });
     }
     verify_client_secret(&client, req.client_secret.as_deref())?;
+    let ping_mode = state
+        .config
+        .realms
+        .iter()
+        .find(|candidate| candidate.id == realm.id)
+        .is_some_and(|candidate| candidate.protocols.oauth.ciba.mode == CibaMode::Ping);
+    let client_notification_token = if ping_mode {
+        if client
+            .backchannel_client_notification_endpoint
+            .as_deref()
+            .is_none_or(|endpoint| endpoint.trim().is_empty())
+        {
+            return Err(QidError::BadRequest {
+                message: "CIBA Ping requires a registered client notification endpoint".to_string(),
+            });
+        }
+        Some(parse_client_notification_token(
+            req.client_notification_token,
+        )?)
+    } else {
+        None
+    };
     let user = state
         .repo
         .get_user_by_email(&RealmId::from(realm.id.clone()), &req.login_hint)
@@ -156,6 +179,7 @@ async fn create_backchannel_authentication_grant<R: Repository>(
         realm_id: realm.id.clone(),
         login_hint: req.login_hint,
         binding_message: req.binding_message,
+        client_notification_token,
         scopes,
         resource,
         audience,
@@ -223,7 +247,7 @@ pub async fn backchannel_authentication_approve<R: Repository>(
     {
         return qid_http::error_response(error);
     }
-    super::error_response_or_return!(
+    let client_notification_token = super::error_response_or_return!(
         state
             .repo
             .approve_backchannel_authentication_grant(
@@ -239,6 +263,15 @@ pub async fn backchannel_authentication_approve<R: Repository>(
         .realms
         .iter()
         .find(|realm| realm.id == grant.realm_id);
+    if realm
+        .as_ref()
+        .is_some_and(|realm| realm.protocols.oauth.ciba.mode == CibaMode::Ping)
+        && client_notification_token.is_none()
+    {
+        tracing::warn!(realm_id = %grant.realm_id, client_id = %grant.client_id,
+            purpose = "ciba_notification", reason = "missing_notification_token",
+            "callback delivery skipped");
+    }
     if let Some(realm) = realm
         && realm.protocols.oauth.ciba.mode == CibaMode::Ping
         && let Ok(Some(client)) = state
@@ -246,6 +279,7 @@ pub async fn backchannel_authentication_approve<R: Repository>(
             .get_client_by_client_id(&RealmId::from(grant.realm_id.clone()), &grant.client_id)
             .await
         && let Some(endpoint) = client.backchannel_client_notification_endpoint
+        && let Some(notification_token) = client_notification_token.as_ref()
     {
         if client.realm_id != grant.realm_id {
             tracing::warn!(realm_id = %grant.realm_id, client_id = %grant.client_id,
@@ -253,6 +287,7 @@ pub async fn backchannel_authentication_approve<R: Repository>(
         } else {
             let policy = realm.client_callback_destinations.ciba_notification.clone();
             let auth_req_id = req.auth_req_id.clone();
+            let notification_token = notification_token.clone();
             let realm_id = grant.realm_id.clone();
             let client_id = grant.client_id.clone();
             tokio::spawn(async move {
@@ -278,6 +313,7 @@ pub async fn backchannel_authentication_approve<R: Repository>(
                 };
                 match client
                     .post(destination)
+                    .bearer_auth(notification_token.as_str())
                     .json(&payload)
                     .timeout(std::time::Duration::from_secs(10))
                     .send()
@@ -293,6 +329,33 @@ pub async fn backchannel_authentication_approve<R: Repository>(
         }
     }
     Json(BackchannelAuthenticationApprovalResponse { approved: true }).into_response()
+}
+
+fn parse_client_notification_token(value: Option<String>) -> QidResult<ClientNotificationToken> {
+    const MAX_TOKEN_LENGTH: usize = 1024;
+    let value = value.ok_or_else(|| QidError::BadRequest {
+        message: "client_notification_token is required for CIBA Ping".to_string(),
+    })?;
+    let bytes = value.as_bytes();
+    let payload_length = bytes
+        .iter()
+        .position(|byte| *byte == b'=')
+        .unwrap_or(bytes.len());
+    let valid_payload = bytes[..payload_length].iter().all(|byte| {
+        byte.is_ascii_alphanumeric() || matches!(*byte, b'-' | b'.' | b'_' | b'~' | b'+' | b'/')
+    });
+    let valid_padding = bytes[payload_length..].iter().all(|byte| *byte == b'=');
+    if value.is_empty()
+        || value.len() > MAX_TOKEN_LENGTH
+        || payload_length == 0
+        || !valid_payload
+        || !valid_padding
+    {
+        return Err(QidError::BadRequest {
+            message: "client_notification_token must be an RFC 6750 bearer token of at most 1024 characters".to_string(),
+        });
+    }
+    Ok(ClientNotificationToken::new(value))
 }
 
 async fn authorize_ciba_browser_session<R: Repository>(

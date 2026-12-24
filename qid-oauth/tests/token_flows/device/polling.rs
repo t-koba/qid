@@ -218,13 +218,21 @@ async fn check_ciba_ping_delivery(authorized: bool, redirect: bool) {
     let target_uri = format!("http://{}/target", target.local_addr().unwrap());
     let target_task = tokio::spawn(async move { axum::serve(target, target_app).await.unwrap() });
 
-    let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured = Arc::new(std::sync::Mutex::new(Vec::<(
+        serde_json::Value,
+        Option<String>,
+    )>::new()));
     let capture = captured.clone();
     let redirect_app = Router::new().route(
         "/ping",
         axum::routing::post(
-            move |axum::Json(payload): axum::Json<serde_json::Value>| async move {
-                capture.lock().unwrap().push(payload);
+            move |headers: axum::http::HeaderMap,
+                  axum::Json(payload): axum::Json<serde_json::Value>| async move {
+                let authorization = headers
+                    .get(axum::http::header::AUTHORIZATION)
+                    .and_then(|value| value.to_str().ok())
+                    .map(ToOwned::to_owned);
+                capture.lock().unwrap().push((payload, authorization));
                 (
                     if redirect {
                         StatusCode::TEMPORARY_REDIRECT
@@ -265,18 +273,55 @@ async fn check_ciba_ping_delivery(authorized: bool, redirect: bool) {
     }
     let (app, _, state) = setup_with_config(config).await;
     let mut client = ciba_client("ciba-client");
-    client.backchannel_client_notification_endpoint = Some(endpoint);
     state.repo.update_client(&client).await.unwrap();
     state
         .repo
         .create_user(&verified_user("ciba-ping-user", "ciba-ping@example.com"))
         .await
         .unwrap();
+    let notification_token = "notify-token_123";
+    assert!(
+        post_form(
+            app.clone(),
+            &state.paths.backchannel_authentication,
+            format!("client_id=ciba-client&client_secret=secret&login_hint=ciba-ping%40example.com&scope=openid&client_notification_token={notification_token}"),
+        )
+        .await
+        .status()
+        .is_client_error()
+    );
+    client.backchannel_client_notification_endpoint = Some(endpoint);
+    state.repo.update_client(&client).await.unwrap();
+    for invalid_form in [
+        "client_id=ciba-client&client_secret=secret&login_hint=ciba-ping%40example.com&scope=openid",
+        "client_id=ciba-client&client_secret=secret&login_hint=ciba-ping%40example.com&scope=openid&client_notification_token=bad%20token",
+    ] {
+        assert!(
+            post_form(
+                app.clone(),
+                &state.paths.backchannel_authentication,
+                invalid_form.to_string(),
+            )
+            .await
+            .status()
+            .is_client_error()
+        );
+    }
+    let too_long_token = "a".repeat(1025);
+    assert!(
+        post_form(
+            app.clone(),
+            &state.paths.backchannel_authentication,
+            format!("client_id=ciba-client&client_secret=secret&login_hint=ciba-ping%40example.com&scope=openid&client_notification_token={too_long_token}"),
+        )
+        .await
+        .status()
+        .is_client_error()
+    );
     let response = post_form(
         app.clone(),
         &state.paths.backchannel_authentication,
-        "client_id=ciba-client&client_secret=secret&login_hint=ciba-ping%40example.com&scope=openid"
-            .to_string(),
+        format!("client_id=ciba-client&client_secret=secret&login_hint=ciba-ping%40example.com&scope=openid&client_notification_token={notification_token}"),
     )
     .await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -312,6 +357,7 @@ async fn check_ciba_ping_delivery(authorized: bool, redirect: bool) {
         .unwrap()
         .unwrap();
     assert!(stored.approved_at.is_some());
+    assert_eq!(stored.client_notification_token, None);
     if authorized {
         // Require the actual POST before checking the redirect target.
         for _ in 0..100 {
@@ -321,7 +367,11 @@ async fn check_ciba_ping_delivery(authorized: bool, redirect: bool) {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         assert_eq!(captured.lock().unwrap().len(), 1);
-        assert_eq!(captured.lock().unwrap()[0]["auth_req_id"], auth_req_id);
+        assert_eq!(captured.lock().unwrap()[0].0["auth_req_id"], auth_req_id);
+        assert_eq!(
+            captured.lock().unwrap()[0].1.as_deref(),
+            Some("Bearer notify-token_123")
+        );
     }
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     assert_eq!(captured.lock().unwrap().len(), usize::from(authorized));

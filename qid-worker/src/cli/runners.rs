@@ -74,6 +74,9 @@ pub(crate) async fn run_push_cleanup(
     let selector_rows_cleared = repo
         .cleanup_expired_verified_claims_selectors(now, limit)
         .await?;
+    let ciba_grants_deleted = repo
+        .cleanup_expired_backchannel_authentication_grants(now, limit)
+        .await?;
     let dcr_iat_uses_deleted = repo.cleanup_expired_dcr_iat_uses(now, limit).await?;
     let aauth_person_token_records_deleted = repo
         .cleanup_expired_aauth_person_token_records(now, limit)
@@ -81,10 +84,11 @@ pub(crate) async fn run_push_cleanup(
     Ok(serde_json::json!({
         "command": "push_cleanup",
         "selector_rows_cleared":selector_rows_cleared,
+        "ciba_grants_deleted": ciba_grants_deleted,
         "ciam_attestations_deleted": ciam_attestations_deleted,
         "aauth_agent_enrollments_deleted": aauth_agent_enrollments_deleted,
         "aauth_person_token_records_deleted": aauth_person_token_records_deleted,
-        "deleted": ciam_attestations_deleted + aauth_agent_enrollments_deleted + aauth_person_token_records_deleted + push_deleted + oidc_continuations_deleted + admin_elevations_deleted + dcr_iat_uses_deleted,
+        "deleted": ciam_attestations_deleted + aauth_agent_enrollments_deleted + aauth_person_token_records_deleted + push_deleted + oidc_continuations_deleted + admin_elevations_deleted + dcr_iat_uses_deleted + ciba_grants_deleted,
         "push_deleted": push_deleted,
         "oidc_continuations_deleted": oidc_continuations_deleted,
         "admin_elevations_deleted": admin_elevations_deleted,

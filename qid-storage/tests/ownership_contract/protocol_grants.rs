@@ -81,6 +81,14 @@ async fn backchannel_authentication_grant_approval_is_one_time_and_live_holds_in
 }
 
 #[tokio::test]
+async fn expired_backchannel_authentication_grants_are_cleaned_in_both_backends() {
+    let sql = support::sql_repo().await;
+    support::assert_backchannel_authentication_grant_expiry_cleanup(&sql).await;
+    let file = support::file_repo("ownership-contract-backchannel-cleanup").await;
+    support::assert_backchannel_authentication_grant_expiry_cleanup(&file).await;
+}
+
+#[tokio::test]
 async fn totp_step_claim_is_user_bound_in_both_backends() {
     let sql = support::sql_repo().await;
     support::assert_totp_step_owner_bound(&sql).await;

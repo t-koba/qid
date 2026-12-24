@@ -96,6 +96,7 @@ async fn test_backchannel_authentication_grant_crud() {
         consumed: false,
         last_poll_at: None,
         poll_interval_seconds: 5,
+        client_notification_token: None,
         created_at: 1000,
     };
     repo.store_backchannel_authentication_grant(&grant)

@@ -3,6 +3,52 @@ use qid_core::{
     models::*,
 };
 
+struct StoredStrings(Vec<String>);
+
+impl TryFrom<String> for StoredStrings {
+    type Error = serde_json::Error;
+
+    fn try_from(json: String) -> Result<Self, Self::Error> {
+        serde_json::from_str(&json).map(Self)
+    }
+}
+
+struct StoredOptStrings(Vec<String>);
+
+impl TryFrom<Option<String>> for StoredOptStrings {
+    type Error = serde_json::Error;
+
+    fn try_from(json: Option<String>) -> Result<Self, Self::Error> {
+        match json {
+            Some(json) => serde_json::from_str(&json).map(Self),
+            None => Ok(Self(Vec::new())),
+        }
+    }
+}
+
+struct StoredJson(serde_json::Value);
+
+impl TryFrom<String> for StoredJson {
+    type Error = serde_json::Error;
+
+    fn try_from(json: String) -> Result<Self, Self::Error> {
+        serde_json::from_str(&json).map(Self)
+    }
+}
+
+struct StoredOptJson(Option<serde_json::Value>);
+
+impl TryFrom<Option<String>> for StoredOptJson {
+    type Error = serde_json::Error;
+
+    fn try_from(json: Option<String>) -> Result<Self, Self::Error> {
+        match json {
+            Some(json) => serde_json::from_str(&json).map(Some).map(Self),
+            None => Ok(Self(None)),
+        }
+    }
+}
+
 #[derive(sqlx::FromRow)]
 pub(in crate::sql) struct UserRow {
     id: String,
@@ -38,15 +84,21 @@ pub(in crate::sql) struct ClientRow {
     client_type: String,
     token_endpoint_auth_method: Option<String>,
     client_secret_hash: Option<String>,
-    mtls_certificate_thumbprints: Option<String>,
-    jwks: String,
-    redirect_uris: String,
-    grant_types: String,
+    #[sqlx(try_from = "Option<String>")]
+    mtls_certificate_thumbprints: StoredOptStrings,
+    #[sqlx(try_from = "String")]
+    jwks: StoredJson,
+    #[sqlx(try_from = "String")]
+    redirect_uris: StoredStrings,
+    #[sqlx(try_from = "String")]
+    grant_types: StoredStrings,
     client_name: Option<String>,
     client_uri: Option<String>,
     logo_uri: Option<String>,
-    contacts: Option<String>,
-    post_logout_redirect_uris: Option<String>,
+    #[sqlx(try_from = "Option<String>")]
+    contacts: StoredOptStrings,
+    #[sqlx(try_from = "Option<String>")]
+    post_logout_redirect_uris: StoredOptStrings,
     default_max_age: Option<i64>,
     require_auth_time: i64,
     sector_identifier_uri: Option<String>,
@@ -75,16 +127,15 @@ impl From<ClientRow> for Client {
                 _ => qid_core::models::default_token_endpoint_auth_method(),
             }),
             client_secret_hash: row.client_secret_hash,
-            mtls_certificate_thumbprints: json_string_vec(row.mtls_certificate_thumbprints),
-            jwks: serde_json::from_str(&row.jwks)
-                .unwrap_or_else(|_| qid_core::models::default_client_jwks()),
-            redirect_uris: serde_json::from_str(&row.redirect_uris).unwrap_or_default(),
-            grant_types: serde_json::from_str(&row.grant_types).unwrap_or_default(),
+            mtls_certificate_thumbprints: row.mtls_certificate_thumbprints.0,
+            jwks: row.jwks.0,
+            redirect_uris: row.redirect_uris.0,
+            grant_types: row.grant_types.0,
             client_name: row.client_name,
             client_uri: row.client_uri,
             logo_uri: row.logo_uri,
-            contacts: json_string_vec(row.contacts),
-            post_logout_redirect_uris: json_string_vec(row.post_logout_redirect_uris),
+            contacts: row.contacts.0,
+            post_logout_redirect_uris: row.post_logout_redirect_uris.0,
             default_max_age: row.default_max_age.map(|v| v as u64),
             require_auth_time: row.require_auth_time != 0,
             sector_identifier_uri: row.sector_identifier_uri,
@@ -104,12 +155,14 @@ pub(in crate::sql) struct SessionRow {
     user_id: String,
     auth_time: i64,
     acr: Option<String>,
-    amr: String,
+    #[sqlx(try_from = "String")]
+    amr: StoredStrings,
     idle_expires_at: i64,
     absolute_expires_at: i64,
     revoked: i64,
     created_at: i64,
-    cnf: Option<String>,
+    #[sqlx(try_from = "Option<String>")]
+    cnf: StoredOptJson,
 }
 
 impl From<SessionRow> for Session {
@@ -120,12 +173,12 @@ impl From<SessionRow> for Session {
             user_id: row.user_id,
             auth_time: row.auth_time as u64,
             acr: row.acr,
-            amr: serde_json::from_str(&row.amr).unwrap_or_default(),
+            amr: row.amr.0,
             idle_expires_at: row.idle_expires_at as u64,
             absolute_expires_at: row.absolute_expires_at as u64,
             revoked: row.revoked != 0,
             created_at: row.created_at as u64,
-            cnf: row.cnf.and_then(|v| serde_json::from_str(&v).ok()),
+            cnf: row.cnf.0,
         }
     }
 }
@@ -144,12 +197,16 @@ pub(in crate::sql) struct AuthCodeRow {
     nonce: Option<String>,
     auth_time: Option<i64>,
     acr: Option<String>,
-    amr: Option<String>,
+    #[sqlx(try_from = "Option<String>")]
+    amr: StoredOptStrings,
     code_challenge: Option<String>,
     code_challenge_method: Option<String>,
-    scopes: String,
-    resource: Option<String>,
-    authorization_details: Option<String>,
+    #[sqlx(try_from = "String")]
+    scopes: StoredStrings,
+    #[sqlx(try_from = "Option<String>")]
+    resource: StoredOptStrings,
+    #[sqlx(try_from = "Option<String>")]
+    authorization_details: StoredOptJson,
     expires_at: i64,
     used: i64,
     created_at: i64,
@@ -173,14 +230,12 @@ impl TryFrom<AuthCodeRow> for AuthorizationCode {
             nonce: row.nonce,
             auth_time: row.auth_time.map(|value| value as u64),
             acr: row.acr,
-            amr: json_string_vec(row.amr),
+            amr: row.amr.0,
             code_challenge: row.code_challenge,
             code_challenge_method: row.code_challenge_method,
-            scopes: serde_json::from_str(&row.scopes).unwrap_or_default(),
-            resource: json_string_vec(row.resource),
-            authorization_details: row
-                .authorization_details
-                .and_then(|value| serde_json::from_str(&value).ok()),
+            scopes: row.scopes.0,
+            resource: row.resource.0,
+            authorization_details: row.authorization_details.0,
             expires_at: row.expires_at as u64,
             used: row.used != 0,
             created_at: row.created_at as u64,
@@ -200,12 +255,6 @@ fn selector(value: Option<String>) -> QidResult<Option<VerifiedClaimsSelector>> 
         .transpose()
 }
 
-fn json_string_vec(value: Option<String>) -> Vec<String> {
-    value
-        .and_then(|value| serde_json::from_str(&value).ok())
-        .unwrap_or_default()
-}
-
 #[derive(sqlx::FromRow)]
 pub(in crate::sql) struct TokenFamilyRow {
     userinfo_verified_claims: Option<String>,
@@ -215,14 +264,20 @@ pub(in crate::sql) struct TokenFamilyRow {
     client_registration_id: Option<String>,
     realm_id: String,
     current_refresh_hash: String,
-    scopes: Option<String>,
+    #[sqlx(try_from = "Option<String>")]
+    scopes: StoredOptStrings,
     auth_time: Option<i64>,
     acr: Option<String>,
-    amr: Option<String>,
-    audience: Option<String>,
-    resource: Option<String>,
-    authorization_details: Option<String>,
-    sender_constraint: Option<String>,
+    #[sqlx(try_from = "Option<String>")]
+    amr: StoredOptStrings,
+    #[sqlx(try_from = "Option<String>")]
+    audience: StoredOptStrings,
+    #[sqlx(try_from = "Option<String>")]
+    resource: StoredOptStrings,
+    #[sqlx(try_from = "Option<String>")]
+    authorization_details: StoredOptJson,
+    #[sqlx(try_from = "Option<String>")]
+    sender_constraint: StoredOptJson,
     issued_at: i64,
     refresh_expires_at: Option<i64>,
     session_id: Option<String>,
@@ -241,18 +296,14 @@ impl TryFrom<TokenFamilyRow> for TokenFamily {
             client_registration_id: row.client_registration_id,
             realm_id: row.realm_id,
             current_refresh_hash: row.current_refresh_hash,
-            scopes: json_string_vec(row.scopes),
+            scopes: row.scopes.0,
             auth_time: row.auth_time.map(|value| value as u64),
             acr: row.acr,
-            amr: json_string_vec(row.amr),
-            audience: json_string_vec(row.audience),
-            resource: json_string_vec(row.resource),
-            authorization_details: row
-                .authorization_details
-                .and_then(|value| serde_json::from_str(&value).ok()),
-            sender_constraint: row
-                .sender_constraint
-                .and_then(|value| serde_json::from_str(&value).ok()),
+            amr: row.amr.0,
+            audience: row.audience.0,
+            resource: row.resource.0,
+            authorization_details: row.authorization_details.0,
+            sender_constraint: row.sender_constraint.0,
             issued_at: row.issued_at as u64,
             refresh_expires_at: row.refresh_expires_at.map(|value| value as u64),
             session_id: row.session_id,
@@ -270,16 +321,23 @@ pub(in crate::sql) struct AccessTokenRow {
     client_id: String,
     client_registration_id: Option<String>,
     realm_id: String,
-    scopes: String,
-    audience: Option<String>,
-    resource: Option<String>,
-    authorization_details: Option<String>,
-    cnf: Option<String>,
+    #[sqlx(try_from = "String")]
+    scopes: StoredStrings,
+    #[sqlx(try_from = "Option<String>")]
+    audience: StoredOptStrings,
+    #[sqlx(try_from = "Option<String>")]
+    resource: StoredOptStrings,
+    #[sqlx(try_from = "Option<String>")]
+    authorization_details: StoredOptJson,
+    #[sqlx(try_from = "Option<String>")]
+    cnf: StoredOptJson,
     auth_time: Option<i64>,
     acr: Option<String>,
-    amr: Option<String>,
+    #[sqlx(try_from = "Option<String>")]
+    amr: StoredOptStrings,
     nonce: Option<String>,
-    sender_constraint: Option<String>,
+    #[sqlx(try_from = "Option<String>")]
+    sender_constraint: StoredOptJson,
     pairwise_subject: Option<String>,
     token_format: Option<String>,
     expires_at: i64,
@@ -296,20 +354,16 @@ impl From<AccessTokenRow> for AccessToken {
             client_id: row.client_id,
             client_registration_id: row.client_registration_id,
             realm_id: row.realm_id,
-            scopes: serde_json::from_str(&row.scopes).unwrap_or_default(),
-            audience: json_string_vec(row.audience),
-            resource: json_string_vec(row.resource),
-            authorization_details: row
-                .authorization_details
-                .and_then(|value| serde_json::from_str(&value).ok()),
-            cnf: row.cnf.and_then(|value| serde_json::from_str(&value).ok()),
+            scopes: row.scopes.0,
+            audience: row.audience.0,
+            resource: row.resource.0,
+            authorization_details: row.authorization_details.0,
+            cnf: row.cnf.0,
             auth_time: row.auth_time.map(|value| value as u64),
             acr: row.acr,
-            amr: json_string_vec(row.amr),
+            amr: row.amr.0,
             nonce: row.nonce,
-            sender_constraint: row
-                .sender_constraint
-                .and_then(|value| serde_json::from_str(&value).ok()),
+            sender_constraint: row.sender_constraint.0,
             pairwise_subject: row.pairwise_subject,
             token_format: token_format_from_str(row.token_format.as_deref()),
             expires_at: row.expires_at as u64,
@@ -432,7 +486,8 @@ pub(in crate::sql) struct AdminRow {
     id: String,
     tenant_id: String,
     subject: String,
-    roles_json: String,
+    #[sqlx(try_from = "String")]
+    roles_json: StoredStrings,
     created_at: i64,
 }
 
@@ -442,7 +497,7 @@ impl From<AdminRow> for Admin {
             id: row.id,
             tenant_id: row.tenant_id,
             subject: row.subject,
-            roles: serde_json::from_str(&row.roles_json).unwrap_or_default(),
+            roles: row.roles_json.0,
             created_at: row.created_at as u64,
         }
     }
@@ -455,7 +510,8 @@ pub(in crate::sql) struct AdminElevationRow {
     admin_id: String,
     source_session_id: Option<String>,
     acr: Option<String>,
-    amr_json: String,
+    #[sqlx(try_from = "String")]
+    amr_json: StoredStrings,
     elevation_expires_at: i64,
     created_at: i64,
 }
@@ -468,7 +524,7 @@ impl From<AdminElevationRow> for AdminElevation {
             admin_id: row.admin_id,
             source_session_id: row.source_session_id,
             acr: row.acr,
-            amr: serde_json::from_str(&row.amr_json).unwrap_or_default(),
+            amr: row.amr_json.0,
             elevation_expires_at: row.elevation_expires_at as u64,
             created_at: row.created_at as u64,
         }

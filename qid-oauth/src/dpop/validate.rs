@@ -67,10 +67,9 @@ pub fn validate_dpop_proof_with_cache<T: RedisLikeTransport>(
             message: "DPoP proof nonce mismatch".to_string(),
         });
     }
-    let cache_key = CacheKey::new(
-        "dpop_jti",
-        format!("{}:{}:{}", expected_htm, expected_htu, claims.jti),
-    )?;
+    // `htu` matching ignores query and fragment, so replay state must not
+    // distinguish requests by those unbound URI components.
+    let cache_key = CacheKey::new("dpop_jti", claims.jti.clone())?;
     let recorded = cache.put_if_absent_with_exact_ttl(CachePut {
         key: cache_key,
         value: claims.iat.to_string().into_bytes(),

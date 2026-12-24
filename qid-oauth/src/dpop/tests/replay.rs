@@ -140,6 +140,44 @@ fn dpop_replay_detected_with_external_cache() {
 }
 
 #[test]
+fn external_cache_replay_rejects_reuse_across_query_variants() {
+    let signer = test_signer();
+    let now = qid_core::util::now_seconds();
+    let payload = serde_json::json!({
+        "jti": "query-variant-replay-proof",
+        "htm": "GET",
+        "htu": "https://id.example.com/resource",
+        "iat": now,
+    });
+    let proof = build_jwt(&dpop_header(), &payload);
+    let replay_expiry = Arc::new(RecordingReplayExpiry::default());
+    let mut cache = dpop_cache(replay_expiry);
+
+    let first = validate_dpop_proof_with_cache(
+        &mut cache,
+        &proof,
+        "GET",
+        "https://id.example.com/resource?client=one",
+        None,
+        &signer,
+    );
+    assert!(first.is_ok(), "first use should succeed");
+
+    let second = validate_dpop_proof_with_cache(
+        &mut cache,
+        &proof,
+        "GET",
+        "https://id.example.com/resource?client=two",
+        None,
+        &signer,
+    );
+    assert!(
+        second.is_err(),
+        "query is excluded from htu matching, but a proof must not be reused for another request"
+    );
+}
+
+#[test]
 fn dpop_nonce_concurrent_consumption_detected() {
     let now = qid_core::util::now_seconds();
     let state = DpopState::new();

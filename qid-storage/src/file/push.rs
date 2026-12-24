@@ -491,10 +491,13 @@ impl FileRepository {
             for (id, row) in &s.push.authenticators {
                 state::authenticator_record(row, id)?;
                 let r = row.authenticator();
-                if r.realm_id == a.realm_id
-                    && r.user_id == a.user_id
-                    && registration_issued(s, id, row)? >= start
-                {
+                if state::registration_counts_toward_quota(
+                    r,
+                    &a.realm_id,
+                    &a.user_id,
+                    registration_issued(s, id, row)?,
+                    start,
+                ) {
                     count += 1;
                 }
             }
@@ -553,10 +556,12 @@ impl FileRepository {
                 if row.id != *id {
                     return Err(state::corrupt());
                 }
-                if row.realm_id == expected.realm_id
-                    && row.user_id == expected.user_id
-                    && row.purpose == expected.purpose
-                {
+                if state::login_counts_toward_quota(
+                    row,
+                    &expected.realm_id,
+                    &expected.user_id,
+                    expected.purpose,
+                ) {
                     count += state::send_count(row, login_issued(s, id, row)?, start)?;
                 }
             }
@@ -610,17 +615,13 @@ impl FileRepository {
             if !state::current(a, &c) {
                 return Err(state::conflict());
             }
-            let purpose = state::login_purpose_str(c.purpose);
             let mut count = 0u128;
             for (id, row) in &s.push.logins {
                 state::validate_login_record(row)?;
                 if row.id != *id {
                     return Err(state::corrupt());
                 }
-                if row.realm_id == c.realm_id
-                    && row.user_id == c.user_id
-                    && state::login_purpose_str(row.purpose) == purpose
-                {
+                if state::login_counts_toward_quota(row, &c.realm_id, &c.user_id, c.purpose) {
                     count += u128::from(state::send_count(row, login_issued(s, id, row)?, start)?);
                 }
             }

@@ -352,6 +352,31 @@ pub(super) fn send_count(c: &PushLoginChallenge, issued: u64, start: u64) -> Qid
             .filter(|&&at| at >= start)
             .count() as u64)
 }
+/// Whether a login challenge counts toward this realm/user/purpose
+/// admission quota. The amount it contributes is `send_count`; the SQL
+/// backend's quota query expresses this membership in its WHERE clause.
+pub(super) fn login_counts_toward_quota(
+    row: &PushLoginChallenge,
+    realm_id: &str,
+    user_id: &str,
+    purpose: PushPurpose,
+) -> bool {
+    row.realm_id == realm_id && row.user_id == user_id && row.purpose == purpose
+}
+
+/// Whether a registration record counts toward this realm/user admission
+/// quota: issued inside the quota window. The SQL backend's guarded
+/// INSERT expresses the same membership in its COUNT subquery.
+pub(super) fn registration_counts_toward_quota(
+    authenticator: &PushAuthenticator,
+    realm_id: &str,
+    user_id: &str,
+    issued: u64,
+    start: u64,
+) -> bool {
+    authenticator.realm_id == realm_id && authenticator.user_id == user_id && issued >= start
+}
+
 /// Ignore mutable attempt state in the CAS, but never overwrite it.
 pub(super) fn resend(
     c: &mut PushLoginChallenge,

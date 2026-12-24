@@ -703,20 +703,16 @@ impl TokenRepository for SqlRepository {
         if result.rows_affected() == 1 {
             return Ok(());
         }
-        // The guarded update also affects no row when the grant is gone.
-        // Distinguish that case so a missing grant stays a NotFound.
-        let present = sqlx::query(
-            "SELECT 1 FROM backchannel_authentication_grants WHERE auth_req_id_hash = $1",
-        )
-        .bind(auth_req_id_hash)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(storage_to_qid_error)?;
-        if present.is_none() {
-            return Err(QidError::NotFound {
+        // The guarded update also affects no row when the grant is gone or
+        // is no longer pending and live. Classify with the shared approval
+        // rule so a missing grant stays NotFound.
+        let grant = self
+            .get_backchannel_authentication_grant(auth_req_id_hash)
+            .await?
+            .ok_or(QidError::NotFound {
                 resource: "backchannel authentication grant".to_string(),
-            });
-        }
+            })?;
+        crate::domain::validate_backchannel_grant_approval(&grant, approved_at)?;
         Err(QidError::Conflict {
             message: crate::domain::conflict::backchannel_grant_already_approved(),
         })

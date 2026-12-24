@@ -50,7 +50,7 @@ async fn scim_filter_backfill_resumes_and_preserves_source_rows() {
         .execute(&repo.pool)
         .await
         .unwrap();
-    sqlx::query(r#"UPDATE scim_users SET emails_json = CASE id WHEN 'u2' THEN '[{"value":""},{"value":42}]' ELSE '[' END WHERE id IN ('u2', 'u3')"#)
+    sqlx::query(r#"UPDATE scim_users SET emails_json = CASE id WHEN 'u2' THEN '[{"value":""},{"value":42}]' ELSE '[{"type":"work"}]' END WHERE id IN ('u2', 'u3')"#)
         .execute(&repo.pool).await.unwrap();
     let members = json!([{"value":"Maße Café\0"}, {"value":"MASSE CAFÉ\0"}]).to_string();
     sqlx::query("UPDATE scim_groups SET members_json = $1 WHERE id IN ('g001', 'g129')")

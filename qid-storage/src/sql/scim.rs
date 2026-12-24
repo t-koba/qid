@@ -132,10 +132,6 @@ impl ScimRepository for SqlRepository {
         Ok(row.map(Into::into))
     }
 
-    async fn list_scim_users(&self, realm_id: &RealmId) -> QidResult<Vec<ScimUser>> {
-        self.list_scim_users_page(realm_id, 0, usize::MAX).await
-    }
-
     async fn list_scim_users_page(
         &self,
         realm_id: &RealmId,
@@ -257,10 +253,6 @@ impl ScimRepository for SqlRepository {
         let mut tx = self.pool.begin().await.map_err(storage_to_qid_error)?;
         insert_scim_group(&mut tx, group).await?;
         tx.commit().await.map_err(storage_to_qid_error)
-    }
-
-    async fn list_scim_groups(&self, realm_id: &RealmId) -> QidResult<Vec<ScimGroup>> {
-        self.list_scim_groups_page(realm_id, 0, usize::MAX).await
     }
 
     async fn list_scim_groups_page(

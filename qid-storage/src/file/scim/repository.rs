@@ -96,10 +96,6 @@ impl ScimRepository for FileRepository {
         Ok(self.map_get(|store| store.scim_users.get(id)).await)
     }
 
-    async fn list_scim_users(&self, realm_id: &RealmId) -> QidResult<Vec<ScimUser>> {
-        self.list_scim_users_page(realm_id, 0, usize::MAX).await
-    }
-
     async fn list_scim_users_page(
         &self,
         realm_id: &RealmId,
@@ -234,10 +230,6 @@ impl ScimRepository for FileRepository {
 
     async fn create_scim_group(&self, group: &ScimGroup) -> QidResult<()> {
         self.insert_new(group, |store| &mut store.scim_groups).await
-    }
-
-    async fn list_scim_groups(&self, realm_id: &RealmId) -> QidResult<Vec<ScimGroup>> {
-        self.list_scim_groups_page(realm_id, 0, usize::MAX).await
     }
 
     async fn list_scim_groups_page(

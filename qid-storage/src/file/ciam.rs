@@ -591,18 +591,16 @@ impl CiamRepository for FileRepository {
                 FileFlushMode::Interval(_) => None,
             };
             let mut store = repo.store.write().await;
-            let token =
-                store
-                    .password_reset_tokens
-                    .get_mut(&id)
-                    .ok_or_else(|| QidError::NotFound {
-                        resource: crate::domain::resource::password_reset_token(Some(&id)),
-                    })?;
-            if token.consumed_at_epoch_seconds.is_some() {
-                return Err(QidError::Conflict {
-                    message: crate::domain::conflict::password_reset_consumed(),
-                });
-            }
+            let token = store.password_reset_tokens.get_mut(&id);
+            let consumed = token
+                .as_ref()
+                .is_some_and(|token| token.consumed_at_epoch_seconds.is_some());
+            let token = crate::ownership::ensure_consumable(
+                token,
+                consumed,
+                || crate::domain::resource::password_reset_token(Some(&id)),
+                crate::domain::conflict::password_reset_consumed,
+            )?;
             let previous = token.clone();
             token.consumed_at_epoch_seconds = Some(consumed_at);
             let result = repo.persist_reset_store(save_guard.as_ref(), &store).await;

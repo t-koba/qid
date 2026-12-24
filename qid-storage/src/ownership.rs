@@ -68,6 +68,31 @@ pub(super) fn user_email_conflict(email: &str, realm_id: &str) -> QidError {
     }
 }
 
+/// Refuse a one-shot consumption that found no record or an already
+/// consumed one, returning the record to consume when it is consumable.
+///
+/// Each backend observes presence and consumption its own way: the file
+/// backend hands over the stored record with its consumed flag, while SQL
+/// hands over `()` gated on its guarded update plus an existence probe and
+/// reads consumption from the row count. The outcome is the same in both:
+/// `NotFound` when absent, `Conflict` when consumed.
+pub(super) fn ensure_consumable<T>(
+    record: Option<T>,
+    consumed: bool,
+    resource: impl FnOnce() -> String,
+    conflict_message: impl FnOnce() -> String,
+) -> QidResult<T> {
+    match record {
+        None => Err(QidError::NotFound {
+            resource: resource(),
+        }),
+        Some(_) if consumed => Err(QidError::Conflict {
+            message: conflict_message(),
+        }),
+        Some(record) => Ok(record),
+    }
+}
+
 /// Refuse a write that changed no row because the record is gone.
 pub(super) fn ensure_row_present(
     rows_affected: u64,

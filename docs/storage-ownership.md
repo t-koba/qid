@@ -86,6 +86,10 @@ semantics through lock-protected checks or atomic statements:
 - `ensure_upsert_applied` - the SQL path translates a zero-row atomic write
   into `Conflict` when a duplicate identity, owner/identity predicate, or
   one-shot lifecycle predicate refused it.
+- `ensure_consumable` - both paths classify a one-shot consumption: absent
+  record `NotFound`, already consumed `Conflict`. The file path reads both
+  facts from the stored record; the SQL path derives them from the guarded
+  update's row count plus an existence probe.
 - `ensure_row_present` - the SQL path refuses a write that changed no row
   because the record is gone.
 - `user_email_conflict` - the refusal a user write earns when the realm

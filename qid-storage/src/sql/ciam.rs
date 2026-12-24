@@ -540,23 +540,21 @@ impl CiamRepository for SqlRepository {
         .execute(&self.pool)
         .await
         .map_err(storage_to_qid_error)?;
-        if result.rows_affected() == 0 {
+        let present = result.rows_affected() > 0 || {
             let exists: Option<String> =
                 sqlx::query_scalar("SELECT id FROM password_reset_tokens WHERE id = $1")
                     .bind(id)
                     .fetch_optional(&self.pool)
                     .await
                     .map_err(storage_to_qid_error)?;
-            if exists.is_none() {
-                return Err(QidError::NotFound {
-                    resource: crate::domain::resource::password_reset_token(Some(id)),
-                });
-            }
-            return Err(QidError::Conflict {
-                message: crate::domain::conflict::password_reset_consumed(),
-            });
-        }
-        Ok(())
+            exists.is_some()
+        };
+        crate::ownership::ensure_consumable(
+            present.then_some(()),
+            result.rows_affected() == 0,
+            || crate::domain::resource::password_reset_token(Some(id)),
+            crate::domain::conflict::password_reset_consumed,
+        )
     }
 
     async fn replace_password_with_reset_token(

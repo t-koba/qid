@@ -422,17 +422,14 @@ impl TokenRepository for FileRepository {
 
     async fn mark_par_request_used(&self, request_uri: &str) -> QidResult<()> {
         let mut store = self.store.write().await;
-        let req = store
-            .par_requests
-            .get_mut(request_uri)
-            .ok_or_else(|| QidError::NotFound {
-                resource: crate::domain::resource::par_request(request_uri),
-            })?;
-        if req.used {
-            return Err(QidError::Conflict {
-                message: crate::domain::conflict::par_request_consumed(),
-            });
-        }
+        let req = store.par_requests.get_mut(request_uri);
+        let consumed = req.as_ref().is_some_and(|req| req.used);
+        let req = crate::ownership::ensure_consumable(
+            req,
+            consumed,
+            || crate::domain::resource::par_request(request_uri),
+            crate::domain::conflict::par_request_consumed,
+        )?;
         req.used = true;
         drop(store);
         self.save().await
@@ -552,17 +549,14 @@ impl TokenRepository for FileRepository {
 
     async fn consume_device_authorization_grant(&self, device_code_hash: &str) -> QidResult<()> {
         let mut store = self.store.write().await;
-        let grant = store
-            .device_authorization_grants
-            .get_mut(device_code_hash)
-            .ok_or_else(|| QidError::NotFound {
-                resource: crate::domain::resource::device_authorization_grant(device_code_hash),
-            })?;
-        if grant.consumed {
-            return Err(QidError::Conflict {
-                message: crate::domain::conflict::device_grant_consumed(),
-            });
-        }
+        let grant = store.device_authorization_grants.get_mut(device_code_hash);
+        let consumed = grant.as_ref().is_some_and(|grant| grant.consumed);
+        let grant = crate::ownership::ensure_consumable(
+            grant,
+            consumed,
+            || crate::domain::resource::device_authorization_grant(device_code_hash),
+            crate::domain::conflict::device_grant_consumed,
+        )?;
         grant.consumed = true;
         drop(store);
         self.save().await
@@ -640,17 +634,14 @@ impl TokenRepository for FileRepository {
         let mut store = self.store.write().await;
         let grant = store
             .backchannel_authentication_grants
-            .get_mut(auth_req_id_hash)
-            .ok_or_else(|| QidError::NotFound {
-                resource: crate::domain::resource::backchannel_authentication_grant(
-                    auth_req_id_hash,
-                ),
-            })?;
-        if grant.consumed {
-            return Err(QidError::Conflict {
-                message: crate::domain::conflict::backchannel_grant_consumed(),
-            });
-        }
+            .get_mut(auth_req_id_hash);
+        let consumed = grant.as_ref().is_some_and(|grant| grant.consumed);
+        let grant = crate::ownership::ensure_consumable(
+            grant,
+            consumed,
+            || crate::domain::resource::backchannel_authentication_grant(auth_req_id_hash),
+            crate::domain::conflict::backchannel_grant_consumed,
+        )?;
         grant.consumed = true;
         drop(store);
         self.save().await

@@ -264,44 +264,20 @@ impl SqlRepository {
     }
 
     async fn migrate_sqlite(&self) -> Result<(), MigrateError> {
-        // Keep the same lock across the canonical run and any compatibility retry.
         let _guard = SQLITE_MIGRATE_LOCK.lock().await;
-        match MIGRATOR.run(&self.pool).await {
-            Err(MigrateError::VersionMismatch(version)) => {
-                match self.sqlite_crlf_retry_migrator(version).await {
-                    Some(migrator) => migrator.run(&self.pool).await,
-                    None => Err(MigrateError::VersionMismatch(version)),
-                }
-            }
-            result => result,
+        {
+            let mut conn = self.pool.acquire().await?;
+            conn.ensure_migrations_table(&MIGRATOR.table_name).await?;
+            let applied = conn.list_applied_migrations(&MIGRATOR.table_name).await?;
+            repair_crlf_checksums(
+                &mut conn,
+                &MIGRATOR.table_name,
+                &applied,
+                SqlDatabaseKind::Sqlite,
+            )
+            .await?;
         }
-    }
-
-    async fn sqlite_crlf_retry_migrator(&self, version: i64) -> Option<Migrator> {
-        let mut conn = self.pool.acquire().await.ok()?;
-        let applied = conn
-            .list_applied_migrations(&MIGRATOR.table_name)
-            .await
-            .ok()?;
-        let row = applied.iter().find(|row| row.version == version)?;
-        let source = MIGRATOR
-            .iter()
-            .find(|migration| migration.version == version)?;
-        // Only an exact legacy CRLF checksum qualifies for a single retry.
-        if !matches_crlf_checksum(source, &row.checksum) {
-            return None;
-        }
-
-        let mut migrator = Migrator {
-            migrations: MIGRATOR.migrations.clone(),
-            ignore_missing: MIGRATOR.ignore_missing,
-            locking: MIGRATOR.locking,
-            no_tx: MIGRATOR.no_tx,
-            table_name: MIGRATOR.table_name.clone(),
-            create_schemas: MIGRATOR.create_schemas.clone(),
-        };
-        apply_crlf_adjustment(&mut migrator, &applied);
-        Some(migrator)
+        MIGRATOR.run(&self.pool).await
     }
 
     async fn migrate_postgres(&self) -> Result<(), MigrateError> {
@@ -373,14 +349,22 @@ async fn run_migrations_locked(
     let mut migrator = unlocked_migrator();
     conn.ensure_migrations_table(&migrator.table_name).await?;
     let applied = conn.list_applied_migrations(&migrator.table_name).await?;
-    apply_crlf_adjustment(&mut migrator, &applied);
+    repair_crlf_checksums(conn, &migrator.table_name, &applied, database_kind).await?;
     if database_kind == SqlDatabaseKind::Postgres {
         adapt_postgres_migrations(&mut migrator);
     }
     migrator.run_direct(None, conn, false).await
 }
 
-fn apply_crlf_adjustment(migrator: &mut Migrator, applied: &[AppliedMigration]) {
+/// Rewrite applied checksums recorded over the CRLF form of a migration
+/// source to the canonical checksum, once. Only an exact CRLF-form match
+/// qualifies; any other divergence stays a `VersionMismatch`.
+async fn repair_crlf_checksums(
+    conn: &mut AnyConnection,
+    table_name: &str,
+    applied: &[AppliedMigration],
+    kind: SqlDatabaseKind,
+) -> Result<(), MigrateError> {
     for row in applied {
         if let Ok(index) = MIGRATOR
             .migrations
@@ -388,11 +372,23 @@ fn apply_crlf_adjustment(migrator: &mut Migrator, applied: &[AppliedMigration]) 
         {
             let source = &MIGRATOR.migrations[index];
             if source.checksum != row.checksum && matches_crlf_checksum(source, &row.checksum) {
-                // Only substitute an in-memory checksum for an already-applied version.
-                migrator.migrations.to_mut()[index].checksum = row.checksum.clone();
+                let statement = match kind {
+                    SqlDatabaseKind::Sqlite => {
+                        format!("UPDATE {table_name} SET checksum = ?1 WHERE version = ?2")
+                    }
+                    SqlDatabaseKind::Postgres => {
+                        format!("UPDATE {table_name} SET checksum = $1 WHERE version = $2")
+                    }
+                };
+                sqlx::query(AssertSqlSafe(statement).into_sql_str())
+                    .bind(source.checksum.as_ref())
+                    .bind(row.version)
+                    .execute(&mut *conn)
+                    .await?;
             }
         }
     }
+    Ok(())
 }
 
 fn matches_crlf_checksum(source: &Migration, applied: &[u8]) -> bool {
@@ -485,9 +481,7 @@ async fn migration_plan_for_pool(
         match applied.get(&version) {
             Some((description, checksum)) => {
                 item.checksum_hex = Some(qid_core::util::hex_encode_lower(checksum));
-                if checksum == migration.checksum.as_ref()
-                    || matches_crlf_checksum(migration, checksum)
-                {
+                if checksum == migration.checksum.as_ref() {
                     applied_items.push(item);
                 } else {
                     item.description = description.clone();
@@ -562,3 +556,6 @@ mod sqlite_path_tests;
 
 #[cfg(test)]
 mod read_only_pool_tests;
+
+#[cfg(test)]
+mod crlf_checksum_repair_tests;

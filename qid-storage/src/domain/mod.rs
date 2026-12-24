@@ -65,6 +65,42 @@ pub(crate) fn cmp_ciam_consent_grant_listing(
         .then_with(|| a.id.cmp(&b.id))
 }
 
+/// Whether an identity link belongs to a realm/user listing. The SQL
+/// backend expresses the same membership in its WHERE clause.
+pub(crate) fn ciam_identity_link_listed(
+    link: &CiamIdentityLink,
+    realm_id: &str,
+    user_id: &str,
+) -> bool {
+    link.realm_id == realm_id && link.user_id == user_id
+}
+
+/// Listing order for identity links: most recently linked first, then id.
+/// Mirrors the SQL backend's ORDER BY.
+pub(crate) fn cmp_ciam_identity_link_listing(
+    a: &CiamIdentityLink,
+    b: &CiamIdentityLink,
+) -> std::cmp::Ordering {
+    b.linked_at_epoch_seconds
+        .cmp(&a.linked_at_epoch_seconds)
+        .then_with(|| a.id.cmp(&b.id))
+}
+
+/// Whether a link resolves an external subject for authentication: only
+/// verified links, in this realm, for this provider and subject. The SQL
+/// backend expresses the same membership in its WHERE clause.
+pub(crate) fn ciam_identity_link_resolves(
+    link: &CiamIdentityLink,
+    realm_id: &str,
+    provider: &str,
+    external_subject: &str,
+) -> bool {
+    link.verified
+        && link.realm_id == realm_id
+        && link.provider == provider
+        && link.external_subject == external_subject
+}
+
 /// Audit actions recorded for the CIAM and aauth transitions below.
 pub(crate) const CIAM_ATTESTATION_PUT: &str = "ciam.attestation.put";
 pub(crate) const CIAM_ATTESTATION_REVOKE: &str = "ciam.attestation.revoke";

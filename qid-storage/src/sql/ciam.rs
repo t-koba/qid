@@ -412,6 +412,8 @@ impl CiamRepository for SqlRepository {
         realm_id: &RealmId,
         user_id: &str,
     ) -> QidResult<Vec<CiamIdentityLink>> {
+        // The WHERE/ORDER BY below express `domain::ciam_identity_link_listed`
+        // and `domain::cmp_ciam_identity_link_listing`; keep them in step.
         let rows: Vec<CiamIdentityLinkRow> = sqlx::query_as(
             "SELECT * FROM ciam_identity_links WHERE realm_id = $1 AND user_id = $2 ORDER BY linked_at_epoch_seconds DESC, id ASC",
         )
@@ -444,6 +446,7 @@ impl CiamRepository for SqlRepository {
         provider: &str,
         external_subject: &str,
     ) -> QidResult<Option<CiamIdentityLink>> {
+        // The WHERE clause expresses `domain::ciam_identity_link_resolves`.
         let row: Option<CiamIdentityLinkRow> = sqlx::query_as(
             "SELECT * FROM ciam_identity_links WHERE realm_id = $1 AND provider = $2 AND external_subject = $3 AND verified = 1",
         )

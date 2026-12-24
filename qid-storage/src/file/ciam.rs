@@ -498,14 +498,10 @@ impl CiamRepository for FileRepository {
         let mut links = store
             .ciam_identity_links
             .values()
-            .filter(|link| link.realm_id == realm_id.0 && link.user_id == user_id)
+            .filter(|link| crate::domain::ciam_identity_link_listed(link, &realm_id.0, user_id))
             .cloned()
             .collect::<Vec<_>>();
-        links.sort_by(|a, b| {
-            b.linked_at_epoch_seconds
-                .cmp(&a.linked_at_epoch_seconds)
-                .then_with(|| a.id.cmp(&b.id))
-        });
+        links.sort_by(crate::domain::cmp_ciam_identity_link_listing);
         Ok(links)
     }
 
@@ -530,10 +526,12 @@ impl CiamRepository for FileRepository {
     ) -> QidResult<Option<CiamIdentityLink>> {
         let store = self.store.read().await;
         let matches = store.ciam_identity_links.values().filter(|link| {
-            link.verified
-                && link.realm_id == realm_id.0
-                && link.provider == provider
-                && link.external_subject == external_subject
+            crate::domain::ciam_identity_link_resolves(
+                link,
+                &realm_id.0,
+                provider,
+                external_subject,
+            )
         });
         Ok(unique_match(matches, "ambiguous verified CIAM external subject")?.cloned())
     }

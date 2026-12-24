@@ -1,4 +1,5 @@
 use super::*;
+use crate::sql::row::StoredStrings;
 
 pub(super) fn scim_id_batch_statement(table: &'static str, id_count: usize) -> String {
     let mut statement = format!("SELECT * FROM {table} WHERE realm_id = $1 AND id IN (");
@@ -204,16 +205,6 @@ impl From<ScimDeviceRow> for ScimDeviceRecord {
             os_version: row.os_version,
             last_seen: row.last_seen.map(|value| value as u64),
         }
-    }
-}
-
-struct StoredStrings(Vec<String>);
-
-impl TryFrom<String> for StoredStrings {
-    type Error = serde_json::Error;
-
-    fn try_from(json: String) -> Result<Self, Self::Error> {
-        serde_json::from_str(&json).map(Self)
     }
 }
 

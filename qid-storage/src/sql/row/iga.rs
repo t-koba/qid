@@ -1,38 +1,6 @@
+use super::{StoredJson, StoredOptJson, StoredStrings};
 use qid_core::error::{QidError, QidResult};
 use qid_core::models::*;
-
-struct StoredStrings(Vec<String>);
-
-impl TryFrom<String> for StoredStrings {
-    type Error = serde_json::Error;
-
-    fn try_from(json: String) -> Result<Self, Self::Error> {
-        serde_json::from_str(&json).map(Self)
-    }
-}
-
-struct StoredJson(serde_json::Value);
-
-impl TryFrom<String> for StoredJson {
-    type Error = serde_json::Error;
-
-    fn try_from(json: String) -> Result<Self, Self::Error> {
-        serde_json::from_str(&json).map(Self)
-    }
-}
-
-struct StoredOptJson(Option<serde_json::Value>);
-
-impl TryFrom<Option<String>> for StoredOptJson {
-    type Error = serde_json::Error;
-
-    fn try_from(json: Option<String>) -> Result<Self, Self::Error> {
-        match json {
-            Some(json) => serde_json::from_str(&json).map(Some).map(Self),
-            None => Ok(Self(None)),
-        }
-    }
-}
 
 #[derive(sqlx::FromRow)]
 pub(in crate::sql) struct IgaEntitlementRow {

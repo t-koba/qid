@@ -1,24 +1,5 @@
+use super::{StoredJson, StoredStrings};
 use qid_core::models::*;
-
-struct StoredStrings(Vec<String>);
-
-impl TryFrom<String> for StoredStrings {
-    type Error = serde_json::Error;
-
-    fn try_from(json: String) -> Result<Self, Self::Error> {
-        serde_json::from_str(&json).map(Self)
-    }
-}
-
-struct StoredJson(serde_json::Value);
-
-impl TryFrom<String> for StoredJson {
-    type Error = serde_json::Error;
-
-    fn try_from(json: String) -> Result<Self, Self::Error> {
-        serde_json::from_str(&json).map(Self)
-    }
-}
 
 #[derive(sqlx::FromRow)]
 pub(in crate::sql) struct VcCredentialStatusRow {

@@ -1,3 +1,4 @@
+use super::StoredJson;
 use base64::Engine;
 use qid_core::models::*;
 
@@ -241,16 +242,6 @@ pub(in crate::sql) struct ScimUserRow {
     directory_provider_id: Option<String>,
     deprovisioned_at: Option<i64>,
     active: i64,
-}
-
-struct StoredJson(serde_json::Value);
-
-impl TryFrom<String> for StoredJson {
-    type Error = serde_json::Error;
-
-    fn try_from(json: String) -> Result<Self, Self::Error> {
-        serde_json::from_str(&json).map(Self)
-    }
 }
 
 struct StoredCustomAttributes(qid_core::models::ScimCustomAttributes);

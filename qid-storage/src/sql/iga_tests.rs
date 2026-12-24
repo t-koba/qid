@@ -112,12 +112,11 @@ async fn grant_batch_preserves_revoked_incumbent_and_rejects_malformed_evidence(
     assert!(repo.ensure_iga_access_grants(&candidates).await.is_err());
     // The corrupted incumbent cannot be listed (decoding fails closed), but
     // the rejected batch must not have deleted or overwritten its row.
-    let preserved: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM iga_access_grants WHERE id = ?")
-            .bind(&incumbent.id)
-            .fetch_one(&repo.pool)
-            .await
-            .unwrap();
+    let preserved: i64 = sqlx::query_scalar("SELECT count(*) FROM iga_access_grants WHERE id = ?")
+        .bind(&incumbent.id)
+        .fetch_one(&repo.pool)
+        .await
+        .unwrap();
     assert_eq!(preserved, 1);
     sqlx::query("UPDATE iga_access_grants SET approval_ids_json = ? WHERE id = ?")
         .bind(serde_json::to_string(&incumbent.approval_ids).unwrap())

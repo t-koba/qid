@@ -846,10 +846,8 @@ impl CiamRepository for FileRepository {
         .map(|_| ())
     }
 
-    // Admin-visible binding read: returns legacy rows failing current
-    // validation too (revocation resolves the bound user through this), like
-    // the SQL backend's row read. Authentication must use the thumbprint
-    // lookup, which excludes such rows.
+    // Admin-visible binding read; revocation resolves the bound user
+    // through this, like the SQL backend's row read.
     async fn aauth_agent_enrollment(
         &self,
         realm: &RealmId,
@@ -875,9 +873,8 @@ impl CiamRepository for FileRepository {
         issuer: &str,
         thumbprint: &str,
     ) -> QidResult<Option<AgentEnrollment>> {
-        // Auth-facing: legacy rows failing current `validate()` are never
-        // returned here even if indexed (the index itself already excludes
-        // them); they stay listable/revocable via the admin paths below.
+        // Auth-facing lookup through the thumbprint index; stored rows
+        // always pass current `validate()` (enforced on put and on load).
         let store = self.store.read().await;
         let key = super::aauth::thumbprint_key(&realm.0, issuer, thumbprint);
         Ok(store
@@ -888,14 +885,12 @@ impl CiamRepository for FileRepository {
                 enrollment.realm_id == realm.0
                     && enrollment.person_server_issuer == issuer
                     && store.aauth_enrollment_user_matches(enrollment)
-                    && enrollment.validate().is_ok()
             })
             .cloned())
     }
 
-    // Admin-visible listing: includes legacy rows failing current
-    // validation so operators can see and revoke them. Never use this for
-    // authentication; use the thumbprint lookup instead.
+    // Admin-visible listing. Never use this for authentication; use the
+    // thumbprint lookup instead.
     async fn list_aauth_agent_enrollments(
         &self,
         realm: &RealmId,

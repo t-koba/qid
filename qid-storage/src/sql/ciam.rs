@@ -886,8 +886,8 @@ impl CiamRepository for SqlRepository {
         issuer: &str,
         thumbprint: &str,
     ) -> QidResult<Option<AgentEnrollment>> {
-        // Ties on shared key material resolve to the smallest `agent_id`
-        // among the rows current rules accept, so file and SQL backends agree.
+        // Ties on shared key material resolve to the smallest `agent_id`,
+        // so file and SQL backends agree.
         let rows: Vec<(String, String, String, i64, i64, Option<i64>)> = sqlx::query_as(
             "SELECT a.user_id, a.agent_id, a.public_key_jwk, a.created_at, a.expires_at, a.revoked_at FROM aauth_agent_enrollments a JOIN users u ON u.id = a.user_id AND u.realm_id = a.realm_id WHERE a.realm_id = $1 AND a.person_server_issuer = $2 AND a.key_thumbprint = $3 ORDER BY a.agent_id ASC",
         )
@@ -897,24 +897,22 @@ impl CiamRepository for SqlRepository {
         .fetch_all(&self.pool)
         .await
         .map_err(storage_to_qid_error)?;
-        Ok(rows
-            .into_iter()
-            .filter_map(
-                |(user_id, agent_id, public_key, created, expires, revoked)| {
-                    Self::agent_enrollment_from_row(
-                        realm,
-                        issuer,
-                        agent_id,
-                        user_id,
-                        &public_key,
-                        created,
-                        expires,
-                        revoked,
-                    )
-                    .ok()
-                },
-            )
-            .find(|enrollment| enrollment.validate().is_ok()))
+        let Some((user_id, agent_id, public_key, created, expires, revoked)) =
+            rows.into_iter().next()
+        else {
+            return Ok(None);
+        };
+        let enrollment = Self::agent_enrollment_from_row(
+            realm,
+            issuer,
+            agent_id,
+            user_id,
+            &public_key,
+            created,
+            expires,
+            revoked,
+        )?;
+        Ok(Some(enrollment))
     }
 
     async fn list_aauth_agent_enrollments(
@@ -1703,9 +1701,10 @@ impl CiamRepository for SqlRepository {
 }
 
 impl SqlRepository {
-    /// Build the stored record. Current validity is the caller's decision:
-    /// auth-facing reads filter on [`AgentEnrollment::validate`], while admin
-    /// reads and revocation must keep working for rows older rules accepted.
+    /// Build the stored record, rejecting rows that fail current
+    /// `AgentEnrollment::validate` as corruption. Puts always validate, so
+    /// such a row can only come from an older writer; the file backend
+    /// refuses the whole store at load for the same row.
     #[allow(clippy::too_many_arguments)]
     fn agent_enrollment_from_row(
         realm: &RealmId,
@@ -1729,6 +1728,9 @@ impl SqlRepository {
             expires_at_epoch_seconds: expires.try_into().unwrap_or_default(),
             revoked_at_epoch_seconds: revoked.map(|value| value as u64),
         };
+        enrollment.validate().map_err(|_| QidError::Internal {
+            message: "invalid stored aauth enrollment".into(),
+        })?;
         Ok(enrollment)
     }
 

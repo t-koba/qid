@@ -216,7 +216,10 @@ including revocation state, and `list_aauth_agent_enrollments` returns one
 user's enrollments under an issuer in `agent_id` order; the caller decides
 usability via `is_usable_at`. `revoke_aauth_agent_enrollment` records
 `revoked_at` and returns true, keeps the earlier timestamp on repeat, and
-returns false for an unknown binding. Deleting the bound user or realm also
+returns false for an unknown binding. A stored enrollment that fails
+current validation is corruption, not a legacy row to preserve: the file
+backend refuses to open the store and SQL reads return an internal error,
+matching the person-token interactions and grants. Deleting the bound user or realm also
 removes its enrollments (file: same `remove_auth_state` path as attestations;
 SQL: `ON DELETE CASCADE` foreign keys, like `ciam_attestations`). Put and
 revoke (even for an unknown binding) commit together with a fresh audit event

@@ -133,10 +133,11 @@ async fn file_and_sqlite_aauth_enrollment_thumbprint_lookup() {
 }
 
 #[tokio::test]
-async fn sqlite_unservable_stored_key_is_not_served_but_stays_revocable() {
-    // A key an earlier release accepted, rejected by the current rules,
-    // must never authenticate - but it must also stay visible and
-    // revocable, so tightening the rules can never strand a credential.
+async fn sqlite_enrollment_failing_current_validation_is_error_not_preserved() {
+    // A stored key current validation rejects (a shape an earlier release
+    // accepted) is corruption, not a legacy row to preserve: reads and
+    // revocation return an internal error instead of serving, listing, or
+    // filtering around it, matching the file backend's load-time refusal.
     let dir = tempfile::tempdir().unwrap();
     let url = format!("sqlite:{}", dir.path().join("unservable.db").display());
     let repo = AnyRepository::connect(&url).await.unwrap();
@@ -155,34 +156,14 @@ async fn sqlite_unservable_stored_key_is_not_served_but_stays_revocable() {
     assert!(
         repo.aauth_agent_enrollment_by_thumbprint(&realm, ISSUER, &thumbprint)
             .await
-            .unwrap()
-            .is_none(),
-        "unservable stored key must not authenticate"
-    );
-    // A valid enrollment sharing the same key material is still served:
-    // current validity decides before the smallest `agent_id` does, so the
-    // unservable row cannot hide it.
-    let zoe = AgentEnrollment {
-        agent_id: "aauth:zoe@example.com".into(),
-        expires_at_epoch_seconds: 60,
-        ..enrollment()
-    };
-    repo.put_aauth_agent_enrollment(&zoe, &audit("seed-zoe", "put"))
-        .await
-        .unwrap();
-    assert_eq!(
-        repo.aauth_agent_enrollment_by_thumbprint(&realm, ISSUER, &thumbprint)
-            .await
-            .unwrap()
-            .map(|enrollment| enrollment.agent_id),
-        Some("aauth:zoe@example.com".to_string())
+            .is_err(),
+        "unservable stored key must fail closed, not resolve or be skipped"
     );
     assert!(
         repo.aauth_agent_enrollment(&realm, ISSUER, "aauth:alice@example.com")
             .await
-            .unwrap()
-            .is_some(),
-        "unservable stored key stays admin-visible"
+            .is_err(),
+        "admin read of an invalid stored enrollment must error"
     );
     assert!(
         repo.revoke_aauth_agent_enrollment(
@@ -193,14 +174,8 @@ async fn sqlite_unservable_stored_key_is_not_served_but_stays_revocable() {
             &audit("revoke-unservable", "revoke"),
         )
         .await
-        .unwrap()
-    );
-    assert_eq!(
-        repo.aauth_agent_enrollment(&realm, ISSUER, "aauth:alice@example.com")
-            .await
-            .unwrap()
-            .and_then(|enrollment| enrollment.revoked_at_epoch_seconds),
-        Some(15)
+        .is_err(),
+        "revocation of an invalid stored enrollment must error"
     );
 }
 

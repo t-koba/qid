@@ -54,12 +54,9 @@ pub(in crate::file) fn index_loaded_store(store: &mut Store) -> QidResult<bool> 
             .attestation_expiries
             .insert((a.expires_at_epoch_seconds, user.clone()));
     }
-    // Owner/key mismatches are structural corruption and fail closed.
-    // Rows failing current `validate()` are legacy enrollments written
-    // under older rules: they stay in `aauth_agent_enrollments` so a
-    // later flush preserves them, keep their expiry for cleanup, but
-    // are excluded from the auth-facing thumbprint index and reads
-    // (they remain listable/revocable via the admin paths).
+    // Owner/key mismatches and rows failing current `validate()` are
+    // structural corruption and fail closed; puts always validate, so an
+    // invalid stored enrollment can only come from an older writer.
     for (key, enrollment) in &store.aauth_agent_enrollments {
         if key
             != &aauth::enrollment_key(
@@ -68,6 +65,7 @@ pub(in crate::file) fn index_loaded_store(store: &mut Store) -> QidResult<bool> 
                 &enrollment.agent_id,
             )
             || !store.aauth_enrollment_user_matches(enrollment)
+            || enrollment.validate().is_err()
         {
             return Err(QidError::Internal {
                 message: "invalid stored aauth enrollment or owner".into(),

@@ -751,3 +751,35 @@ async fn test_file_saas_repository_round_trip() {
     let repo = file_repo("test_saas").await;
     assert_saas_repository_round_trip(&repo).await;
 }
+
+#[tokio::test]
+async fn sql_marketplace_connector_with_malformed_config_is_an_error_not_empty() {
+    let url = db_url();
+    let repo = SqlRepository::connect(&url)
+        .await
+        .expect("connect fixture database");
+    repo.migrate().await.expect("migrate fixture database");
+    repo.store_marketplace_connector(&sample_marketplace_connector())
+        .await
+        .expect("store marketplace connector failed");
+
+    let pool = sqlx::SqlitePool::connect(&url)
+        .await
+        .expect("connect fixture pool");
+    sqlx::query("UPDATE marketplace_connectors SET config_json = 'not json' WHERE id = $1")
+        .bind("connector-1")
+        .execute(&pool)
+        .await
+        .expect("corrupt stored config_json");
+    pool.close().await;
+
+    let error = repo
+        .list_marketplace_connectors("tenant-saas")
+        .await
+        .expect_err("malformed stored JSON must fail closed");
+    assert!(
+        matches!(error, qid_core::QidError::Storage { .. }),
+        "expected a storage error, got {error:?}"
+    );
+    repo.close().await;
+}

@@ -1,4 +1,36 @@
+use std::collections::BTreeMap;
+
 use qid_core::models::*;
+
+struct StoredStrings(Vec<String>);
+
+impl TryFrom<String> for StoredStrings {
+    type Error = serde_json::Error;
+
+    fn try_from(json: String) -> Result<Self, Self::Error> {
+        serde_json::from_str(&json).map(Self)
+    }
+}
+
+struct StoredJson(serde_json::Value);
+
+impl TryFrom<String> for StoredJson {
+    type Error = serde_json::Error;
+
+    fn try_from(json: String) -> Result<Self, Self::Error> {
+        serde_json::from_str(&json).map(Self)
+    }
+}
+
+struct StoredMap(BTreeMap<String, String>);
+
+impl TryFrom<String> for StoredMap {
+    type Error = serde_json::Error;
+
+    fn try_from(json: String) -> Result<Self, Self::Error> {
+        serde_json::from_str(&json).map(Self)
+    }
+}
 
 #[derive(sqlx::FromRow)]
 pub(in crate::sql) struct CustomDomainRow {
@@ -101,7 +133,8 @@ pub(in crate::sql) struct MarketplaceConnectorRow {
     tenant_id: String,
     provider: String,
     connector_type: String,
-    config_json: String,
+    #[sqlx(try_from = "String")]
+    config_json: StoredJson,
     enabled: i64,
 }
 
@@ -112,7 +145,7 @@ impl From<MarketplaceConnectorRow> for MarketplaceConnector {
             tenant_id: row.tenant_id,
             provider: row.provider,
             connector_type: marketplace_connector_type_from_str(&row.connector_type),
-            config_json: serde_json::from_str(&row.config_json).unwrap_or_default(),
+            config_json: row.config_json.0,
             enabled: row.enabled != 0,
         }
     }
@@ -126,7 +159,8 @@ pub(in crate::sql) struct UsageBillingEventRow {
     quantity: i64,
     occurred_at: i64,
     idempotency_key: String,
-    dimensions_json: String,
+    #[sqlx(try_from = "String")]
+    dimensions_json: StoredMap,
 }
 
 impl From<UsageBillingEventRow> for UsageBillingEvent {
@@ -138,7 +172,7 @@ impl From<UsageBillingEventRow> for UsageBillingEvent {
             quantity: row.quantity as u64,
             occurred_at: row.occurred_at as u64,
             idempotency_key: row.idempotency_key,
-            dimensions: serde_json::from_str(&row.dimensions_json).unwrap_or_default(),
+            dimensions: row.dimensions_json.0,
         }
     }
 }
@@ -149,7 +183,8 @@ pub(in crate::sql) struct ComplianceEvidencePackRow {
     tenant_id: String,
     period_start: i64,
     period_end: i64,
-    controls_json: String,
+    #[sqlx(try_from = "String")]
+    controls_json: StoredStrings,
     object_uri: String,
     sha256_hex: String,
     generated_at: i64,
@@ -162,7 +197,7 @@ impl From<ComplianceEvidencePackRow> for ComplianceEvidencePack {
             tenant_id: row.tenant_id,
             period_start: row.period_start as u64,
             period_end: row.period_end as u64,
-            controls: serde_json::from_str(&row.controls_json).unwrap_or_default(),
+            controls: row.controls_json.0,
             object_uri: row.object_uri,
             sha256_hex: row.sha256_hex,
             generated_at: row.generated_at as u64,
@@ -175,8 +210,10 @@ pub(in crate::sql) struct DelegatedTenantAdminRow {
     id: String,
     tenant_id: String,
     subject: String,
-    roles_json: String,
-    allowed_realm_ids_json: String,
+    #[sqlx(try_from = "String")]
+    roles_json: StoredStrings,
+    #[sqlx(try_from = "String")]
+    allowed_realm_ids_json: StoredStrings,
     granted_by: String,
     granted_at: i64,
     expires_at: Option<i64>,
@@ -189,9 +226,8 @@ impl From<DelegatedTenantAdminRow> for DelegatedTenantAdmin {
             id: row.id,
             tenant_id: row.tenant_id,
             subject: row.subject,
-            roles: serde_json::from_str(&row.roles_json).unwrap_or_default(),
-            allowed_realm_ids: serde_json::from_str(&row.allowed_realm_ids_json)
-                .unwrap_or_default(),
+            roles: row.roles_json.0,
+            allowed_realm_ids: row.allowed_realm_ids_json.0,
             granted_by: row.granted_by,
             granted_at: row.granted_at as u64,
             expires_at: row.expires_at.map(|value| value as u64),

@@ -40,47 +40,10 @@ fn take_aliases(object: &mut Map<String, Value>, name: &str, mut take: impl FnMu
     });
 }
 
-/// Fold legacy dotted keys into the canonical manager. Explicit nested values
-/// win; leave unrelated Enterprise and unrecognized nested data untouched.
-pub(crate) fn normalize_stored(enterprise: &mut Value) {
-    let Some(object) = enterprise.as_object_mut() else {
-        return;
-    };
-    let mut manager = Map::new();
-    let mut had_object = false;
-    let mut other = None;
-    take_aliases(object, MANAGER, |value| {
-        if let Value::Object(mut nested) = value {
-            had_object = true;
-            for (name, _) in FIELDS {
-                take_aliases(&mut nested, name, |value| {
-                    manager.entry(name.to_owned()).or_insert(value);
-                });
-            }
-            for (key, value) in nested {
-                manager.entry(key).or_insert(value);
-            }
-        } else if other.is_none() {
-            other = Some(value);
-        }
-    });
-    for (name, _) in FIELDS {
-        take_aliases(object, &format!("{MANAGER}.{name}"), |value| {
-            manager.entry(name.to_owned()).or_insert(value);
-        });
-    }
-    if had_object || !manager.is_empty() {
-        object.insert(MANAGER.to_owned(), Value::Object(manager));
-    } else if let Some(value) = other {
-        object.insert(MANAGER.to_owned(), value);
-    }
-}
-
 /// PUT replaces the supplied extension but cannot overwrite or erase stored
-/// displayName. When the extension is omitted, preserve it in canonical form.
+/// displayName. When the extension is omitted, preserve the stored value.
 pub(super) fn prepare_write(incoming: Option<Value>, stored: Option<Value>) -> QidResult<Value> {
     let mut stored = stored.unwrap_or_else(|| Value::Object(Map::new()));
-    normalize_stored(&mut stored);
     let Some(incoming) = incoming else {
         return Ok(stored);
     };

@@ -19,7 +19,7 @@ use qid_core::{
 
 use crate::{
     ENTERPRISE_USER_SCHEMA,
-    inbound::{custom::Projection, enterprise},
+    inbound::custom::Projection,
 };
 use qid_storage::ScimResourceCursor;
 
@@ -407,7 +407,6 @@ pub(crate) fn projected_enterprise_json(user: &ScimUser) -> serde_json::Value {
     if !enterprise.is_object() {
         enterprise = serde_json::json!({});
     }
-    enterprise::normalize_stored(&mut enterprise);
     if let Some(object) = enterprise.as_object_mut() {
         object.remove("deprovisioned_at");
         if let Some(deprovisioned_at) = user.deprovisioned_at {

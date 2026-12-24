@@ -83,7 +83,7 @@ async fn scim_enterprise_manager_post_and_put_validate_writable_fields_and_ignor
         vec![stored.clone()]
     );
 
-    stored.enterprise_json["manager.displayName"] = json!("Trusted");
+    stored.enterprise_json = json!({"manager": {"displayName": "Trusted"}});
     repo.update_scim_user(&stored).await.unwrap();
     let (tag, _) = ok_etag(&app, &uri).await;
     let put = ok(
@@ -111,7 +111,7 @@ async fn scim_enterprise_manager_post_and_put_validate_writable_fields_and_ignor
 }
 
 #[tokio::test]
-async fn scim_enterprise_manager_legacy_projection_and_patch_preserve_data_and_versions() {
+async fn scim_enterprise_manager_projection_and_patch_preserve_data_and_versions() {
     let (app, repo, path) = setup_with_store().await;
     let created = create_user(&app, r#"{"realm":"corp","userName":"legacy-report"}"#).await;
     let id = created["id"].as_str().unwrap();
@@ -120,8 +120,7 @@ async fn scim_enterprise_manager_legacy_projection_and_patch_preserve_data_and_v
     stored.deprovisioned_at = Some(1050);
     stored.enterprise_json = json!({
         "department": "Research", "deprovisioned_at": 9999,
-        "Manager": {"Value": "m1", "DisplayName": "Trusted", "externalId": "hr-1"},
-        "manager.value": "obsolete", "MANAGER.$REF": "/Users/m1", "manager.displayName": "obsolete"
+        "manager": {"value": "m1", "$ref": "/Users/m1", "displayName": "Trusted", "externalId": "hr-1"}
     });
     repo.update_scim_user(&stored).await.unwrap();
     let (tag, projected) =
@@ -140,8 +139,7 @@ async fn scim_enterprise_manager_legacy_projection_and_patch_preserve_data_and_v
     );
     assert_eq!(repo.get_scim_user(id).await.unwrap().unwrap(), stored);
 
-    // Legacy stored spellings project canonically and a normalizing no-op
-    // PATCH keeps both the resource and its version.
+    // A no-op PATCH keeps both the resource and its version.
     let qualified = ENTERPRISE_USER_SCHEMA.to_ascii_uppercase();
     let (same_tag, normalized) = custom_user_request(
         &app, Method::PATCH, &uri,

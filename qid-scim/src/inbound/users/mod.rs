@@ -430,7 +430,6 @@ pub(crate) async fn patch_user_record<R: Repository>(
     // PATCH preserves stored directory ownership; enterprise edits stay informational.
     let result = write_user(state, id, expected, realm, move |current, _| {
         let mut user = current.clone();
-        enterprise::normalize_stored(&mut user.enterprise_json);
         let trusted_deprovisioned_at = user.deprovisioned_at;
         let schemas = custom::configured(state, &user.realm_id);
         let mut written = BTreeSet::new();

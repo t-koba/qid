@@ -21,7 +21,7 @@ pub(crate) async fn redeem_code<R: Repository>(
     validate_code_identity(state, client, code, redirect_uri, &auth_code, cimd)?;
     let (realm, scopes) = authorize_client_admission(state, req, client, &auth_code, cimd)?;
     check_dpop_binding(state, cnf, &auth_code).await?;
-    verify_pkce(state, req, &auth_code).await?;
+    verify_pkce(state, req, client, &auth_code).await?;
     let audiences = resolve_audiences(realm, &auth_code, &scopes, cnf, cimd);
     consume_authorization_code(state, &auth_code).await?;
     let user = load_authorization_user(state, &auth_code).await?;
@@ -232,8 +232,21 @@ async fn check_dpop_binding<R: Repository>(
 async fn verify_pkce<R: Repository>(
     state: &SharedState<R>,
     req: &TokenRequest,
+    client: &Client,
     auth_code: &AuthorizationCode,
 ) -> QidResult<()> {
+    if auth_code.code_challenge.is_none() && client.client_type == ClientType::Public {
+        return Err(QidError::Unauthorized {
+            message: "invalid code".to_string(),
+        });
+    }
+    if auth_code.code_challenge.is_none()
+        && (auth_code.code_challenge_method.is_some() || req.code_verifier.is_some())
+    {
+        return Err(QidError::Unauthorized {
+            message: "invalid code_verifier".to_string(),
+        });
+    }
     if !verify_code_verifier(
         auth_code.code_challenge.as_deref(),
         auth_code.code_challenge_method.as_deref(),

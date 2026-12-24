@@ -35,9 +35,15 @@ fn rejects_verifiers_outside_the_rfc_abnf() {
 }
 
 #[test]
-fn rejects_challenges_outside_the_rfc_abnf() {
+fn rejects_invalid_s256_challenge_encodings() {
     assert!(!valid_code_challenge(Some("S256"), "short"));
+    assert!(!valid_code_challenge(Some("S256"), &"a".repeat(43)));
+    assert!(!valid_code_challenge(Some("S256"), &"a".repeat(44)));
     assert!(!valid_code_challenge(Some("S256"), &"a".repeat(129)));
+    assert!(!valid_code_challenge(
+        Some("S256"),
+        &format!("{}.", "a".repeat(42))
+    ));
     assert!(!valid_code_challenge(Some("S256"), "a+b/c=d"));
     assert!(!verify_code_verifier(Some("short"), Some("S256"), VERIFIER));
 }

@@ -75,12 +75,26 @@ pub(super) fn validate_authorize_request(
         return Err(unauthorized("grant type not allowed"));
     }
 
-    if let (Some(challenge), Some("S256")) = (
+    match (
         req.code_challenge.as_deref(),
         req.code_challenge_method.as_deref(),
-    ) && !valid_code_challenge(Some("S256"), challenge)
-    {
-        return Err(bad_request("invalid S256 PKCE challenge"));
+    ) {
+        (Some(challenge), Some("S256")) => {
+            if !valid_code_challenge(Some("S256"), challenge) {
+                return Err(bad_request("invalid S256 PKCE challenge"));
+            }
+        }
+        (Some(_), _) => {
+            return Err(bad_request(
+                "S256 PKCE is required when a challenge is supplied",
+            ));
+        }
+        (None, Some(_)) => {
+            return Err(bad_request(
+                "code_challenge is required with code_challenge_method",
+            ));
+        }
+        (None, None) => {}
     }
     if req.cimd {
         let scopes = req.explicit_scopes().unwrap_or_default();
@@ -101,10 +115,10 @@ pub(super) fn validate_authorize_request(
         // A stored collision cannot enter through PAR, JAR or a continuation.
         return Err(unauthorized("authorization request is not allowed"));
     }
-    if (oidc.authorization_code.pkce_required || req.cimd)
-        && (req.code_challenge.as_deref().unwrap_or("").is_empty()
-            || req.code_challenge_method.as_deref() != Some("S256"))
-    {
+    let pkce_required = oidc.authorization_code.pkce_required
+        || req.cimd
+        || client.client_type == qid_core::models::ClientType::Public;
+    if pkce_required && req.code_challenge.is_none() {
         return Err(bad_request("S256 PKCE is required"));
     }
     if let Some(details) = &req.authorization_details {

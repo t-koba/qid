@@ -177,7 +177,7 @@ async fn authorization_code_grant_observes_validated_owner_and_rejects_stale_wri
 }
 
 #[tokio::test]
-async fn failed_verifier_spends_the_authorization_code() {
+async fn failed_verifier_spends_the_code_and_public_unbound_codes_are_rejected() {
     let (state, repo) = setup_state().await;
     let now = util::now_seconds();
     let client = refresh_test_client(
@@ -249,6 +249,122 @@ async fn failed_verifier_spends_the_authorization_code() {
     assert!(
         matches!(&replay, Err(QidError::Unauthorized { message }) if message == "invalid code"),
         "spent code must not accept a later correct verifier: {replay:?}"
+    );
+
+    let public_code = "public-code-without-pkce";
+    let mut unbound = auth_code.clone();
+    unbound.code_hash = util::sha256_base64url(public_code);
+    unbound.code_challenge = None;
+    unbound.code_challenge_method = None;
+    repo.create_authorization_code(&unbound).await.unwrap();
+    let public_redemption = authorization_code_grant(
+        &state,
+        &TokenRequest {
+            code: Some(public_code.to_string()),
+            redirect_uri: Some(unbound.redirect_uri.clone()),
+            ..Default::default()
+        },
+        &client,
+        None,
+    )
+    .await;
+    assert!(
+        matches!(public_redemption, Err(QidError::Unauthorized { .. })),
+        "public client redeemed a code not bound to PKCE: {public_redemption:?}"
+    );
+}
+
+#[tokio::test]
+async fn code_without_pkce_rejects_unbound_verifier_but_confidential_redemption_remains_available()
+{
+    let mut config = test_helpers::test_config();
+    config.realms[0]
+        .protocols
+        .oidc
+        .authorization_code
+        .pkce_required = false;
+    let (state, repo) = state_with_config(config).await;
+    create_test_realm(&repo, "test", "https://id.example.com").await;
+    let now = util::now_seconds();
+    let client = refresh_test_client(
+        "optional-pkce-id",
+        "optional-pkce-client",
+        ClientType::Confidential,
+        "client_secret_basic",
+    );
+    repo.create_client(&client).await.unwrap();
+    let user = refresh_test_user("optional-pkce-user");
+    repo.create_user(&user).await.unwrap();
+    let code = "optional-pkce-code";
+    let auth_code = AuthorizationCode {
+        client_registration_id: Some(client.id.clone()),
+        id_token_verified_claims: None,
+        userinfo_verified_claims: None,
+        code_hash: util::sha256_base64url(code),
+        client_id: client.client_id.clone(),
+        user_id: user.id.clone(),
+        realm_id: "test".to_string(),
+        redirect_uri: "https://app.example.com/callback".to_string(),
+        state: None,
+        nonce: None,
+        auth_time: None,
+        acr: None,
+        amr: Vec::new(),
+        code_challenge: None,
+        code_challenge_method: None,
+        scopes: vec!["openid".to_string()],
+        resource: Vec::new(),
+        authorization_details: None,
+        expires_at: now + 3600,
+        used: false,
+        created_at: now,
+        session_id: None,
+        dpop_jkt: None,
+    };
+    repo.create_authorization_code(&auth_code).await.unwrap();
+
+    let invalid = authorization_code_grant(
+        &state,
+        &TokenRequest {
+            grant_type: "authorization_code".to_string(),
+            code: Some(code.to_string()),
+            redirect_uri: Some(auth_code.redirect_uri.clone()),
+            code_verifier: Some("unexpected-verifier".to_string()),
+            ..Default::default()
+        },
+        &client,
+        None,
+    )
+    .await;
+    assert!(
+        matches!(&invalid, Err(QidError::Unauthorized { message }) if message == "invalid code_verifier"),
+        "unbound verifier must be refused: {invalid:?}"
+    );
+    assert!(
+        !repo
+            .get_authorization_code(&auth_code.code_hash)
+            .await
+            .unwrap()
+            .unwrap()
+            .used,
+        "a verifier sent without a challenge must not spend an otherwise valid code"
+    );
+
+    let redeemed = authorization_code_grant(
+        &state,
+        &TokenRequest {
+            grant_type: "authorization_code".to_string(),
+            code: Some(code.to_string()),
+            redirect_uri: Some(auth_code.redirect_uri.clone()),
+            ..Default::default()
+        },
+        &client,
+        None,
+    )
+    .await;
+    assert!(
+        redeemed.is_ok(),
+        "no-PKCE confidential redemption failed: {redeemed:?}"
     );
 }
 

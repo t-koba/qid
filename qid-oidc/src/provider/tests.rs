@@ -22,7 +22,7 @@ fn cimd_requires_explicit_target_and_s256_even_when_optional() {
         "token_endpoint_auth_method":"none","redirect_uris":[uri],"grant_types":["authorization_code"]
     })).unwrap();
     let params = json!({"client_id":id,"cimd":true,"response_type":"code","redirect_uri":uri,
-        "code_challenge":"a".repeat(43),"code_challenge_method":"S256","scope":"read","resource":resource});
+        "code_challenge":qid_core::util::sha256_base64url("test verifier"),"code_challenge_method":"S256","scope":"read","resource":resource});
     let validate = |p| {
         super::validate_authorize_request(&config, &serde_json::from_value(p).unwrap(), &client)
     };
@@ -40,6 +40,61 @@ fn cimd_requires_explicit_target_and_s256_even_when_optional() {
         let mut invalid = params.clone();
         invalid[key] = value;
         assert!(validate(invalid).is_err(), "{key}");
+    }
+}
+
+#[test]
+fn public_clients_require_s256_and_optional_confidential_clients_reject_other_methods() {
+    use serde_json::json;
+
+    let mut config = qid_core::test_helpers::test_config();
+    let realm = &mut config.realms[0];
+    realm.protocols.oidc.authorization_code.pkce_required = false;
+    let realm_id = realm.id.clone();
+    let uri = "https://app.example.com/callback";
+    let make_client = |client_type: &str| -> qid_core::models::Client {
+        serde_json::from_value(json!({
+            "id": "client-registration",
+            "client_id": "client",
+            "realm_id": realm_id,
+            "client_type": client_type,
+            "token_endpoint_auth_method": if client_type == "public" { "none" } else { "client_secret_basic" },
+            "redirect_uris": [uri],
+            "grant_types": ["authorization_code"]
+        }))
+        .unwrap()
+    };
+    let make_request = |challenge: Option<&str>, method: Option<&str>| {
+        serde_json::from_value(json!({
+            "client_id": "client",
+            "response_type": "code",
+            "redirect_uri": uri,
+            "code_challenge": challenge,
+            "code_challenge_method": method
+        }))
+        .unwrap()
+    };
+    let valid_challenge = qid_core::util::sha256_base64url("test verifier");
+    let validate = |client: &qid_core::models::Client, challenge, method| {
+        super::validate_authorize_request(&config, &make_request(challenge, method), client)
+    };
+
+    let public = make_client("public");
+    assert!(validate(&public, None, None).is_err());
+    validate(&public, Some(&valid_challenge), Some("S256")).unwrap();
+
+    let confidential = make_client("confidential");
+    validate(&confidential, None, None).unwrap();
+    for (challenge, method) in [
+        (Some(valid_challenge.as_str()), None),
+        (Some(valid_challenge.as_str()), Some("plain")),
+        (None, Some("S256")),
+        (Some("short"), Some("S256")),
+    ] {
+        assert!(
+            validate(&confidential, challenge, method).is_err(),
+            "accepted challenge={challenge:?}, method={method:?}"
+        );
     }
 }
 
@@ -82,7 +137,7 @@ fn cimd_boundary_admits_suffix_and_blocks_lookalikes() {
         }))
         .unwrap();
         let params = json!({"client_id": id, "cimd": true, "response_type": "code",
-            "redirect_uri": uri, "code_challenge": "a".repeat(43),
+            "redirect_uri": uri, "code_challenge": qid_core::util::sha256_base64url("test verifier"),
             "code_challenge_method": "S256", "scope": "read", "resource": resource});
         super::validate_authorize_request(
             &config,
@@ -102,7 +157,7 @@ fn cimd_boundary_admits_suffix_and_blocks_lookalikes() {
         }))
         .unwrap();
         let params = json!({"client_id": id, "cimd": true, "response_type": "code",
-            "redirect_uri": uri, "code_challenge": "a".repeat(43),
+            "redirect_uri": uri, "code_challenge": qid_core::util::sha256_base64url("test verifier"),
             "code_challenge_method": "S256", "scope": "read", "resource": resource});
         assert!(
             super::validate_authorize_request(
@@ -124,7 +179,7 @@ fn cimd_boundary_admits_suffix_and_blocks_lookalikes() {
     .unwrap();
     let params = json!({"client_id": "https://sub.example.com/client", "cimd": false,
         "response_type": "code", "redirect_uri": uri,
-        "code_challenge": "a".repeat(43), "code_challenge_method": "S256"});
+        "code_challenge": qid_core::util::sha256_base64url("test verifier"), "code_challenge_method": "S256"});
     assert!(
         super::validate_authorize_request(
             &config,

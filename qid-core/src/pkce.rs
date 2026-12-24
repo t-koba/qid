@@ -16,11 +16,14 @@ pub fn valid_code_verifier(verifier: &str) -> bool {
     is_unreserved_43_128(verifier)
 }
 
-/// Whether an S256 challenge satisfies the RFC 7636 ABNF. Other methods are
+/// Whether an S256 challenge is a canonical unpadded base64url encoding of
+/// a SHA-256 digest, as required by RFC 7636 section 4.2. Other methods are
 /// left to the caller's policy; qid accepts S256 only where PKCE is used.
 pub fn valid_code_challenge(method: Option<&str>, challenge: &str) -> bool {
     match method {
-        Some("S256") => is_unreserved_43_128(challenge),
+        Some("S256") => crate::util::base64_url_decode(challenge).is_some_and(|digest| {
+            digest.len() == 32 && crate::util::base64_url_encode(&digest) == challenge
+        }),
         _ => true,
     }
 }

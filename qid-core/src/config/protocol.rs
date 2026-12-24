@@ -170,6 +170,8 @@ impl Default for OidcProtocolConfig {
 pub struct OidcAuthorizationCodeConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// Require S256 PKCE for all authorization-code clients. Public clients
+    /// always require PKCE; this setting controls confidential clients.
     #[serde(default = "default_true")]
     pub pkce_required: bool,
     /// FAPI 2.0 Security Profile §5.2.3: when true, the authorization

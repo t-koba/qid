@@ -912,6 +912,16 @@ they cannot be configured as required. `returned` is `default` unless otherwise
 set to `always`, `never`, or `request`. `writeOnly` attributes must use `never`,
 which is their default. See the [SCIM API](http-api.md#scim) for wire behavior.
 
+### OIDC authorization-code PKCE
+
+`realms[].protocols.oidc.authorization_code.pkce_required` defaults to `true`
+and requires S256 PKCE for all authorization-code clients. Public clients always
+require S256 PKCE, even when this setting is `false`; disabling it only permits
+confidential clients to omit PKCE. When a challenge is supplied, qid accepts
+only a canonical 43-character base64url S256 challenge. At redemption, public
+codes without a challenge are refused, and `code_verifier` is rejected for any
+code that was not bound to a challenge.
+
 ### OAuth token lifetimes
 
 `realms[].protocols.oauth.tokens` sets one lifetime, in seconds, per issued

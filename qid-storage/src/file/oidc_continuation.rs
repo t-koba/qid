@@ -98,15 +98,15 @@ impl OidcContinuationRepository for FileRepository {
             };
             let c = &row.record;
             state::validate(c)?;
-            if c.id != id
-                || c.realm_id != realm
-                || c.user_id != user
-                || c.client_id != client
-                || c.browser_binding_sha256 != binding
-                || row.consumed
-                || now < c.created_at
-                || now >= c.expires_at
-            {
+            let attempt = state::Consumption {
+                id: &id,
+                realm_id: &realm,
+                user_id: &user,
+                client_id: &client,
+                browser_binding_sha256: &binding,
+                now,
+            };
+            if !state::is_consumable(c, row.consumed, &attempt) {
                 return Ok(None);
             }
             row.consumed = true;

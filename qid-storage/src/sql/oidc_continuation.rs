@@ -34,6 +34,8 @@ impl OidcContinuationRepository for SqlRepository {
         now: u64,
     ) -> QidResult<Option<OidcAuthorizationContinuation>> {
         state::ensure_storable_timestamp(now)?;
+        // The guarded UPDATE below is the SQL expression of
+        // `state::is_consumable`; keep the two in step.
         let mut tx = self.pool.begin().await.map_err(storage_to_qid_error)?;
         let row: Option<(String, i64, i64)> = sqlx::query_as("UPDATE oidc_authorization_continuations SET consumed_at = $6 WHERE id = $1 AND realm_id = $2 AND user_id = $3 AND client_id = $4 AND browser_binding_sha256 = $5 AND consumed_at IS NULL AND created_at <= $6 AND expires_at > $6 RETURNING context_json, created_at, expires_at")
             .bind(id).bind(&realm.0).bind(user).bind(client).bind(URL_SAFE_NO_PAD.encode(browser_binding_sha256)).bind(now as i64)

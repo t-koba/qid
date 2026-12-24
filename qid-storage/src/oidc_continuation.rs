@@ -44,6 +44,37 @@ pub(super) fn validate_creation(c: &OidcAuthorizationContinuation, now: u64) -> 
     Ok(())
 }
 
+/// Who is consuming a continuation, and when: the exact realm, user,
+/// client and browser binding it was issued to.
+pub(super) struct Consumption<'a> {
+    pub id: &'a str,
+    pub realm_id: &'a str,
+    pub user_id: &'a str,
+    pub client_id: &'a str,
+    pub browser_binding_sha256: &'a [u8; 32],
+    pub now: u64,
+}
+
+/// The one consumption rule: the record named by the attempt is consumed
+/// only by its exact realm, user, client and browser binding, exactly
+/// once, during its validity window (`created_at <= now < expires_at`).
+/// The SQL backend expresses the same rule as the guarded UPDATE's
+/// WHERE clause.
+pub(super) fn is_consumable(
+    c: &OidcAuthorizationContinuation,
+    consumed: bool,
+    attempt: &Consumption,
+) -> bool {
+    c.id == attempt.id
+        && c.realm_id == attempt.realm_id
+        && c.user_id == attempt.user_id
+        && c.client_id == attempt.client_id
+        && &c.browser_binding_sha256 == attempt.browser_binding_sha256
+        && !consumed
+        && attempt.now >= c.created_at
+        && attempt.now < c.expires_at
+}
+
 pub(super) fn validate_cleanup(now: u64, limit: u32) -> QidResult<()> {
     if !(1..=1000).contains(&limit) || !crate::domain::timestamp_fits_signed(now) {
         return Err(QidError::BadRequest {

@@ -1103,19 +1103,21 @@ impl CiamRepository for SqlRepository {
             .fetch_optional(&mut *tx)
             .await
             .map_err(storage_to_qid_error)?;
-        let enrollment = enrollment.and_then(|(user_id, public_key, created, expires, revoked)| {
-            Self::agent_enrollment_from_row(
-                &RealmId::from(interaction.realm_id.as_str()),
-                &interaction.person_server_issuer,
-                interaction.agent_id.clone(),
-                user_id,
-                &public_key,
-                created,
-                expires,
-                revoked,
-            )
-            .ok()
-        });
+        let enrollment = match enrollment {
+            Some((user_id, public_key, created, expires, revoked)) => {
+                Some(Self::agent_enrollment_from_row(
+                    &RealmId::from(interaction.realm_id.as_str()),
+                    &interaction.person_server_issuer,
+                    interaction.agent_id.clone(),
+                    user_id,
+                    &public_key,
+                    created,
+                    expires,
+                    revoked,
+                )?)
+            }
+            None => None,
+        };
         let thumbprint = enrollment
             .as_ref()
             .and_then(|enrollment| qid_core::aauth::jwk_thumbprint(&enrollment.public_key_jwk));
@@ -1392,19 +1394,21 @@ impl CiamRepository for SqlRepository {
         }
         let enrollment =
             Self::load_person_token_enrollment(&mut tx, self.database_kind, &existing).await?;
-        let enrollment = enrollment.and_then(|(user_id, public_key, created, expires, revoked)| {
-            Self::agent_enrollment_from_row(
-                &RealmId::from(existing.realm_id.as_str()),
-                &existing.person_server_issuer,
-                existing.agent_id.clone(),
-                user_id,
-                &public_key,
-                created,
-                expires,
-                revoked,
-            )
-            .ok()
-        });
+        let enrollment = match enrollment {
+            Some((user_id, public_key, created, expires, revoked)) => {
+                Some(Self::agent_enrollment_from_row(
+                    &RealmId::from(existing.realm_id.as_str()),
+                    &existing.person_server_issuer,
+                    existing.agent_id.clone(),
+                    user_id,
+                    &public_key,
+                    created,
+                    expires,
+                    revoked,
+                )?)
+            }
+            None => None,
+        };
         let thumbprint = enrollment
             .as_ref()
             .and_then(|enrollment| qid_core::aauth::jwk_thumbprint(&enrollment.public_key_jwk));

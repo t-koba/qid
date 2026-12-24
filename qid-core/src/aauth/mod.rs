@@ -232,11 +232,10 @@ impl AgentEnrollment {
         Ok(())
     }
 
-    /// Validate only a revocation transition, without re-checking the
-    /// stored key against current enrollment rules: hardening enrollment
-    /// validation must never make a previously stored credential
-    /// irrevocable. The transition requires the revocation time to be in
-    /// storage range and not before creation.
+    /// Validate only a revocation transition: the revocation time must be
+    /// in storage range and not before creation. Storage backends reject
+    /// enrollments failing `validate()` before a revocation is reached,
+    /// so this deliberately does not re-check the stored key.
     pub fn validate_revocation(
         &self,
         revoked_at_epoch_seconds: u64,

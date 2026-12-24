@@ -17,10 +17,7 @@ use qid_core::{
     models::{ScimGroup, ScimUser},
 };
 
-use crate::{
-    ENTERPRISE_USER_SCHEMA,
-    inbound::custom::Projection,
-};
+use crate::{ENTERPRISE_USER_SCHEMA, inbound::custom::Projection};
 use qid_storage::ScimResourceCursor;
 
 pub(crate) fn list_response_body(

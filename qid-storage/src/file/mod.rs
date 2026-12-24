@@ -178,11 +178,9 @@ struct Store {
     ciam_attestations: HashMap<String, qid_core::identity_assurance::Attestation>,
     #[serde(skip)]
     attestation_expiries: BTreeSet<(u64, String)>,
-    // Single persisted map for agent enrollments, including legacy rows
-    // that fail current `AgentEnrollment::validate()`. Legacy rows are
-    // preserved across saves and stay listable/revocable, but derived
-    // auth state (thumbprint index) and auth-facing reads only admit rows
-    // passing current validation; new writes stay strict via `put`.
+    // Single persisted map for agent enrollments, keyed by
+    // `aauth::enrollment_key`. Every stored row passes current
+    // `AgentEnrollment::validate()` (enforced on put and on load).
     aauth_agent_enrollments: HashMap<String, qid_core::aauth::AgentEnrollment>,
     // Derived on load and maintained with the rows under the store lock.
     #[serde(skip)]

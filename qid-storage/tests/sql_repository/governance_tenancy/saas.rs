@@ -783,3 +783,51 @@ async fn sql_marketplace_connector_with_malformed_config_is_an_error_not_empty()
     );
     repo.close().await;
 }
+
+#[tokio::test]
+async fn sql_policy_bundle_with_malformed_compiled_is_an_error_not_empty() {
+    let url = db_url();
+    let repo = SqlRepository::connect(&url)
+        .await
+        .expect("connect fixture database");
+    repo.migrate().await.expect("migrate fixture database");
+    repo.create_realm(
+        &"tenant-1".into(),
+        &"realm-pb-malformed".into(),
+        "https://id.example.com/realms/pb-malformed",
+        None,
+    )
+    .await
+    .expect("create fixture realm failed");
+    repo.create_policy_bundle(&PolicyBundle {
+        id: "bundle-malformed".to_string(),
+        realm_id: "realm-pb-malformed".to_string(),
+        name: "default".to_string(),
+        source_hash: "hash".to_string(),
+        compiled_json: serde_json::json!({"version": "1", "rules": []}),
+        version: 1,
+        active: true,
+    })
+    .await
+    .expect("create policy bundle failed");
+
+    let pool = sqlx::SqlitePool::connect(&url)
+        .await
+        .expect("connect fixture pool");
+    sqlx::query("UPDATE policy_bundles SET compiled_json = 'not json' WHERE id = $1")
+        .bind("bundle-malformed")
+        .execute(&pool)
+        .await
+        .expect("corrupt stored compiled_json");
+    pool.close().await;
+
+    let error = repo
+        .get_active_policy_bundle(&"realm-pb-malformed".into())
+        .await
+        .expect_err("malformed stored JSON must fail closed");
+    assert!(
+        matches!(error, qid_core::QidError::Storage { .. }),
+        "expected a storage error, got {error:?}"
+    );
+    repo.close().await;
+}

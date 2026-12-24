@@ -1,4 +1,4 @@
-use super::StoredJson;
+use super::{StoredJson, StoredStrings};
 use base64::Engine;
 use qid_core::models::*;
 
@@ -67,7 +67,8 @@ pub(in crate::sql) struct PolicyBundleRow {
     realm_id: String,
     name: String,
     source_hash: String,
-    compiled_json: String,
+    #[sqlx(try_from = "String")]
+    compiled_json: StoredJson,
     version: i64,
     active: i64,
 }
@@ -79,7 +80,7 @@ impl From<PolicyBundleRow> for PolicyBundle {
             realm_id: row.realm_id,
             name: row.name,
             source_hash: row.source_hash,
-            compiled_json: serde_json::from_str(&row.compiled_json).unwrap_or_default(),
+            compiled_json: row.compiled_json.0,
             version: row.version as u64,
             active: row.active != 0,
         }
@@ -95,7 +96,8 @@ pub(in crate::sql) struct AuditEventRow {
     target_type: String,
     target_id: String,
     reason: String,
-    metadata_json: String,
+    #[sqlx(try_from = "String")]
+    metadata_json: StoredJson,
     created_at: i64,
     previous_hash: Option<String>,
     event_hash: Option<String>,
@@ -111,7 +113,7 @@ impl From<AuditEventRow> for AuditEvent {
             target_type: row.target_type,
             target_id: row.target_id,
             reason: row.reason,
-            metadata_json: serde_json::from_str(&row.metadata_json).unwrap_or_default(),
+            metadata_json: row.metadata_json.0,
             created_at: row.created_at as u64,
             previous_hash: row.previous_hash,
             event_hash: row.event_hash,
@@ -178,7 +180,8 @@ pub(in crate::sql) struct DeviceRow {
     realm_id: String,
     device_name: Option<String>,
     device_type: String,
-    posture: String,
+    #[sqlx(try_from = "String")]
+    posture: StoredStrings,
     registered_at: i64,
     last_seen_at: i64,
 }
@@ -191,7 +194,7 @@ impl From<DeviceRow> for Device {
             realm_id: row.realm_id,
             device_name: row.device_name,
             device_type: row.device_type,
-            posture: serde_json::from_str(&row.posture).unwrap_or_default(),
+            posture: row.posture.0,
             registered_at: row.registered_at as u64,
             last_seen_at: row.last_seen_at as u64,
         }
@@ -204,7 +207,8 @@ pub(in crate::sql) struct ParRequestRow {
     client_id: String,
     client_registration_id: Option<String>,
     realm_id: String,
-    params_json: String,
+    #[sqlx(try_from = "String")]
+    params_json: StoredJson,
     expires_at: i64,
     used: i64,
     created_at: i64,
@@ -217,7 +221,7 @@ impl From<ParRequestRow> for ParRequest {
             client_id: row.client_id,
             client_registration_id: row.client_registration_id,
             realm_id: row.realm_id,
-            params_json: serde_json::from_str(&row.params_json).unwrap_or_default(),
+            params_json: row.params_json.0,
             expires_at: row.expires_at as u64,
             used: row.used != 0,
             created_at: row.created_at as u64,
@@ -308,7 +312,8 @@ pub(in crate::sql) struct FedCmIdentityRow {
     name: Option<String>,
     given_name: Option<String>,
     picture_url: Option<String>,
-    approved_clients: String,
+    #[sqlx(try_from = "String")]
+    approved_clients: StoredStrings,
 }
 
 impl From<FedCmIdentityRow> for FedCmIdentity {
@@ -321,7 +326,7 @@ impl From<FedCmIdentityRow> for FedCmIdentity {
             name: row.name,
             given_name: row.given_name,
             picture_url: row.picture_url,
-            approved_clients: serde_json::from_str(&row.approved_clients).unwrap_or_default(),
+            approved_clients: row.approved_clients.0,
         }
     }
 }
@@ -333,7 +338,8 @@ pub(in crate::sql) struct WorkloadIdentityRow {
     spiffe_id: String,
     description: Option<String>,
     trust_domain: String,
-    authorities_json: String,
+    #[sqlx(try_from = "String")]
+    authorities_json: StoredJson,
 }
 
 impl From<WorkloadIdentityRow> for WorkloadIdentity {
@@ -344,7 +350,7 @@ impl From<WorkloadIdentityRow> for WorkloadIdentity {
             spiffe_id: row.spiffe_id,
             description: row.description,
             trust_domain: row.trust_domain,
-            authorities_json: serde_json::from_str(&row.authorities_json).unwrap_or_default(),
+            authorities_json: row.authorities_json.0,
         }
     }
 }

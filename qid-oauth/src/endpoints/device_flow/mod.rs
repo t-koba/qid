@@ -183,11 +183,7 @@ async fn authenticate_device_client<R: Repository>(
 
     // Device authorization refuses any second credential, even at the token
     // endpoint's preferred precedence.
-    if req.client_secret.is_some() && basic_client_auth.is_some() {
-        return Err(QidError::Unauthorized {
-            message: "multiple client authentication methods are not allowed".to_string(),
-        });
-    }
+    credentials.ensure_single_client_auth_method()?;
     if req.client_assertion.is_some()
         && (used_auth_method != "private_key_jwt"
             || basic_client_auth.is_some()

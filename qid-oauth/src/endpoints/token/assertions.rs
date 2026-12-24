@@ -180,9 +180,10 @@ pub(crate) fn extract_mtls_client_thumbprint<R: Repository>(
     }
 }
 
-/// Credentials presented at a client-authenticated OAuth endpoint. Both the
-/// token endpoint and device authorization resolve the same precedence here;
-/// grant-specific checks stay at their endpoints.
+/// Credentials presented at a client-authenticated OAuth endpoint. The
+/// token, device authorization, revocation and introspection endpoints
+/// resolve the same precedence here; grant-specific checks stay at their
+/// endpoints.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ClientCredentials<'a> {
     pub(crate) client_assertion: Option<&'a str>,
@@ -198,6 +199,18 @@ impl<'a> ClientCredentials<'a> {
         self.asserted_client_id
             .or_else(|| self.basic.map(|auth| auth.client_id.as_str()))
             .or(form_client_id)
+    }
+
+    /// Refuse a request presenting both Basic and form-secret credentials.
+    /// The token endpoint applies a wider combination check in its own
+    /// error shape; the other endpoints share this refusal.
+    pub(crate) fn ensure_single_client_auth_method(&self) -> QidResult<()> {
+        if self.basic.is_some() && self.form_client_secret.is_some() {
+            return Err(QidError::Unauthorized {
+                message: "multiple client authentication methods are not allowed".to_string(),
+            });
+        }
+        Ok(())
     }
 
     /// A trusted certificate binds an issued token but does not replace the

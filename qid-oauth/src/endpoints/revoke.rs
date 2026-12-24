@@ -14,7 +14,8 @@ use qid_storage::prelude::*;
 use std::sync::Arc;
 
 use super::{
-    RevokeRequest, decode_opaque_access_token, extract_basic_client_auth, verify_client_secret,
+    ClientCredentials, RevokeRequest, decode_opaque_access_token, extract_basic_client_auth,
+    verify_client_secret,
 };
 
 pub async fn revoke<R: Repository>(
@@ -76,31 +77,19 @@ async fn authenticate_revocation_client<R: Repository>(
     req: &RevokeRequest,
 ) -> QidResult<Client> {
     let basic_client_auth = extract_basic_client_auth(headers)?;
-    let (client_id, presented_secret, used_auth_method) = match basic_client_auth.as_ref() {
-        Some(auth) => (
-            auth.client_id.as_str(),
-            Some(auth.client_secret.as_str()),
-            "client_secret_basic",
-        ),
-        None => (
-            req.client_id
-                .as_deref()
-                .ok_or_else(|| QidError::Unauthorized {
-                    message: "client_id is required for revocation".to_string(),
-                })?,
-            req.client_secret.as_deref(),
-            if req.client_secret.is_some() {
-                "client_secret_post"
-            } else {
-                "none"
-            },
-        ),
+    let credentials = ClientCredentials {
+        client_assertion: None,
+        asserted_client_id: None,
+        basic: basic_client_auth.as_ref(),
+        form_client_secret: req.client_secret.as_deref(),
+        mtls_x5t_s256: None,
     };
-    if req.client_secret.is_some() && used_auth_method == "client_secret_basic" {
-        return Err(QidError::Unauthorized {
-            message: "multiple client authentication methods are not allowed".to_string(),
-        });
-    }
+    credentials.ensure_single_client_auth_method()?;
+    let client_id = credentials
+        .routed_client_id(req.client_id.as_deref())
+        .ok_or_else(|| QidError::Unauthorized {
+            message: "client_id is required for revocation".to_string(),
+        })?;
     let client = super::find_client_across_realms_with_messages(
         state,
         client_id,
@@ -108,6 +97,11 @@ async fn authenticate_revocation_client<R: Repository>(
         "unknown client",
     )
     .await?;
+    let used_auth_method = credentials.used_auth_method(&client);
+    let presented_secret = credentials
+        .basic
+        .map(|auth| auth.client_secret.as_str())
+        .or(req.client_secret.as_deref());
     match client.client_type {
         ClientType::Public => {
             if used_auth_method != "none" || client.token_endpoint_auth_method != "none" {

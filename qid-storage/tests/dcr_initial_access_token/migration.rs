@@ -16,7 +16,7 @@ async fn dcr_iat_zero_registration_migration_upgrades_predecessor_checksum() {
         .unwrap();
     pool.close().await;
 
-    let expires_at = upgrade_and_retain_first_conflict(&url).await;
+    let expires_at = upgrade_rewriting_first_conflict(&url).await;
 
     let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
     let legacy: (String, i64) = sqlx::query_as(
@@ -84,7 +84,7 @@ async fn dcr_iat_zero_registration_migration_upgrades_predecessor_checksum_postg
             .await
             .unwrap();
 
-        let expires_at = upgrade_and_retain_first_conflict(&url).await;
+        let expires_at = upgrade_rewriting_first_conflict(&url).await;
         for (fingerprint, expected) in [
             ("legacy-fingerprint".to_owned(), (LEGACY_EXPIRY.to_owned(), 1)),
             (URL_SAFE_NO_PAD.encode([FIRST_CONFLICT_TOKEN_BYTE; 32]), (format!("{expires_at:020}"), 0)),

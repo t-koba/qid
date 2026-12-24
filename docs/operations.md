@@ -69,7 +69,7 @@ For Postgres, set `QID_DATABASE_URL` or pass `--database-url`.
 
 PostgreSQL applies the shared versioned migrations with SQLite-only foreign-key `PRAGMA` directives omitted and SQLite epoch-time defaults translated to PostgreSQL expressions; the schema changes and recorded source checksums remain unchanged.
 
-Migration source files use LF on every platform to keep new checksums stable. For databases created by older CRLF checkouts, the migrator accepts only the SHA-384 checksum of identical migration SQL with CRLF line endings; it preserves the recorded checksum and still rejects other changes.
+Migration source files use LF on every platform to keep new checksums stable. For a database created by an older CRLF checkout, the first migration run rewrites an applied checksum recorded over the CRLF form of identical migration SQL to the canonical LF checksum; until that rewrite, the migration plan reports the row as divergent. All other divergences still fail as a version mismatch.
 
 **Client registration upgrade.** Previously `client_registration_id` used `''` for CIMD access tokens and pre-fence records; serde defaulted a missing field to `''`. CIMD authorization codes stored the document URL. The field is now required: `null` (`None`) means CIMD document identity; a nonempty string (`Some`) is the issuing registration's internal `Client.id`, not the public `client_id`. Registered issuance is always fenced against that live registration. Deleting a registration revokes only its access tokens, not CIMD tokens sharing the public ID; the realm/client grant sweep is unchanged.
 

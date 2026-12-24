@@ -69,12 +69,16 @@ fn migrator_before_dcr_zero_registration() -> sqlx::migrate::Migrator {
     migrator
 }
 
-async fn upgrade_and_retain_first_conflict(url: &str) -> u64 {
+async fn upgrade_rewriting_first_conflict(url: &str) -> u64 {
     let repo = SqlRepository::connect(url).await.unwrap();
     let before = repo.migration_plan().await.unwrap();
-    assert!(before.ready, "{before:?}");
+    // The CRLF-recorded checksum is divergent until the first migrate
+    // rewrites it to the canonical checksum.
+    assert!(!before.ready, "{before:?}");
     assert_eq!(before.current_version, Some(PREDECESSOR_VERSION));
-    let predecessor = before.applied.last().unwrap();
+    assert_eq!(before.divergent.len(), 1);
+    let predecessor = before.divergent.last().unwrap();
+    assert_eq!(predecessor.version, PREDECESSOR_VERSION);
     assert_eq!(
         predecessor.checksum_hex.as_deref(),
         Some(PREDECESSOR_CRLF_CHECKSUM)
@@ -92,7 +96,17 @@ async fn upgrade_and_retain_first_conflict(url: &str) -> u64 {
     assert!(after.ready, "{after:?}");
     assert!(after.pending.is_empty());
     assert_eq!(after.applied[..before.applied.len()], before.applied);
-    for migration in &after.applied[before.applied.len()..] {
+    let rewritten = &after.applied[before.applied.len()];
+    assert_eq!(rewritten.version, PREDECESSOR_VERSION);
+    assert_eq!(
+        rewritten.checksum_hex.as_deref(),
+        Some(PREDECESSOR_CHECKSUM)
+    );
+    assert_eq!(
+        rewritten.expected_checksum_hex.as_deref(),
+        Some(PREDECESSOR_CHECKSUM)
+    );
+    for migration in &after.applied[before.applied.len() + 1..] {
         assert_eq!(migration.checksum_hex, migration.expected_checksum_hex);
     }
 

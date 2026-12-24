@@ -1,5 +1,25 @@
 use qid_core::models::*;
 
+struct StoredStrings(Vec<String>);
+
+impl TryFrom<String> for StoredStrings {
+    type Error = serde_json::Error;
+
+    fn try_from(json: String) -> Result<Self, Self::Error> {
+        serde_json::from_str(&json).map(Self)
+    }
+}
+
+struct StoredJson(serde_json::Value);
+
+impl TryFrom<String> for StoredJson {
+    type Error = serde_json::Error;
+
+    fn try_from(json: String) -> Result<Self, Self::Error> {
+        serde_json::from_str(&json).map(Self)
+    }
+}
+
 #[derive(sqlx::FromRow)]
 pub(in crate::sql) struct VcCredentialStatusRow {
     credential_id: String,
@@ -40,7 +60,8 @@ pub(in crate::sql) struct CiamConsentGrantRow {
     user_id: String,
     client_id: String,
     client_registration_id: Option<String>,
-    granted_claims_json: String,
+    #[sqlx(try_from = "String")]
+    granted_claims_json: StoredStrings,
     terms_version: Option<String>,
     granted_at_epoch_seconds: i64,
     revoked: i64,
@@ -54,7 +75,7 @@ impl From<CiamConsentGrantRow> for CiamConsentGrant {
             user_id: row.user_id,
             client_id: row.client_id,
             client_registration_id: row.client_registration_id,
-            granted_claims: serde_json::from_str(&row.granted_claims_json).unwrap_or_default(),
+            granted_claims: row.granted_claims_json.0,
             terms_version: row.terms_version,
             granted_at_epoch_seconds: row.granted_at_epoch_seconds as u64,
             revoked: row.revoked != 0,
@@ -103,7 +124,8 @@ pub(in crate::sql) struct CiamIdentityLinkRow {
     provider: String,
     external_subject: String,
     external_email: Option<String>,
-    profile_json: String,
+    #[sqlx(try_from = "String")]
+    profile_json: StoredJson,
     linked_at_epoch_seconds: i64,
     verified: i64,
 }
@@ -117,8 +139,7 @@ impl From<CiamIdentityLinkRow> for CiamIdentityLink {
             provider: row.provider,
             external_subject: row.external_subject,
             external_email: row.external_email,
-            profile_json: serde_json::from_str(&row.profile_json)
-                .unwrap_or_else(|_| serde_json::json!({})),
+            profile_json: row.profile_json.0,
             linked_at_epoch_seconds: row.linked_at_epoch_seconds as u64,
             verified: row.verified != 0,
         }
@@ -130,7 +151,8 @@ pub(in crate::sql) struct CiamProgressiveProfileRow {
     id: String,
     realm_id: String,
     user_id: String,
-    profile_json: String,
+    #[sqlx(try_from = "String")]
+    profile_json: StoredJson,
     passwordless_migrated_at: Option<i64>,
     created_at: i64,
     updated_at: i64,
@@ -142,8 +164,7 @@ impl From<CiamProgressiveProfileRow> for CiamProgressiveProfile {
             id: row.id,
             realm_id: row.realm_id,
             user_id: row.user_id,
-            profile_json: serde_json::from_str(&row.profile_json)
-                .unwrap_or_else(|_| serde_json::json!({})),
+            profile_json: row.profile_json.0,
             passwordless_migrated_at: row.passwordless_migrated_at.map(|v| v as u64),
             created_at: row.created_at as u64,
             updated_at: row.updated_at as u64,
@@ -158,7 +179,8 @@ pub(in crate::sql) struct PasswordResetTokenRow {
     user_id: String,
     token_hash: String,
     device_id: Option<String>,
-    risk_json: String,
+    #[sqlx(try_from = "String")]
+    risk_json: StoredJson,
     expires_at_epoch_seconds: i64,
     consumed_at_epoch_seconds: Option<i64>,
     created_at_epoch_seconds: i64,
@@ -172,8 +194,7 @@ impl From<PasswordResetTokenRow> for PasswordResetToken {
             user_id: row.user_id,
             token_hash: row.token_hash,
             device_id: row.device_id,
-            risk_json: serde_json::from_str(&row.risk_json)
-                .unwrap_or_else(|_| serde_json::json!({})),
+            risk_json: row.risk_json.0,
             expires_at_epoch_seconds: row.expires_at_epoch_seconds as u64,
             consumed_at_epoch_seconds: row.consumed_at_epoch_seconds.map(|value| value as u64),
             created_at_epoch_seconds: row.created_at_epoch_seconds as u64,

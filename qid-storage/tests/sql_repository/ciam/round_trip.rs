@@ -230,3 +230,76 @@ async fn test_file_ciam_repository_round_trip() {
 
     assert_ciam_repository_round_trip(&repo).await;
 }
+
+#[tokio::test]
+async fn sql_ciam_consent_with_malformed_granted_claims_is_an_error_not_empty() {
+    let url = db_url();
+    let repo = SqlRepository::connect(&url)
+        .await
+        .expect("connect fixture database");
+    repo.migrate().await.expect("migrate fixture database");
+    repo.create_realm(
+        &"tenant-ciam".into(),
+        &"realm-malformed-ciam".into(),
+        "https://ciam.example.com",
+        None,
+    )
+    .await
+    .expect("create CIAM realm failed");
+    repo.create_user(&User {
+        id: "user-malformed".to_string(),
+        realm_id: "realm-malformed-ciam".to_string(),
+        email: Some("malformed@example.com".to_string()),
+        email_verified: false,
+        display_name: None,
+        failed_login_attempts: 0,
+        locked_until: None,
+        org: None,
+    })
+    .await
+    .expect("create CIAM user failed");
+    repo.create_client(&sample_cross_realm_client(
+        "client-malformed-ciam",
+        "realm-malformed-ciam",
+        "client-malformed-ciam",
+    ))
+    .await
+    .unwrap();
+    repo.store_ciam_consent_grant(&CiamConsentGrant {
+        client_registration_id: Some("client-malformed-ciam".to_string()),
+        id: "consent-malformed".to_string(),
+        realm_id: "realm-malformed-ciam".to_string(),
+        user_id: "user-malformed".to_string(),
+        client_id: "client-malformed-ciam".to_string(),
+        granted_claims: vec!["email".to_string()],
+        terms_version: None,
+        granted_at_epoch_seconds: 1_800_000_000,
+        revoked: false,
+    })
+    .await
+    .expect("store CIAM consent failed");
+
+    let pool = sqlx::SqlitePool::connect(&url)
+        .await
+        .expect("connect fixture pool");
+    sqlx::query("UPDATE ciam_consent_grants SET granted_claims_json = 'not json' WHERE id = $1")
+        .bind("consent-malformed")
+        .execute(&pool)
+        .await
+        .expect("corrupt stored granted_claims_json");
+    pool.close().await;
+
+    let error = repo
+        .list_ciam_consent_grants(
+            &RealmId::from("realm-malformed-ciam"),
+            "user-malformed",
+            Some("client-malformed-ciam"),
+        )
+        .await
+        .expect_err("malformed stored JSON must fail closed");
+    assert!(
+        matches!(error, qid_core::QidError::Storage { .. }),
+        "expected a storage error, got {error:?}"
+    );
+    repo.close().await;
+}

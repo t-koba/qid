@@ -52,11 +52,65 @@ Backend selection:
 - `sqlite:*` or `postgres:*`: SQL backend.
 - Any other path: file-backed JSON backend.
 
-The file store is one versioned JSON document. The daemon refuses unversioned or
-unsupported documents instead of rewriting them. On Unix, store and replacement
-files are requested with owner-only mode (`0600`); a restrictive umask may narrow
-it further. Run `qidd` as the dedicated service identity that must access the
-store. Other platforms use the filesystem's inherited access controls.
+The file store is one versioned JSON document. The daemon opens only the current
+format and refuses unversioned or unsupported documents instead of rewriting
+them. On Unix, store and replacement files are requested with owner-only mode
+(`0600`); a restrictive umask may narrow it further. Run `qidd` as the dedicated
+service identity that must access the store. Other platforms use the filesystem's
+inherited access controls.
+
+### One-time file-store upgrade
+
+For an unversioned file created by an earlier qid, convert it offline before
+starting the current daemon. This is not a runtime migration. The pinned
+`qid-file-store-migrate` tool at revision
+`76767aaa1b1f47037aadbc2a04e865b690697153` is the last revision that contains
+that converter; a converted sample was verified to open with the current file
+backend. It accepts only an unversioned legacy store. It does not convert a
+versioned store with an unsupported format version.
+
+Stop `qidd` and every other writer first. Keep the previous binary and
+configuration available for rollback. Make a protected, untouched backup of the
+original store and a separate working copy. Apply any applicable
+file-store prerequisites below to the working copy, not the backup. Treat every
+copy as sensitive identity data. For example, on Unix:
+
+```sh
+umask 077
+test ! -e /path/to/qid-before-upgrade.json
+test ! -e /path/to/qid-working.json
+cp /path/to/qid.json /path/to/qid-before-upgrade.json
+cp /path/to/qid-before-upgrade.json /path/to/qid-working.json
+```
+
+From a full qid Git checkout that contains the pinned commit, build the
+converter in a detached worktree and write to a new path that does not already
+exist:
+
+```sh
+git worktree add --detach /tmp/qid-file-store-converter 76767aaa1b1f47037aadbc2a04e865b690697153
+cargo run --locked --manifest-path /tmp/qid-file-store-converter/qid-migrate/Cargo.toml \
+  --bin qid-file-store-migrate -- \
+  --input /path/to/qid-working.json --output /path/to/qid-current.json
+git worktree remove /tmp/qid-file-store-converter
+```
+
+The converter leaves its input unchanged and creates a separate current-format
+file after validation. It rejects duplicate keys, unknown fields, and invalid or
+ambiguous records; it normalizes recognized record keys and legacy DCR counters.
+Recognized legacy AAuth enrollments are preserved but remain unusable for
+authentication; they can be listed or revoked through the existing admin paths.
+Do not discard identity records or bypass validation when conversion fails: keep
+the original backup and resolve only the documented prerequisite or data issue
+before retrying with a new output path.
+
+Configure `storage.primary.url` to the converted path and back up that
+current-format file before its first write. If conversion or startup fails before
+cutover, restore the old binary and configuration with the untouched original
+store; the current daemon intentionally cannot open that backup. After current
+qid has accepted writes, recover from a current-format backup instead of trying
+to reopen newer data with an older binary. Keep the original backup until the
+new deployment is verified and the normal backup policy covers the new file.
 
 `qidd` runs SQL migrations during repository connect. For explicit migration planning:
 

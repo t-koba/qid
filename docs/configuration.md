@@ -585,7 +585,8 @@ read as a configuration override instead of a storage URL. The samples use
 `DATABASE_URL` and `STORAGE_CACHE_URL`.
 
 The file-backed JSON store uses one versioned format; the daemon refuses any
-other version instead of converting it.
+other version instead of converting it. For a one-time offline upgrade from an
+unversioned store, see [file-store upgrade](operations.md#one-time-file-store-upgrade).
 
 `storage.file.flush_mode` controls the file-backed JSON backend:
 

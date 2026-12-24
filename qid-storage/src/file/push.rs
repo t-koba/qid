@@ -491,13 +491,10 @@ impl FileRepository {
             for (id, row) in &s.push.authenticators {
                 state::authenticator_record(row, id)?;
                 let r = row.authenticator();
-                if state::registration_counts_toward_quota(
-                    r,
-                    &a.realm_id,
-                    &a.user_id,
-                    registration_issued(s, id, row)?,
-                    start,
-                ) {
+                if r.realm_id == a.realm_id
+                    && r.user_id == a.user_id
+                    && registration_issued(s, id, row)? >= start
+                {
                     count += 1;
                 }
             }
@@ -556,12 +553,10 @@ impl FileRepository {
                 if row.id != *id {
                     return Err(state::corrupt());
                 }
-                if state::login_counts_toward_quota(
-                    row,
-                    &expected.realm_id,
-                    &expected.user_id,
-                    expected.purpose,
-                ) {
+                if row.realm_id == expected.realm_id
+                    && row.user_id == expected.user_id
+                    && row.purpose == expected.purpose
+                {
                     count += state::send_count(row, login_issued(s, id, row)?, start)?;
                 }
             }
@@ -621,7 +616,10 @@ impl FileRepository {
                 if row.id != *id {
                     return Err(state::corrupt());
                 }
-                if state::login_counts_toward_quota(row, &c.realm_id, &c.user_id, c.purpose) {
+                if row.realm_id == c.realm_id
+                    && row.user_id == c.user_id
+                    && row.purpose == c.purpose
+                {
                     count += u128::from(state::send_count(row, login_issued(s, id, row)?, start)?);
                 }
             }

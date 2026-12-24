@@ -54,9 +54,10 @@ pub trait CiamRepository: Send + Sync + 'static {
     /// Startup migration backfills every pending row across all bindings, so
     /// this lookup is a single indexed read of the current form; a NULL row
     /// stays invisible to it until that backfill runs.
-    /// The file backend derives the same lookup on load, excluding rows
-    /// that fail current enrollment validation: such legacy rows stay
-    /// persisted and listable/revocable but never authenticate.
+    /// The file backend derives the same lookup on load. A stored
+    /// enrollment failing current validation is corruption in both
+    /// backends: the file backend refuses to open and SQL reads return an
+    /// internal error.
     async fn aauth_agent_enrollment_by_thumbprint(
         &self,
         realm: &qid_core::tenant::RealmId,
@@ -72,9 +73,9 @@ pub trait CiamRepository: Send + Sync + 'static {
         user_id: &str,
     ) -> QidResult<Vec<qid_core::aauth::AgentEnrollment>>;
     /// List every enrollment under an issuer in deterministic
-    /// `(user_id, agent_id)` order, including revoked rows and legacy rows
-    /// failing current validation (admin-visible; never use this for
-    /// authentication, use the thumbprint lookup instead).
+    /// `(user_id, agent_id)` order, including revoked rows (admin-visible;
+    /// never use this for authentication, use the thumbprint lookup
+    /// instead).
     async fn list_aauth_agent_enrollments_by_issuer(
         &self,
         realm: &qid_core::tenant::RealmId,

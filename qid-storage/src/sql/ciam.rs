@@ -60,8 +60,6 @@ impl CiamRepository for SqlRepository {
         user_id: &str,
         client_id: Option<&str>,
     ) -> QidResult<Vec<CiamConsentGrant>> {
-        // The WHERE/ORDER BY below express `domain::ciam_consent_grant_listed`
-        // and `domain::cmp_ciam_consent_grant_listing`; keep them in step.
         let rows: Vec<CiamConsentGrantRow> = if let Some(client_id) = client_id {
             sqlx::query_as(
                 "SELECT * FROM ciam_consent_grants WHERE realm_id = $1 AND user_id = $2 AND client_id = $3 ORDER BY granted_at_epoch_seconds DESC, id ASC",
@@ -146,8 +144,6 @@ impl CiamRepository for SqlRepository {
         attempted_at: u64,
         max_attempts: u32,
     ) -> QidResult<()> {
-        // The guarded UPDATE below is the SQL expression of
-        // `domain::ciam_challenge_attemptable`; keep the two in step.
         let result = sqlx::query(
             "UPDATE ciam_verification_challenges SET attempt_count = attempt_count + 1, consumed_at_epoch_seconds = CASE WHEN $1 != 0 THEN $2 ELSE consumed_at_epoch_seconds END WHERE realm_id = $3 AND id = $4 AND code_hash = $5 AND consumed_at_epoch_seconds IS NULL AND expires_at_epoch_seconds >= $6 AND attempt_count < $7",
         )
@@ -196,8 +192,6 @@ impl CiamRepository for SqlRepository {
         let mut tx = self.pool.begin().await.map_err(storage_to_qid_error)?;
         // The first statement obtains the challenge write lock; no pre-read
         // authorization or optimistic consume can race a competing confirmation.
-        // Its predicates and EXISTS express `domain::ciam_email_verification_eligible`
-        // plus `domain::user_holds_challenge_address`; keep them in step.
         let row: Option<CiamVerificationChallengeRow> = sqlx::query_as(
             "UPDATE ciam_verification_challenges SET attempt_count = attempt_count + 1 WHERE realm_id = $1 AND id = $2 AND user_id = $3 AND channel = 'email' AND purpose = 'email_verification' AND consumed_at_epoch_seconds IS NULL AND expires_at_epoch_seconds >= $4 AND attempt_count < $5 AND EXISTS (SELECT 1 FROM users WHERE users.id = ciam_verification_challenges.user_id AND users.realm_id = ciam_verification_challenges.realm_id AND users.email = ciam_verification_challenges.address) RETURNING *"
         ).bind(realm_id.as_str()).bind(id).bind(user_id).bind(attempted_at_i64).bind(i64::from(max_attempts))
@@ -412,8 +406,6 @@ impl CiamRepository for SqlRepository {
         realm_id: &RealmId,
         user_id: &str,
     ) -> QidResult<Vec<CiamIdentityLink>> {
-        // The WHERE/ORDER BY below express `domain::ciam_identity_link_listed`
-        // and `domain::cmp_ciam_identity_link_listing`; keep them in step.
         let rows: Vec<CiamIdentityLinkRow> = sqlx::query_as(
             "SELECT * FROM ciam_identity_links WHERE realm_id = $1 AND user_id = $2 ORDER BY linked_at_epoch_seconds DESC, id ASC",
         )
@@ -446,7 +438,6 @@ impl CiamRepository for SqlRepository {
         provider: &str,
         external_subject: &str,
     ) -> QidResult<Option<CiamIdentityLink>> {
-        // The WHERE clause expresses `domain::ciam_identity_link_resolves`.
         let row: Option<CiamIdentityLinkRow> = sqlx::query_as(
             "SELECT * FROM ciam_identity_links WHERE realm_id = $1 AND provider = $2 AND external_subject = $3 AND verified = 1",
         )

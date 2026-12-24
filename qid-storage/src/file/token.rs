@@ -341,10 +341,14 @@ impl TokenRepository for FileRepository {
         let mut families: Vec<TokenFamily> = store
             .token_families
             .values()
-            .filter(|f| crate::domain::token_family_listed(f, realm_id, user_id, client_id))
+            .filter(|f| {
+                f.realm_id == realm_id
+                    && user_id.is_none_or(|uid| f.user_id == uid)
+                    && client_id.is_none_or(|cid| f.client_id == cid)
+            })
             .cloned()
             .collect();
-        families.sort_by(crate::domain::cmp_token_family_listing);
+        families.sort_by_key(|f| std::cmp::Reverse(f.issued_at));
         Ok(families)
     }
 
@@ -357,10 +361,12 @@ impl TokenRepository for FileRepository {
         let mut families: Vec<TokenFamily> = store
             .token_families
             .values()
-            .filter(|family| crate::domain::token_family_for_session(family, realm_id, session_id))
+            .filter(|family| {
+                family.realm_id == realm_id && family.session_id.as_deref() == Some(session_id)
+            })
             .cloned()
             .collect();
-        families.sort_by(crate::domain::cmp_token_family_listing);
+        families.sort_by_key(|f| std::cmp::Reverse(f.issued_at));
         Ok(families)
     }
 

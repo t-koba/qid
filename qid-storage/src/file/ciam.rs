@@ -51,11 +51,17 @@ impl CiamRepository for FileRepository {
             .ciam_consent_grants
             .values()
             .filter(|grant| {
-                crate::domain::ciam_consent_grant_listed(grant, &realm_id.0, user_id, client_id)
+                grant.realm_id == realm_id.0
+                    && grant.user_id == user_id
+                    && client_id.is_none_or(|cid| grant.client_id == cid)
             })
             .cloned()
             .collect::<Vec<_>>();
-        grants.sort_by(crate::domain::cmp_ciam_consent_grant_listing);
+        grants.sort_by(|a, b| {
+            b.granted_at_epoch_seconds
+                .cmp(&a.granted_at_epoch_seconds)
+                .then_with(|| a.id.cmp(&b.id))
+        });
         Ok(grants)
     }
 
@@ -142,12 +148,13 @@ impl CiamRepository for FileRepository {
                 .ok_or_else(|| QidError::NotFound {
                     resource: crate::domain::resource::ciam_verification_challenge(&id),
                 })?;
-            if !crate::domain::ciam_challenge_attemptable(
-                challenge,
-                &expected_code_hash,
-                attempted_at,
-                max_attempts,
-            ) {
+            if !(qid_core::util::constant_time_eq(
+                challenge.code_hash.as_bytes(),
+                expected_code_hash.as_bytes(),
+            ) && challenge.consumed_at_epoch_seconds.is_none()
+                && attempted_at <= challenge.expires_at_epoch_seconds
+                && challenge.attempt_count < max_attempts)
+            {
                 return Err(QidError::Conflict {
                     message: crate::domain::conflict::ciam_verification_challenge_unavailable(),
                 });
@@ -198,13 +205,13 @@ impl CiamRepository for FileRepository {
                 .ciam_verification_challenges
                 .get(&id)
                 .filter(|c| {
-                    crate::domain::ciam_email_verification_eligible(
-                        c,
-                        &realm_id.0,
-                        &user_id,
-                        attempted_at,
-                        max_attempts,
-                    )
+                    c.realm_id == realm_id.0
+                        && c.user_id == user_id
+                        && c.channel == "email"
+                        && c.purpose == "email_verification"
+                        && c.consumed_at_epoch_seconds.is_none()
+                        && attempted_at <= c.expires_at_epoch_seconds
+                        && c.attempt_count < max_attempts
                 })
                 .cloned()
             else {
@@ -213,7 +220,10 @@ impl CiamRepository for FileRepository {
             let Some(user) = store
                 .users
                 .get(&user_id)
-                .filter(|u| crate::domain::user_holds_challenge_address(u, &challenge))
+                .filter(|u| {
+                    u.realm_id == challenge.realm_id
+                        && u.email.as_deref() == Some(challenge.address.as_str())
+                })
                 .cloned()
             else {
                 return Ok(false);
@@ -498,10 +508,14 @@ impl CiamRepository for FileRepository {
         let mut links = store
             .ciam_identity_links
             .values()
-            .filter(|link| crate::domain::ciam_identity_link_listed(link, &realm_id.0, user_id))
+            .filter(|link| link.realm_id == realm_id.0 && link.user_id == user_id)
             .cloned()
             .collect::<Vec<_>>();
-        links.sort_by(crate::domain::cmp_ciam_identity_link_listing);
+        links.sort_by(|a, b| {
+            b.linked_at_epoch_seconds
+                .cmp(&a.linked_at_epoch_seconds)
+                .then_with(|| a.id.cmp(&b.id))
+        });
         Ok(links)
     }
 
@@ -526,12 +540,10 @@ impl CiamRepository for FileRepository {
     ) -> QidResult<Option<CiamIdentityLink>> {
         let store = self.store.read().await;
         let matches = store.ciam_identity_links.values().filter(|link| {
-            crate::domain::ciam_identity_link_resolves(
-                link,
-                &realm_id.0,
-                provider,
-                external_subject,
-            )
+            link.verified
+                && link.realm_id == realm_id.0
+                && link.provider == provider
+                && link.external_subject == external_subject
         });
         Ok(unique_match(matches, "ambiguous verified CIAM external subject")?.cloned())
     }

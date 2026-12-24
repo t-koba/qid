@@ -297,8 +297,6 @@ impl TokenRepository for SqlRepository {
         user_id: Option<&str>,
         client_id: Option<&str>,
     ) -> QidResult<Vec<TokenFamily>> {
-        // The WHERE/ORDER BY below express `domain::token_family_listed`
-        // and `domain::cmp_token_family_listing`; keep them in step.
         let (statement, filters) = match (user_id, client_id) {
             (Some(uid), Some(cid)) => (
                 "SELECT * FROM token_families WHERE realm_id = $1 AND user_id = $2 AND client_id = $3 ORDER BY issued_at DESC",

@@ -133,7 +133,6 @@ async fn save_login(
 
 // Caller holds the owner/purpose admission lock. Rows issued before the window
 // can still contain a resend: select on immutable expiry, not original issuance.
-// The WHERE clause selects exactly `state::login_counts_toward_quota` members.
 async fn login_send_count(
     tx: &mut sqlx::Transaction<'_, sqlx::Any>,
     c: &PushLoginChallenge,
@@ -473,8 +472,6 @@ impl SqlRepository {
             return Err(state::conflict());
         }
         let issued = clock.sample();
-        // The guarded INSERT's COUNT subquery expresses
-        // `state::registration_counts_toward_quota`; keep them in step.
         let start = state::quota_window_start(
             challenge.authenticator.created_at,
             challenge.expires_at,

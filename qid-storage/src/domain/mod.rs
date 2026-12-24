@@ -7,99 +7,10 @@ use qid_core::{
     aauth::{PersonTokenInteraction, PersonTokenInteractionStatus},
     models::{
         AppCatalogEntry, AuditEvent, AuthorizationCode, BackchannelAuthenticationGrant,
-        CiamConsentGrant, CiamIdentityLink, CiamVerificationChallengeRecord,
-        DeviceAuthorizationGrant, MarketplaceConnectorType, TokenFamily, User,
+        CiamConsentGrant, CiamIdentityLink, DeviceAuthorizationGrant, MarketplaceConnectorType,
+        TokenFamily, User,
     },
 };
-
-/// Whether a token family belongs to a realm listing, optionally narrowed
-/// to one user and/or client. The SQL backend expresses the same
-/// membership in its WHERE clause.
-pub(crate) fn token_family_listed(
-    family: &TokenFamily,
-    realm_id: &str,
-    user_id: Option<&str>,
-    client_id: Option<&str>,
-) -> bool {
-    family.realm_id == realm_id
-        && user_id.is_none_or(|uid| family.user_id == uid)
-        && client_id.is_none_or(|cid| family.client_id == cid)
-}
-
-/// Whether a token family belongs to one session's listing in a realm.
-pub(crate) fn token_family_for_session(
-    family: &TokenFamily,
-    realm_id: &str,
-    session_id: &str,
-) -> bool {
-    family.realm_id == realm_id && family.session_id.as_deref() == Some(session_id)
-}
-
-/// Listing order for token families: newest issued first. Mirrors the SQL
-/// backend's `ORDER BY issued_at DESC`.
-pub(crate) fn cmp_token_family_listing(a: &TokenFamily, b: &TokenFamily) -> std::cmp::Ordering {
-    b.issued_at.cmp(&a.issued_at)
-}
-
-/// Whether a CIAM consent grant belongs to a realm/user listing, optionally
-/// narrowed to one client.
-pub(crate) fn ciam_consent_grant_listed(
-    grant: &CiamConsentGrant,
-    realm_id: &str,
-    user_id: &str,
-    client_id: Option<&str>,
-) -> bool {
-    grant.realm_id == realm_id
-        && grant.user_id == user_id
-        && client_id.is_none_or(|cid| grant.client_id == cid)
-}
-
-/// Listing order for consent grants: granted-at descending, then id
-/// ascending. Mirrors the SQL backend's ORDER BY.
-pub(crate) fn cmp_ciam_consent_grant_listing(
-    a: &CiamConsentGrant,
-    b: &CiamConsentGrant,
-) -> std::cmp::Ordering {
-    b.granted_at_epoch_seconds
-        .cmp(&a.granted_at_epoch_seconds)
-        .then_with(|| a.id.cmp(&b.id))
-}
-
-/// Whether an identity link belongs to a realm/user listing. The SQL
-/// backend expresses the same membership in its WHERE clause.
-pub(crate) fn ciam_identity_link_listed(
-    link: &CiamIdentityLink,
-    realm_id: &str,
-    user_id: &str,
-) -> bool {
-    link.realm_id == realm_id && link.user_id == user_id
-}
-
-/// Listing order for identity links: most recently linked first, then id.
-/// Mirrors the SQL backend's ORDER BY.
-pub(crate) fn cmp_ciam_identity_link_listing(
-    a: &CiamIdentityLink,
-    b: &CiamIdentityLink,
-) -> std::cmp::Ordering {
-    b.linked_at_epoch_seconds
-        .cmp(&a.linked_at_epoch_seconds)
-        .then_with(|| a.id.cmp(&b.id))
-}
-
-/// Whether a link resolves an external subject for authentication: only
-/// verified links, in this realm, for this provider and subject. The SQL
-/// backend expresses the same membership in its WHERE clause.
-pub(crate) fn ciam_identity_link_resolves(
-    link: &CiamIdentityLink,
-    realm_id: &str,
-    provider: &str,
-    external_subject: &str,
-) -> bool {
-    link.verified
-        && link.realm_id == realm_id
-        && link.provider == provider
-        && link.external_subject == external_subject
-}
 
 /// Audit actions recorded for the CIAM and aauth transitions below.
 pub(crate) const CIAM_ATTESTATION_PUT: &str = "ciam.attestation.put";
@@ -284,56 +195,6 @@ pub fn validate_ciam_consent_grant_state(grant: &CiamConsentGrant) -> QidResult<
         });
     }
     Ok(())
-}
-
-/// Whether an attempt may be recorded against a verification challenge:
-/// the presented code hash equals the stored one (compared in constant
-/// time), the challenge is unconsumed and unexpired at the attempt
-/// instant (expiry is inclusive), and its attempt budget is not exhausted.
-/// The SQL backend expresses the same rule as its guarded UPDATE's
-/// WHERE clause; realm ownership is decided by the caller's lookup.
-pub(crate) fn ciam_challenge_attemptable(
-    challenge: &CiamVerificationChallengeRecord,
-    expected_code_hash: &str,
-    attempted_at: u64,
-    max_attempts: u32,
-) -> bool {
-    qid_core::util::constant_time_eq(
-        challenge.code_hash.as_bytes(),
-        expected_code_hash.as_bytes(),
-    ) && challenge.consumed_at_epoch_seconds.is_none()
-        && attempted_at <= challenge.expires_at_epoch_seconds
-        && challenge.attempt_count < max_attempts
-}
-
-/// Whether a challenge may be confirmed as an email verification: it is
-/// bound to this realm and user, on the email channel for the
-/// email-verification purpose, unconsumed, unexpired at the attempt
-/// instant (expiry is inclusive), and under the attempt limit. The SQL
-/// backend expresses the same rule as its guarded UPDATE's WHERE clause.
-pub(crate) fn ciam_email_verification_eligible(
-    challenge: &CiamVerificationChallengeRecord,
-    realm_id: &str,
-    user_id: &str,
-    attempted_at: u64,
-    max_attempts: u32,
-) -> bool {
-    challenge.realm_id == realm_id
-        && challenge.user_id == user_id
-        && challenge.channel == "email"
-        && challenge.purpose == "email_verification"
-        && challenge.consumed_at_epoch_seconds.is_none()
-        && attempted_at <= challenge.expires_at_epoch_seconds
-        && challenge.attempt_count < max_attempts
-}
-
-/// Whether `user` is the current holder of the challenge's address: same
-/// realm as the challenge and the challenged address as its stored email.
-pub(crate) fn user_holds_challenge_address(
-    user: &User,
-    challenge: &CiamVerificationChallengeRecord,
-) -> bool {
-    user.realm_id == challenge.realm_id && user.email.as_deref() == Some(challenge.address.as_str())
 }
 
 /// Validate identity link state transitions.

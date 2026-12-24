@@ -1,5 +1,10 @@
 use super::*;
 
+fn pkce_pair() -> (String, String) {
+    let verifier = "A".repeat(43);
+    (util::sha256_base64url(&verifier), verifier)
+}
+
 #[tokio::test]
 async fn refresh_rejects_foreign_authenticated_caller_without_consuming() {
     // RFC 6749 section 6: only the owning client may redeem its family.
@@ -102,6 +107,7 @@ async fn authorization_code_carries_session_into_family() {
     // family, so logout reaches it.
     let (state, repo) = setup_state().await;
     let now = util::now_seconds();
+    let (challenge, verifier) = pkce_pair();
     let client = refresh_test_client(
         "code-sess-id",
         "code-sess-client",
@@ -127,8 +133,8 @@ async fn authorization_code_carries_session_into_family() {
         auth_time: None,
         acr: None,
         amr: Vec::new(),
-        code_challenge: None,
-        code_challenge_method: None,
+        code_challenge: Some(challenge),
+        code_challenge_method: Some("S256".to_string()),
         scopes: vec!["openid".to_string()],
         resource: Vec::new(),
         authorization_details: None,
@@ -144,6 +150,7 @@ async fn authorization_code_carries_session_into_family() {
         grant_type: "authorization_code".to_string(),
         code: Some(code.to_string()),
         redirect_uri: Some("https://app.example.com/callback".to_string()),
+        code_verifier: Some(verifier),
         ..Default::default()
     };
     let issued = authorization_code_grant(&state, &req, &client, None)
@@ -183,6 +190,7 @@ async fn initial_issuance_caps_access_at_family_deadline() {
     let (state, repo) = state_with_config(config).await;
     create_test_realm(&repo, "test", "https://id.example.com").await;
     let now = util::now_seconds();
+    let (challenge, verifier) = pkce_pair();
     let client = refresh_test_client("cap-id", "cap-client", ClientType::Public, "none");
     repo.create_client(&client).await.unwrap();
     let user = refresh_test_user("cap-user");
@@ -202,8 +210,8 @@ async fn initial_issuance_caps_access_at_family_deadline() {
         auth_time: None,
         acr: None,
         amr: Vec::new(),
-        code_challenge: None,
-        code_challenge_method: None,
+        code_challenge: Some(challenge),
+        code_challenge_method: Some("S256".to_string()),
         scopes: vec!["openid".to_string()],
         resource: Vec::new(),
         authorization_details: None,
@@ -219,6 +227,7 @@ async fn initial_issuance_caps_access_at_family_deadline() {
         grant_type: "authorization_code".to_string(),
         code: Some(code.to_string()),
         redirect_uri: Some("https://app.example.com/callback".to_string()),
+        code_verifier: Some(verifier),
         ..Default::default()
     };
     let issued = authorization_code_grant(&state, &req, &client, None)
@@ -253,6 +262,7 @@ async fn initial_issuance_reports_refresh_expiration_values() {
         .tokens
         .refresh_token_ttl_seconds;
     let now = util::now_seconds();
+    let (challenge, verifier) = pkce_pair();
     let client = refresh_test_client("exp-id", "exp-client", ClientType::Public, "none");
     repo.create_client(&client).await.unwrap();
     let user = refresh_test_user("exp-user");
@@ -272,8 +282,8 @@ async fn initial_issuance_reports_refresh_expiration_values() {
         auth_time: None,
         acr: None,
         amr: Vec::new(),
-        code_challenge: None,
-        code_challenge_method: None,
+        code_challenge: Some(challenge),
+        code_challenge_method: Some("S256".to_string()),
         scopes: vec!["openid".to_string()],
         resource: Vec::new(),
         authorization_details: None,
@@ -289,6 +299,7 @@ async fn initial_issuance_reports_refresh_expiration_values() {
         grant_type: "authorization_code".to_string(),
         code: Some(code.to_string()),
         redirect_uri: Some("https://app.example.com/callback".to_string()),
+        code_verifier: Some(verifier),
         ..Default::default()
     };
     // Durations are sampled at response generation, so a seconds

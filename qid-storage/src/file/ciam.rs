@@ -201,13 +201,13 @@ impl CiamRepository for FileRepository {
                 .ciam_verification_challenges
                 .get(&id)
                 .filter(|c| {
-                    c.realm_id == realm_id.0
-                        && c.user_id == user_id
-                        && c.channel == "email"
-                        && c.purpose == "email_verification"
-                        && c.consumed_at_epoch_seconds.is_none()
-                        && attempted_at <= c.expires_at_epoch_seconds
-                        && c.attempt_count < max_attempts
+                    crate::domain::ciam_email_verification_eligible(
+                        c,
+                        &realm_id.0,
+                        &user_id,
+                        attempted_at,
+                        max_attempts,
+                    )
                 })
                 .cloned()
             else {
@@ -216,10 +216,7 @@ impl CiamRepository for FileRepository {
             let Some(user) = store
                 .users
                 .get(&user_id)
-                .filter(|u| {
-                    u.realm_id == realm_id.0
-                        && u.email.as_deref() == Some(challenge.address.as_str())
-                })
+                .filter(|u| crate::domain::user_holds_challenge_address(u, &challenge))
                 .cloned()
             else {
                 return Ok(false);

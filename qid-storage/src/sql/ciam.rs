@@ -194,6 +194,8 @@ impl CiamRepository for SqlRepository {
         let mut tx = self.pool.begin().await.map_err(storage_to_qid_error)?;
         // The first statement obtains the challenge write lock; no pre-read
         // authorization or optimistic consume can race a competing confirmation.
+        // Its predicates and EXISTS express `domain::ciam_email_verification_eligible`
+        // plus `domain::user_holds_challenge_address`; keep them in step.
         let row: Option<CiamVerificationChallengeRow> = sqlx::query_as(
             "UPDATE ciam_verification_challenges SET attempt_count = attempt_count + 1 WHERE realm_id = $1 AND id = $2 AND user_id = $3 AND channel = 'email' AND purpose = 'email_verification' AND consumed_at_epoch_seconds IS NULL AND expires_at_epoch_seconds >= $4 AND attempt_count < $5 AND EXISTS (SELECT 1 FROM users WHERE users.id = ciam_verification_challenges.user_id AND users.realm_id = ciam_verification_challenges.realm_id AND users.email = ciam_verification_challenges.address) RETURNING *"
         ).bind(realm_id.as_str()).bind(id).bind(user_id).bind(attempted_at_i64).bind(i64::from(max_attempts))

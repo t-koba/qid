@@ -217,6 +217,36 @@ pub(crate) fn ciam_challenge_attemptable(
         && challenge.attempt_count < max_attempts
 }
 
+/// Whether a challenge may be confirmed as an email verification: it is
+/// bound to this realm and user, on the email channel for the
+/// email-verification purpose, unconsumed, unexpired at the attempt
+/// instant (expiry is inclusive), and under the attempt limit. The SQL
+/// backend expresses the same rule as its guarded UPDATE's WHERE clause.
+pub(crate) fn ciam_email_verification_eligible(
+    challenge: &CiamVerificationChallengeRecord,
+    realm_id: &str,
+    user_id: &str,
+    attempted_at: u64,
+    max_attempts: u32,
+) -> bool {
+    challenge.realm_id == realm_id
+        && challenge.user_id == user_id
+        && challenge.channel == "email"
+        && challenge.purpose == "email_verification"
+        && challenge.consumed_at_epoch_seconds.is_none()
+        && attempted_at <= challenge.expires_at_epoch_seconds
+        && challenge.attempt_count < max_attempts
+}
+
+/// Whether `user` is the current holder of the challenge's address: same
+/// realm as the challenge and the challenged address as its stored email.
+pub(crate) fn user_holds_challenge_address(
+    user: &User,
+    challenge: &CiamVerificationChallengeRecord,
+) -> bool {
+    user.realm_id == challenge.realm_id && user.email.as_deref() == Some(challenge.address.as_str())
+}
+
 /// Validate identity link state transitions.
 ///
 /// Existing IDs retain their owner and identity key, and cannot revert to unverified.

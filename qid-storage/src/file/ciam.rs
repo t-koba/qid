@@ -674,20 +674,18 @@ impl CiamRepository for FileRepository {
         let mut store = self.store.write().await;
         let key = scoped_record_key(&profile.realm_id, &profile.user_id);
         let incumbent = store.ciam_profiles.get(&key);
-        // Preserve legacy file snapshots that already contain duplicate IDs
-        // across distinct owners; only a new owner attempting that ID conflicts.
-        if incumbent.is_none() {
-            for stored in store
-                .ciam_profiles
-                .values()
-                .filter(|stored| stored.id == profile.id)
-            {
-                crate::ownership::ensure_same_binding(
-                    Some((&stored.realm_id, &stored.user_id)),
-                    (&profile.realm_id, &profile.user_id),
-                    || crate::domain::conflict::ciam_profile_owner(&profile.id),
-                )?;
-            }
+        // An ID held under another owner conflicts. Duplicate IDs across
+        // owners cannot exist in memory: load refuses such snapshots.
+        for stored in store
+            .ciam_profiles
+            .values()
+            .filter(|stored| stored.id == profile.id)
+        {
+            crate::ownership::ensure_same_binding(
+                Some((&stored.realm_id, &stored.user_id)),
+                (&profile.realm_id, &profile.user_id),
+                || crate::domain::conflict::ciam_profile_owner(&profile.id),
+            )?;
         }
         crate::ownership::ensure_same_binding(
             incumbent.map(|stored| (&stored.id, &stored.realm_id, &stored.user_id)),

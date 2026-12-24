@@ -124,6 +124,27 @@ pub(in crate::file) fn index_loaded_store(store: &mut Store) -> QidResult<bool> 
             .admin_elevation_expiries
             .insert((row.elevation_expires_at, id.clone()));
     }
+    // Duplicate profile IDs across distinct owners are corruption: SQL
+    // primary keys cannot represent that state, and puts already refuse
+    // new foreign bindings.
+    {
+        let mut profile_owners: std::collections::HashMap<&str, (&str, &str)> =
+            std::collections::HashMap::new();
+        for profile in store.ciam_profiles.values() {
+            match profile_owners.get(profile.id.as_str()) {
+                Some(owner) if *owner != (profile.realm_id.as_str(), profile.user_id.as_str()) => {
+                    return Err(QidError::Internal {
+                        message: "duplicate CIAM progressive profile id".into(),
+                    });
+                }
+                Some(_) => {}
+                None => {
+                    profile_owners
+                        .insert(profile.id.as_str(), (&profile.realm_id, &profile.user_id));
+                }
+            }
+        }
+    }
     let mut rekeyed = rekey_records(
         &mut store.ciam_profiles,
         |p| scoped_record_key(&p.realm_id, &p.user_id),

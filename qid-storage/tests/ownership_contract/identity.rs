@@ -110,6 +110,66 @@ async fn file_client_lookup_rejects_legacy_ambiguous_identity_without_changes() 
 }
 
 #[tokio::test]
+async fn file_store_rejects_duplicate_ciam_profile_ids_across_owners_on_open() {
+    use qid_core::tenant::{RealmId, TenantId};
+    use qid_storage::{CiamRepository, FileRepository, RealmRepository};
+
+    let dir = tempfile::tempdir().expect("create isolated profile fixture directory");
+    let path = dir.path().join("store.json");
+    let repo = FileRepository::new(path.to_str().expect("test path is not UTF-8"))
+        .await
+        .expect("create file repository");
+    repo.migrate().await.expect("migrate file repository");
+    let realm = RealmId::from("realm-profile-duplicate-id");
+    repo.create_realm(
+        &TenantId::from("tenant-profile-duplicate-id"),
+        &realm,
+        "https://profile-duplicate.example.com",
+        Some("Profile Duplicate Realm"),
+    )
+    .await
+    .expect("create profile-duplicate realm");
+    let profile = qid_core::CiamProgressiveProfile {
+        id: "shared-profile-id".to_string(),
+        realm_id: realm.0.clone(),
+        user_id: "user-profile-one".to_string(),
+        profile_json: serde_json::json!({"name": "One"}),
+        passwordless_migrated_at: None,
+        created_at: 100,
+        updated_at: 100,
+    };
+    repo.store_ciam_progressive_profile(&profile)
+        .await
+        .expect("store incumbent profile");
+    drop(repo);
+
+    // The same profile ID under a second owner: a shape SQL primary keys
+    // cannot represent and puts already refuse for new owners.
+    let duplicate_key = format!("{}:{}{}", realm.0.len(), realm.0, "user-profile-two");
+    let mut fixture: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).expect("read persisted profile fixture"))
+            .expect("parse persisted profile fixture");
+    let mut duplicate = serde_json::to_value(&profile).expect("serialize duplicate profile");
+    duplicate["user_id"] = serde_json::json!("user-profile-two");
+    fixture["store"]["ciam_profiles"][&duplicate_key] = duplicate;
+    std::fs::write(
+        &path,
+        serde_json::to_vec(&fixture).expect("serialize fixture"),
+    )
+    .expect("write duplicate profile fixture");
+
+    let reopened = FileRepository::new(path.to_str().expect("test path is not UTF-8")).await;
+    let opened = match reopened {
+        Ok(repo) => repo.migrate().await,
+        Err(error) => Err(error),
+    };
+    assert!(
+        opened.is_err(),
+        "a store with duplicate CIAM profile IDs across owners must not open"
+    );
+}
+
+#[tokio::test]
 async fn totp_user_uniqueness_holds_in_both_backends() {
     let sql = support::sql_repo().await;
     support::assert_totp_user_uniqueness(&sql).await;

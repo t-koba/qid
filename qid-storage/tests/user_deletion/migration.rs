@@ -95,6 +95,7 @@ async fn sql_authentication_ownership_migration_drops_orphans_and_preserves_live
         include_str!("../../migrations/20261215000001_client_registration_fence.sql"),
         include_str!("../../migrations/20261215000002_client_registration_access_tokens.sql"),
         include_str!("../../migrations/20261215000003_registration_explicit_form.sql"),
+        include_str!("../../migrations/20261225000001_ciba_notification_token.sql"),
     ] {
         sqlx::raw_sql(sql).execute(&pool).await.unwrap();
     }

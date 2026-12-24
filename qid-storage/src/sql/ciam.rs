@@ -144,6 +144,8 @@ impl CiamRepository for SqlRepository {
         attempted_at: u64,
         max_attempts: u32,
     ) -> QidResult<()> {
+        // The guarded UPDATE below is the SQL expression of
+        // `domain::ciam_challenge_attemptable`; keep the two in step.
         let result = sqlx::query(
             "UPDATE ciam_verification_challenges SET attempt_count = attempt_count + 1, consumed_at_epoch_seconds = CASE WHEN $1 != 0 THEN $2 ELSE consumed_at_epoch_seconds END WHERE realm_id = $3 AND id = $4 AND code_hash = $5 AND consumed_at_epoch_seconds IS NULL AND expires_at_epoch_seconds >= $6 AND attempt_count < $7",
         )

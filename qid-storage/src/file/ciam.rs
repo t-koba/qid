@@ -145,13 +145,12 @@ impl CiamRepository for FileRepository {
                 .ok_or_else(|| QidError::NotFound {
                     resource: crate::domain::resource::ciam_verification_challenge(&id),
                 })?;
-            if !qid_core::util::constant_time_eq(
-                challenge.code_hash.as_bytes(),
-                expected_code_hash.as_bytes(),
-            ) || challenge.consumed_at_epoch_seconds.is_some()
-                || attempted_at > challenge.expires_at_epoch_seconds
-                || challenge.attempt_count >= max_attempts
-            {
+            if !crate::domain::ciam_challenge_attemptable(
+                challenge,
+                &expected_code_hash,
+                attempted_at,
+                max_attempts,
+            ) {
                 return Err(QidError::Conflict {
                     message: crate::domain::conflict::ciam_verification_challenge_unavailable(),
                 });

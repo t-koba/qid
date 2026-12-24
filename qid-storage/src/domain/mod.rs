@@ -7,8 +7,8 @@ use qid_core::{
     aauth::{PersonTokenInteraction, PersonTokenInteractionStatus},
     models::{
         AppCatalogEntry, AuditEvent, AuthorizationCode, BackchannelAuthenticationGrant,
-        CiamConsentGrant, CiamIdentityLink, DeviceAuthorizationGrant, MarketplaceConnectorType,
-        TokenFamily, User,
+        CiamConsentGrant, CiamIdentityLink, CiamVerificationChallengeRecord,
+        DeviceAuthorizationGrant, MarketplaceConnectorType, TokenFamily, User,
     },
 };
 
@@ -195,6 +195,26 @@ pub fn validate_ciam_consent_grant_state(grant: &CiamConsentGrant) -> QidResult<
         });
     }
     Ok(())
+}
+
+/// Whether an attempt may be recorded against a verification challenge:
+/// the presented code hash equals the stored one (compared in constant
+/// time), the challenge is unconsumed and unexpired at the attempt
+/// instant (expiry is inclusive), and its attempt budget is not exhausted.
+/// The SQL backend expresses the same rule as its guarded UPDATE's
+/// WHERE clause; realm ownership is decided by the caller's lookup.
+pub(crate) fn ciam_challenge_attemptable(
+    challenge: &CiamVerificationChallengeRecord,
+    expected_code_hash: &str,
+    attempted_at: u64,
+    max_attempts: u32,
+) -> bool {
+    qid_core::util::constant_time_eq(
+        challenge.code_hash.as_bytes(),
+        expected_code_hash.as_bytes(),
+    ) && challenge.consumed_at_epoch_seconds.is_none()
+        && attempted_at <= challenge.expires_at_epoch_seconds
+        && challenge.attempt_count < max_attempts
 }
 
 /// Validate identity link state transitions.

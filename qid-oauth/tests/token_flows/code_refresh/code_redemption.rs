@@ -97,9 +97,18 @@ async fn ordinary_pkce_client_still_requires_redirect_uri() {
 
 #[tokio::test]
 async fn non_pkce_code_without_redirect_uri_still_rejected() {
-    // RFC 6749 shape kept for codes without a PKCE challenge: omission
-    // fails as an invalid code, the exact redirect_uri still redeems.
+    // A confidential client may redeem a code without PKCE, but it must
+    // still send the exact redirect_uri used by the authorization request.
     let (app, token_path, state) = setup_with_oauth(|_oauth| {}).await;
+    let mut client = base_test_client(
+        "nonpkce-client",
+        ClientType::Confidential,
+        "client_secret_post",
+        vec!["authorization_code".to_string()],
+    );
+    client.client_secret_hash = Some(util::client_secret_hash("secret"));
+    client.redirect_uris = vec!["https://app.example.com/callback".to_string()];
+    state.repo.create_client(&client).await.unwrap();
     state
         .repo
         .create_user(&User {
@@ -112,11 +121,11 @@ async fn non_pkce_code_without_redirect_uri_still_rejected() {
     state
         .repo
         .create_authorization_code(&AuthorizationCode {
-            client_registration_id: Some("client-test-client".into()),
+            client_registration_id: Some("client-nonpkce-client".into()),
             id_token_verified_claims: None,
             userinfo_verified_claims: None,
             code_hash: util::sha256_base64url(code),
-            client_id: "test-client".to_string(),
+            client_id: "nonpkce-client".to_string(),
             user_id: "omit-nonpkce-user".to_string(),
             realm_id: "test".to_string(),
             redirect_uri: "https://app.example.com/callback".to_string(),
@@ -144,7 +153,7 @@ async fn non_pkce_code_without_redirect_uri_still_rejected() {
             .uri(&token_path)
             .header("Content-Type", "application/x-www-form-urlencoded")
             .body(Body::from(format!(
-                "grant_type=authorization_code&code={}&client_id=test-client{}",
+                "grant_type=authorization_code&code={}&client_id=nonpkce-client&client_secret=secret{}",
                 urlencoding::encode(code),
                 extra,
             )))

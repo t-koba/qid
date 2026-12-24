@@ -50,15 +50,12 @@ impl CiamRepository for FileRepository {
         let mut grants = store
             .ciam_consent_grants
             .values()
-            .filter(|grant| grant.realm_id == realm_id.0 && grant.user_id == user_id)
-            .filter(|grant| client_id.is_none_or(|client_id| grant.client_id == client_id))
+            .filter(|grant| {
+                crate::domain::ciam_consent_grant_listed(grant, &realm_id.0, user_id, client_id)
+            })
             .cloned()
             .collect::<Vec<_>>();
-        grants.sort_by(|a, b| {
-            b.granted_at_epoch_seconds
-                .cmp(&a.granted_at_epoch_seconds)
-                .then_with(|| a.id.cmp(&b.id))
-        });
+        grants.sort_by(crate::domain::cmp_ciam_consent_grant_listing);
         Ok(grants)
     }
 

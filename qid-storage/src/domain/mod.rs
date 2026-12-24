@@ -12,6 +12,59 @@ use qid_core::{
     },
 };
 
+/// Whether a token family belongs to a realm listing, optionally narrowed
+/// to one user and/or client. The SQL backend expresses the same
+/// membership in its WHERE clause.
+pub(crate) fn token_family_listed(
+    family: &TokenFamily,
+    realm_id: &str,
+    user_id: Option<&str>,
+    client_id: Option<&str>,
+) -> bool {
+    family.realm_id == realm_id
+        && user_id.is_none_or(|uid| family.user_id == uid)
+        && client_id.is_none_or(|cid| family.client_id == cid)
+}
+
+/// Whether a token family belongs to one session's listing in a realm.
+pub(crate) fn token_family_for_session(
+    family: &TokenFamily,
+    realm_id: &str,
+    session_id: &str,
+) -> bool {
+    family.realm_id == realm_id && family.session_id.as_deref() == Some(session_id)
+}
+
+/// Listing order for token families: newest issued first. Mirrors the SQL
+/// backend's `ORDER BY issued_at DESC`.
+pub(crate) fn cmp_token_family_listing(a: &TokenFamily, b: &TokenFamily) -> std::cmp::Ordering {
+    b.issued_at.cmp(&a.issued_at)
+}
+
+/// Whether a CIAM consent grant belongs to a realm/user listing, optionally
+/// narrowed to one client.
+pub(crate) fn ciam_consent_grant_listed(
+    grant: &CiamConsentGrant,
+    realm_id: &str,
+    user_id: &str,
+    client_id: Option<&str>,
+) -> bool {
+    grant.realm_id == realm_id
+        && grant.user_id == user_id
+        && client_id.is_none_or(|cid| grant.client_id == cid)
+}
+
+/// Listing order for consent grants: granted-at descending, then id
+/// ascending. Mirrors the SQL backend's ORDER BY.
+pub(crate) fn cmp_ciam_consent_grant_listing(
+    a: &CiamConsentGrant,
+    b: &CiamConsentGrant,
+) -> std::cmp::Ordering {
+    b.granted_at_epoch_seconds
+        .cmp(&a.granted_at_epoch_seconds)
+        .then_with(|| a.id.cmp(&b.id))
+}
+
 /// Audit actions recorded for the CIAM and aauth transitions below.
 pub(crate) const CIAM_ATTESTATION_PUT: &str = "ciam.attestation.put";
 pub(crate) const CIAM_ATTESTATION_REVOKE: &str = "ciam.attestation.revoke";

@@ -60,6 +60,8 @@ impl CiamRepository for SqlRepository {
         user_id: &str,
         client_id: Option<&str>,
     ) -> QidResult<Vec<CiamConsentGrant>> {
+        // The WHERE/ORDER BY below express `domain::ciam_consent_grant_listed`
+        // and `domain::cmp_ciam_consent_grant_listing`; keep them in step.
         let rows: Vec<CiamConsentGrantRow> = if let Some(client_id) = client_id {
             sqlx::query_as(
                 "SELECT * FROM ciam_consent_grants WHERE realm_id = $1 AND user_id = $2 AND client_id = $3 ORDER BY granted_at_epoch_seconds DESC, id ASC",

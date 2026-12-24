@@ -2,15 +2,38 @@ use async_trait::async_trait;
 
 use super::*;
 
+struct StoredStrings(Vec<String>);
+
+impl TryFrom<String> for StoredStrings {
+    type Error = serde_json::Error;
+
+    fn try_from(json: String) -> Result<Self, Self::Error> {
+        serde_json::from_str(&json).map(Self)
+    }
+}
+
+struct StoredJson(serde_json::Value);
+
+impl TryFrom<String> for StoredJson {
+    type Error = serde_json::Error;
+
+    fn try_from(json: String) -> Result<Self, Self::Error> {
+        serde_json::from_str(&json).map(Self)
+    }
+}
+
 #[derive(sqlx::FromRow)]
 struct SsfStreamRow {
     realm_id: String,
     stream_id: String,
-    delivery_json: String,
-    events_requested_json: String,
+    #[sqlx(try_from = "String")]
+    delivery_json: StoredJson,
+    #[sqlx(try_from = "String")]
+    events_requested_json: StoredStrings,
     outbound_transmission: i32,
     transmitter_issuer: String,
-    transmitter_jwks_json: String,
+    #[sqlx(try_from = "String")]
+    transmitter_jwks_json: StoredJson,
     transmitter_alg: String,
     audience: String,
     status: String,
@@ -23,13 +46,11 @@ impl SsfStreamRow {
         SsfStreamRecord {
             realm_id: self.realm_id,
             stream_id: self.stream_id,
-            delivery_json: serde_json::from_str(&self.delivery_json)
-                .unwrap_or(serde_json::Value::Null),
-            events_requested: serde_json::from_str(&self.events_requested_json).unwrap_or_default(),
+            delivery_json: self.delivery_json.0,
+            events_requested: self.events_requested_json.0,
             outbound_transmission: self.outbound_transmission == 1,
             transmitter_issuer: self.transmitter_issuer,
-            transmitter_jwks_json: serde_json::from_str(&self.transmitter_jwks_json)
-                .unwrap_or(serde_json::Value::Null),
+            transmitter_jwks_json: self.transmitter_jwks_json.0,
             transmitter_alg: self.transmitter_alg,
             audience: self.audience,
             status: self.status,

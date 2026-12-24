@@ -569,3 +569,48 @@ async fn existing_ssf_streams_migrate_as_inbound_only() {
         .unwrap();
     assert_eq!(outbound, 0);
 }
+
+#[tokio::test]
+async fn sql_ssf_stream_with_malformed_delivery_is_an_error_not_null() {
+    let url = db_url();
+    let repo = SqlRepository::connect(&url)
+        .await
+        .expect("connect fixture database");
+    repo.migrate().await.expect("migrate fixture database");
+    repo.upsert_ssf_stream(&qid_storage::SsfStreamRecord {
+        realm_id: "realm-ssf".to_string(),
+        stream_id: "stream-1".to_string(),
+        delivery_json: serde_json::json!({"url": "https://example.com/ssf"}),
+        events_requested: vec!["session-revoked".to_string()],
+        outbound_transmission: true,
+        transmitter_issuer: "https://transmitter.example.com".to_string(),
+        transmitter_jwks_json: serde_json::json!({"keys": []}),
+        transmitter_alg: "ES256".to_string(),
+        audience: "receiver".to_string(),
+        status: "active".to_string(),
+        created_at: 1,
+        updated_at: 1,
+    })
+    .await
+    .expect("store SSF stream failed");
+
+    let pool = sqlx::SqlitePool::connect(&url)
+        .await
+        .expect("connect fixture pool");
+    sqlx::query("UPDATE ssf_streams SET delivery_json = 'not json' WHERE stream_id = $1")
+        .bind("stream-1")
+        .execute(&pool)
+        .await
+        .expect("corrupt stored delivery_json");
+    pool.close().await;
+
+    let error = repo
+        .list_ssf_streams("realm-ssf")
+        .await
+        .expect_err("malformed stored JSON must fail closed");
+    assert!(
+        matches!(error, qid_core::QidError::Storage { .. }),
+        "expected a storage error, got {error:?}"
+    );
+    repo.close().await;
+}

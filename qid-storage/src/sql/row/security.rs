@@ -230,14 +230,27 @@ pub(in crate::sql) struct ScimUserRow {
     realm_id: String,
     external_id: Option<String>,
     user_name: String,
-    name_json: String,
-    emails_json: String,
-    enterprise_json: String,
+    #[sqlx(try_from = "String")]
+    name_json: StoredJson,
+    #[sqlx(try_from = "String")]
+    emails_json: StoredJson,
+    #[sqlx(try_from = "String")]
+    enterprise_json: StoredJson,
     #[sqlx(try_from = "String")]
     custom_attributes_json: StoredCustomAttributes,
     directory_provider_id: Option<String>,
     deprovisioned_at: Option<i64>,
     active: i64,
+}
+
+struct StoredJson(serde_json::Value);
+
+impl TryFrom<String> for StoredJson {
+    type Error = serde_json::Error;
+
+    fn try_from(json: String) -> Result<Self, Self::Error> {
+        serde_json::from_str(&json).map(Self)
+    }
 }
 
 struct StoredCustomAttributes(qid_core::models::ScimCustomAttributes);
@@ -257,10 +270,9 @@ impl From<ScimUserRow> for ScimUser {
             realm_id: row.realm_id,
             external_id: row.external_id,
             user_name: row.user_name,
-            name_json: serde_json::from_str(&row.name_json).unwrap_or_default(),
-            emails_json: serde_json::from_str(&row.emails_json).unwrap_or_default(),
-            enterprise_json: serde_json::from_str(&row.enterprise_json)
-                .unwrap_or_else(|_| serde_json::json!({})),
+            name_json: row.name_json.0,
+            emails_json: row.emails_json.0,
+            enterprise_json: row.enterprise_json.0,
             custom_attributes: row.custom_attributes_json.0,
             directory_provider_id: row.directory_provider_id,
             // Legacy rows predate the server-owned column and read as `None`;
@@ -280,7 +292,8 @@ pub(in crate::sql) struct ScimGroupRow {
     id: String,
     realm_id: String,
     display_name: String,
-    members_json: String,
+    #[sqlx(try_from = "String")]
+    members_json: StoredJson,
 }
 
 impl From<ScimGroupRow> for ScimGroup {
@@ -290,7 +303,7 @@ impl From<ScimGroupRow> for ScimGroup {
             id: row.id,
             realm_id: row.realm_id,
             display_name: row.display_name,
-            members_json: serde_json::from_str(&row.members_json).unwrap_or_default(),
+            members_json: row.members_json.0,
         }
     }
 }

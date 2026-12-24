@@ -207,12 +207,23 @@ impl From<ScimDeviceRow> for ScimDeviceRecord {
     }
 }
 
+struct StoredStrings(Vec<String>);
+
+impl TryFrom<String> for StoredStrings {
+    type Error = serde_json::Error;
+
+    fn try_from(json: String) -> Result<Self, Self::Error> {
+        serde_json::from_str(&json).map(Self)
+    }
+}
+
 #[derive(sqlx::FromRow)]
 pub(super) struct ScimEventSubscriptionRow {
     id: String,
     realm_id: String,
     callback_url: String,
-    event_types_json: String,
+    #[sqlx(try_from = "String")]
+    event_types_json: StoredStrings,
     enabled: i64,
     created_at: i64,
 }
@@ -223,7 +234,7 @@ impl From<ScimEventSubscriptionRow> for ScimEventSubscriptionRecord {
             id: row.id,
             realm_id: row.realm_id,
             callback_url: row.callback_url,
-            event_types: serde_json::from_str(&row.event_types_json).unwrap_or_default(),
+            event_types: row.event_types_json.0,
             enabled: row.enabled != 0,
             created_at: row.created_at as u64,
         }

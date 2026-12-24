@@ -150,3 +150,55 @@ async fn sql_scim_deprovisioned_at_persists_and_defaults_to_none() {
         .unwrap();
     assert_eq!(fetched.deprovisioned_at, None);
 }
+
+#[tokio::test]
+async fn sql_scim_user_with_malformed_stored_json_is_an_error_not_empty() {
+    let url = db_url();
+    let repo = SqlRepository::connect(&url)
+        .await
+        .expect("connect fixture database");
+    repo.migrate().await.expect("migrate fixture database");
+    repo.create_realm(
+        &"tenant-1".into(),
+        &"realm-malformed".into(),
+        "https://id.example.com/realms/malformed",
+        None,
+    )
+    .await
+    .unwrap();
+    repo.create_scim_user(&ScimUser {
+        id: "scim-user-malformed".to_string(),
+        realm_id: "realm-malformed".to_string(),
+        external_id: None,
+        user_name: "malformed@example.com".to_string(),
+        name_json: serde_json::json!({"givenName": "Malformed"}),
+        emails_json: serde_json::json!([]),
+        enterprise_json: serde_json::json!({"department": "Engineering"}),
+        custom_attributes: Default::default(),
+        directory_provider_id: None,
+        deprovisioned_at: None,
+        active: true,
+    })
+    .await
+    .expect("create scim user failed");
+
+    let pool = sqlx::SqlitePool::connect(&url)
+        .await
+        .expect("connect fixture pool");
+    sqlx::query("UPDATE scim_users SET enterprise_json = 'not json' WHERE id = $1")
+        .bind("scim-user-malformed")
+        .execute(&pool)
+        .await
+        .expect("corrupt stored enterprise_json");
+    pool.close().await;
+
+    let error = repo
+        .get_scim_user("scim-user-malformed")
+        .await
+        .expect_err("malformed stored JSON must fail closed");
+    assert!(
+        matches!(error, qid_core::QidError::Storage { .. }),
+        "expected a storage error, got {error:?}"
+    );
+    repo.close().await;
+}

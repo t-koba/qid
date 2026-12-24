@@ -80,8 +80,8 @@ impl SqlRepository {
             .await?;
         let count = pending.len();
         for (id, user_name, enterprise) in pending {
-            // As on the normal read path, invalid legacy JSON supplies no Enterprise strings.
-            let enterprise = serde_json::from_str(&enterprise).unwrap_or_default();
+            let enterprise: serde_json::Value = serde_json::from_str(&enterprise)
+                .map_err(|error| MigrateError::Source(Box::new(error)))?;
             bind_scim_user_name_and_enterprise_keys(sqlx::query("UPDATE scim_users SET user_name_filter_key = $1, department_filter_key = $2, employee_number_filter_key = $3, cost_center_filter_key = $4, organization_filter_key = $5, division_filter_key = $6, user_name_sort_key = $7 WHERE id = $8"), &user_name, &enterprise)
                 .bind(id)
                 .execute(&mut *tx)
@@ -232,8 +232,8 @@ impl SqlRepository {
             .await?;
         let count = pending.len();
         for (id, realm_id, json) in pending {
-            // Match the row decoder's handling of legacy malformed JSON.
-            let values = serde_json::from_str(&json).unwrap_or_default();
+            let values: serde_json::Value = serde_json::from_str(&json)
+                .map_err(|error| MigrateError::Source(Box::new(error)))?;
             index.insert(&mut tx, &id, &realm_id, &values).await?;
             index.mark_indexed(&mut tx, &id, &realm_id).await?;
         }

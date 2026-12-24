@@ -19,11 +19,15 @@ pub(crate) const AAUTH_ENROLLMENT_PUT: &str = "aauth.agent_enrollment.put";
 pub(crate) const AAUTH_ENROLLMENT_REVOKE: &str = "aauth.agent_enrollment.revoke";
 pub(crate) const AAUTH_PERSON_TOKEN_CONSENT_REVOKED: &str = "aauth.person_token_consent.revoked";
 
-pub(crate) fn validate_attestation_audit(
+/// The audit event of a user-targeted transition must name its actor, the
+/// operation (its action) and the account, in the transition's realm. The
+/// three validations below differ only in how their refusal reads.
+fn validate_user_audit(
     event: &AuditEvent,
     realm: &str,
     user: &str,
     action: &str,
+    message: &'static str,
 ) -> QidResult<()> {
     if event.actor.trim().is_empty()
         || event.realm_id.as_deref() != Some(realm)
@@ -32,12 +36,25 @@ pub(crate) fn validate_attestation_audit(
         || event.action != action
     {
         return Err(QidError::BadRequest {
-            message:
-                "attestation audit must identify the actor, operation and account in its realm"
-                    .into(),
+            message: message.into(),
         });
     }
     Ok(())
+}
+
+pub(crate) fn validate_attestation_audit(
+    event: &AuditEvent,
+    realm: &str,
+    user: &str,
+    action: &str,
+) -> QidResult<()> {
+    validate_user_audit(
+        event,
+        realm,
+        user,
+        action,
+        "attestation audit must identify the actor, operation and account in its realm",
+    )
 }
 
 pub(crate) fn validate_aauth_enrollment_audit(
@@ -46,19 +63,13 @@ pub(crate) fn validate_aauth_enrollment_audit(
     user: &str,
     action: &str,
 ) -> QidResult<()> {
-    if event.actor.trim().is_empty()
-        || event.realm_id.as_deref() != Some(realm)
-        || event.target_type != "user"
-        || event.target_id != user
-        || event.action != action
-    {
-        return Err(QidError::BadRequest {
-            message:
-                "aauth enrollment audit must identify the actor, operation and account in its realm"
-                    .into(),
-        });
-    }
-    Ok(())
+    validate_user_audit(
+        event,
+        realm,
+        user,
+        action,
+        "aauth enrollment audit must identify the actor, operation and account in its realm",
+    )
 }
 
 pub(crate) fn validate_aauth_person_token_consent_audit(
@@ -67,19 +78,13 @@ pub(crate) fn validate_aauth_person_token_consent_audit(
     user: &str,
     action: &str,
 ) -> QidResult<()> {
-    if event.actor.trim().is_empty()
-        || event.realm_id.as_deref() != Some(realm)
-        || event.target_type != "user"
-        || event.target_id != user
-        || event.action != action
-    {
-        return Err(QidError::BadRequest {
-            message:
-                "aauth person token consent audit must identify the actor, operation and account in its realm"
-                    .into(),
-        });
-    }
-    Ok(())
+    validate_user_audit(
+        event,
+        realm,
+        user,
+        action,
+        "aauth person token consent audit must identify the actor, operation and account in its realm",
+    )
 }
 
 /// The one refusal for creating a session under an id that already exists.

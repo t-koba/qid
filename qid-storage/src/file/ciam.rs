@@ -629,42 +629,59 @@ impl CiamRepository for FileRepository {
         credential: &PasswordCredential,
         consumed_at: u64,
     ) -> QidResult<()> {
-        if self.flush_mode != FileFlushMode::Immediate {
-            return self
-                .replace_password_with_reset_token_inner(
-                    id,
-                    realm_id,
-                    token_hash,
-                    device_id,
-                    credential,
-                    consumed_at,
-                )
-                .await;
+        if self.flush_mode == FileFlushMode::Immediate {
+            // Once started, immediate resets finish persistence or rollback even if
+            // the caller disappears during a filesystem await. The task owns the
+            // repository (including its process lock) until that work is complete.
+            let repo = self.clone();
+            let id = id.to_owned();
+            let realm_id = realm_id.clone();
+            let token_hash = token_hash.to_owned();
+            let device_id = device_id.map(str::to_owned);
+            let credential = credential.clone();
+            return tokio::spawn(async move {
+                let revoked_sessions = repo
+                    .replace_password_with_reset_token_inner(
+                        &id,
+                        &realm_id,
+                        &token_hash,
+                        device_id.as_deref(),
+                        &credential,
+                        consumed_at,
+                    )
+                    .await?;
+                for session_id in revoked_sessions {
+                    crate::traits::publish_session_revoked(
+                        realm_id.as_str().to_string(),
+                        credential.user_id.clone(),
+                        &session_id,
+                    );
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|e| QidError::Internal {
+                message: format!("password reset task failed: {e}"),
+            })?;
         }
-        // Once started, immediate resets finish persistence or rollback even if
-        // the caller disappears during a filesystem await. The task owns the
-        // repository (including its process lock) until that work is complete.
-        let repo = self.clone();
-        let id = id.to_owned();
-        let realm_id = realm_id.clone();
-        let token_hash = token_hash.to_owned();
-        let device_id = device_id.map(str::to_owned);
-        let credential = credential.clone();
-        tokio::spawn(async move {
-            repo.replace_password_with_reset_token_inner(
-                &id,
-                &realm_id,
-                &token_hash,
-                device_id.as_deref(),
-                &credential,
+        let revoked_sessions = self
+            .replace_password_with_reset_token_inner(
+                id,
+                realm_id,
+                token_hash,
+                device_id,
+                credential,
                 consumed_at,
             )
-            .await
-        })
-        .await
-        .map_err(|e| QidError::Internal {
-            message: format!("password reset task failed: {e}"),
-        })?
+            .await?;
+        for session_id in revoked_sessions {
+            crate::traits::publish_session_revoked(
+                realm_id.as_str().to_string(),
+                credential.user_id.clone(),
+                &session_id,
+            );
+        }
+        Ok(())
     }
 
     async fn get_ciam_progressive_profile(
@@ -1625,7 +1642,7 @@ impl FileRepository {
         device_id: Option<&str>,
         credential: &PasswordCredential,
         consumed_at: u64,
-    ) -> QidResult<()> {
+    ) -> QidResult<Vec<String>> {
         // Lock order is save -> store. Keep the exclusive Store lock through
         // persistence/rollback so readers and unrelated writers cannot observe
         // tentative credentials or have their changes overwritten by rollback.
@@ -1654,8 +1671,20 @@ impl FileRepository {
         let previous = store
             .credentials_password
             .insert(credential.user_id.clone(), credential.clone());
-        let result = self.persist_reset_store(save_guard.as_ref(), &store).await;
-        if result.is_err() {
+        let revoked_sessions: Vec<String> = store
+            .sessions
+            .iter_mut()
+            .filter(|(_, session)| {
+                session.realm_id == realm_id.as_str()
+                    && session.user_id == credential.user_id
+                    && !session.revoked
+            })
+            .map(|(session_id, session)| {
+                session.revoked = true;
+                session_id.clone()
+            })
+            .collect();
+        if let Err(err) = self.persist_reset_store(save_guard.as_ref(), &store).await {
             match previous {
                 Some(previous) => {
                     store
@@ -1669,8 +1698,14 @@ impl FileRepository {
             store
                 .password_reset_tokens
                 .insert(id.to_owned(), previous_token);
+            for session_id in &revoked_sessions {
+                if let Some(session) = store.sessions.get_mut(session_id) {
+                    session.revoked = false;
+                }
+            }
+            return Err(err);
         }
-        result
+        Ok(revoked_sessions)
     }
 }
 

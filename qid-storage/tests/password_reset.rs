@@ -41,6 +41,27 @@ async fn seed(repo: &impl Repository) {
             .await
             .unwrap();
     }
+    for (id, user_id, revoked) in [
+        ("owner-session", "owner", false),
+        ("owner-revoked-session", "owner", true),
+        ("other-session", "other", false),
+    ] {
+        repo.create_session(&Session {
+            id: id.into(),
+            realm_id: "realm".into(),
+            user_id: user_id.into(),
+            auth_time: 100,
+            acr: Some("urn:test:acr".into()),
+            amr: vec!["pwd".into()],
+            idle_expires_at: 400,
+            absolute_expires_at: 500,
+            revoked,
+            created_at: 100,
+            cnf: None,
+        })
+        .await
+        .unwrap();
+    }
     repo.store_password_reset_token(&PasswordResetToken {
         id: "reset".into(),
         realm_id: "realm".into(),
@@ -56,7 +77,12 @@ async fn seed(repo: &impl Repository) {
     .unwrap();
 }
 
-async fn assert_state(repo: &impl Repository, hash: &str, consumed_at: Option<u64>) {
+async fn assert_state(
+    repo: &impl Repository,
+    hash: &str,
+    consumed_at: Option<u64>,
+    owner_sessions_revoked: bool,
+) {
     let actual = repo
         .get_password_credential("owner")
         .await
@@ -81,6 +107,18 @@ async fn assert_state(repo: &impl Repository, hash: &str, consumed_at: Option<u6
             .hash,
         "previous"
     );
+    let sessions = repo.list_sessions("realm", None).await.unwrap();
+    for (id, revoked) in [
+        ("owner-session", owner_sessions_revoked),
+        ("owner-revoked-session", true),
+        ("other-session", false),
+    ] {
+        let session = sessions
+            .iter()
+            .find(|session| session.id == id)
+            .unwrap_or_else(|| panic!("missing session {id}"));
+        assert_eq!(session.revoked, revoked, "session {id} revocation mismatch");
+    }
 }
 
 async fn reset_regressions(repo: &impl Repository) {
@@ -155,7 +193,7 @@ async fn reset_regressions(repo: &impl Repository) {
             .await
             .unwrap_err();
         assert!(matches!(err, QidError::BadRequest { message } if message == expected));
-        assert_state(repo, "previous", None).await;
+        assert_state(repo, "previous", None, false).await;
     }
     assert!(matches!(
         repo.replace_password_with_reset_token(
@@ -169,7 +207,7 @@ async fn reset_regressions(repo: &impl Repository) {
         .await,
         Err(QidError::NotFound { .. })
     ));
-    assert_state(repo, "previous", None).await;
+    assert_state(repo, "previous", None, false).await;
 
     // Both callers have read the same unused token before either may mutate.
     // Distinct credentials identify the winner, independent of task scheduling.
@@ -208,7 +246,7 @@ async fn reset_regressions(repo: &impl Repository) {
         (Err(QidError::Conflict { .. }), Ok(())) => "second",
         results => panic!("expected exactly one winner, got {results:?}"),
     };
-    assert_state(repo, winner, Some(200)).await;
+    assert_state(repo, winner, Some(200), true).await;
     assert!(matches!(
         repo.replace_password_with_reset_token(
             "reset",
@@ -221,7 +259,7 @@ async fn reset_regressions(repo: &impl Repository) {
         .await,
         Err(QidError::Conflict { .. })
     ));
-    assert_state(repo, winner, Some(200)).await;
+    assert_state(repo, winner, Some(200), true).await;
 
     // An unbound token requires an absent device.
     let mut unbound = repo
@@ -247,14 +285,7 @@ async fn reset_regressions(repo: &impl Repository) {
     )
     .await
     .unwrap();
-    assert_eq!(
-        repo.get_password_credential("owner")
-            .await
-            .unwrap()
-            .unwrap()
-            .hash,
-        "unbound"
-    );
+    assert_state(repo, "unbound", Some(200), true).await;
     assert_eq!(
         repo.get_password_reset_token("unbound")
             .await
@@ -306,14 +337,14 @@ async fn sql_password_reset_is_atomic_and_owner_bound() {
 }
 
 #[tokio::test]
-async fn sql_password_reset_credential_failure_rolls_back_both_writes() {
+async fn sql_password_reset_session_failure_rolls_back_all_writes() {
     let path = std::env::temp_dir().join(format!("qid-reset-rollback-{}.db", ulid::Ulid::new()));
     sqlite_schema::copy_schema_template(&path).await;
     let url = format!("sqlite:{}", path.display());
     let repo = SqlRepository::connect(&url).await.unwrap();
     seed(&repo).await;
     let pool = sqlx::AnyPool::connect(&url).await.unwrap();
-    sqlx::raw_sql("CREATE TRIGGER block_reset AFTER UPDATE ON credentials_password BEGIN SELECT RAISE(ABORT, 'test failure'); END;")
+    sqlx::raw_sql("CREATE TRIGGER block_reset BEFORE UPDATE ON sessions BEGIN SELECT RAISE(ABORT, 'test failure'); END;")
         .execute(&pool).await.unwrap();
     assert!(
         repo.replace_password_with_reset_token(
@@ -327,7 +358,7 @@ async fn sql_password_reset_credential_failure_rolls_back_both_writes() {
         .await
         .is_err()
     );
-    assert_state(&repo, "previous", None).await;
+    assert_state(&repo, "previous", None, false).await;
     sqlx::raw_sql("DROP TRIGGER block_reset")
         .execute(&pool)
         .await
@@ -342,7 +373,7 @@ async fn sql_password_reset_credential_failure_rolls_back_both_writes() {
     )
     .await
     .unwrap();
-    assert_state(&repo, "retry", Some(150)).await;
+    assert_state(&repo, "retry", Some(150), true).await;
     repo.close().await;
     pool.close().await;
     std::fs::remove_file(path).unwrap();

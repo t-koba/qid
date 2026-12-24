@@ -393,9 +393,11 @@ pub trait CiamRepository: Send + Sync + 'static {
     /// Unknown IDs return `NotFound`; repeated consumption returns `Conflict`.
     /// Rejected calls leave the token unchanged.
     async fn consume_password_reset_token(&self, id: &str, consumed_at: u64) -> QidResult<()>;
-    /// Validate an unused, unexpired, owner/device/hash-bound reset token and
-    /// replace its owner's credential in the same atomic storage operation.
-    /// `token_hash` is the digest of the presented token, never the raw secret.
+    /// Validate an unused, unexpired, owner/device/hash-bound reset token,
+    /// replace its owner's credential and revoke that owner's active sessions
+    /// in the same atomic storage operation. Session-revoked events are
+    /// published only after commit. `token_hash` is the presented token's
+    /// digest, never the raw secret.
     /// Expiry is inclusive: a token is valid at its expiry second.
     async fn replace_password_with_reset_token(
         &self,

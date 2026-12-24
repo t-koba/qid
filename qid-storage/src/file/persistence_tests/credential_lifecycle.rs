@@ -17,6 +17,21 @@ async fn seed_reset(repo: &FileRepository) {
     repo.store_password_reset_token(&reset_token())
         .await
         .unwrap();
+    repo.create_session(&Session {
+        id: "session".into(),
+        realm_id: "test".into(),
+        user_id: "user".into(),
+        auth_time: 100,
+        acr: None,
+        amr: vec!["pwd".into()],
+        idle_expires_at: 300,
+        absolute_expires_at: 400,
+        revoked: false,
+        created_at: 100,
+        cnf: None,
+    })
+    .await
+    .unwrap();
 }
 
 fn reset_token() -> PasswordResetToken {
@@ -49,6 +64,10 @@ async fn assert_reset(repo: &FileRepository, hash: &str, consumed_at: Option<u64
             .unwrap()
             .consumed_at_epoch_seconds,
         consumed_at
+    );
+    assert_eq!(
+        repo.get_session("session").await.unwrap().unwrap().revoked,
+        consumed_at.is_some()
     );
 }
 

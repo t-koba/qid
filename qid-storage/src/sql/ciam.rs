@@ -616,7 +616,23 @@ impl CiamRepository for SqlRepository {
         .execute(&mut *tx)
         .await
         .map_err(storage_to_qid_error)?;
-        tx.commit().await.map_err(storage_to_qid_error)
+        let revoked_sessions: Vec<String> = sqlx::query_scalar(
+            "UPDATE sessions SET revoked = 1 WHERE realm_id = $1 AND user_id = $2 AND revoked = 0 RETURNING id",
+        )
+        .bind(realm_id.as_str())
+        .bind(&credential.user_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(storage_to_qid_error)?;
+        tx.commit().await.map_err(storage_to_qid_error)?;
+        for session_id in revoked_sessions {
+            crate::traits::publish_session_revoked(
+                realm_id.as_str().to_string(),
+                credential.user_id.clone(),
+                &session_id,
+            );
+        }
+        Ok(())
     }
 
     async fn get_ciam_progressive_profile(

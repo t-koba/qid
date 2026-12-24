@@ -1598,7 +1598,7 @@ realms return HTTP 404.
 | `POST` | `/api/v1/:realm/ciam/verification/issue` | Issue an email ownership challenge to the authenticated session owner’s stored email; configured delivery required. |
 | `POST` | `/api/v1/:realm/ciam/verification/confirm` | Confirm a persisted email challenge for the authenticated same-realm session owner; bounded attempts and atomic one-use verification. |
 | `POST` | `/api/v1/:realm/ciam/password-reset/issue` | Public, generic password-reset issuance; uses the realm-local user’s stored email and configured delivery. |
-| `POST` | `/api/v1/:realm/ciam/password-reset/consume` | Consume password reset. |
+| `POST` | `/api/v1/:realm/ciam/password-reset/consume` | Atomically consume a password-reset token, replace the password and revoke the account's existing sessions in that realm. |
 | `POST` | `/api/v1/:realm/ciam/protection/evaluate` | Protection/risk evaluation. |
 
 ### Email verification
@@ -1703,10 +1703,11 @@ expiry or delivery reference.
 `POST /api/v1/:realm/ciam/password-reset/consume` retains its existing
 single-use, device-bound behavior: the server resolves the token record, uses
 server time, hashes the new password with the realm's configured password
-context, and atomically replaces the credential while consuming the token.
-Issuance does not mark the stored email verified, and prior email verification is
-not required: possession of the stored mailbox is demonstrated by the reset
-token itself.
+context, and atomically replaces the credential while consuming the token. It
+also revokes every non-revoked browser session for that user in the same realm,
+so previously signed-in browsers must authenticate again. Issuance does not mark
+the stored email verified, and prior email verification is not required:
+possession of the stored mailbox is demonstrated by the reset token itself.
 
 Identity links are written only by trusted federation callbacks after validating provider
 assertions. The session-only POST surface rejects both `verified: true` and

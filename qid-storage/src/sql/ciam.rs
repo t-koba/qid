@@ -328,12 +328,13 @@ impl CiamRepository for SqlRepository {
         let Some(attempted_at) = crate::domain::delivery_attempt_time(attempted_at) else {
             return Ok(None);
         };
+        let sms = crate::domain::delivery_is_sms(purpose);
         let mut tx = self.pool.begin().await.map_err(storage_to_qid_error)?;
         // Write-lock without spending an attempt. Compare binding under this lock
         // before atomically counting a token failure or consuming a success.
         let row: Option<CiamVerificationChallengeRow> = sqlx::query_as(
-            "UPDATE ciam_verification_challenges SET attempt_count = attempt_count WHERE realm_id = $1 AND id = $2 AND channel = $5 AND purpose = $6 AND ($6 <> 'sms_recovery' OR expires_at_epoch_seconds > $3) AND consumed_at_epoch_seconds IS NULL AND created_at_epoch_seconds <= $3 AND expires_at_epoch_seconds >= $3 AND attempt_count < $4 AND EXISTS (SELECT 1 FROM users WHERE users.id = ciam_verification_challenges.user_id AND users.realm_id = ciam_verification_challenges.realm_id AND ($6 = 'sms_recovery' OR (users.email = ciam_verification_challenges.address AND users.email_verified = 1))) RETURNING *"
-        ).bind(realm_id.as_str()).bind(id).bind(attempted_at).bind(i64::from(max_attempts)).bind(channel).bind(purpose)
+            "UPDATE ciam_verification_challenges SET attempt_count = attempt_count WHERE realm_id = $1 AND id = $2 AND channel = $5 AND purpose = $6 AND (NOT $7 OR expires_at_epoch_seconds > $3) AND consumed_at_epoch_seconds IS NULL AND created_at_epoch_seconds <= $3 AND expires_at_epoch_seconds >= $3 AND attempt_count < $4 AND EXISTS (SELECT 1 FROM users WHERE users.id = ciam_verification_challenges.user_id AND users.realm_id = ciam_verification_challenges.realm_id AND ($7 OR (users.email = ciam_verification_challenges.address AND users.email_verified = 1))) RETURNING *"
+        ).bind(realm_id.as_str()).bind(id).bind(attempted_at).bind(i64::from(max_attempts)).bind(channel).bind(purpose).bind(sms)
             .fetch_optional(&mut *tx).await.map_err(storage_to_qid_error)?;
         let Some(row) = row else {
             return Ok(None);

@@ -1,7 +1,7 @@
 use anyhow::{Context, bail};
 use axum::{Json, Router, extract::State, middleware, response::IntoResponse, routing::get};
 use clap::Parser;
-use qid_core::config::{DeploymentProfile, QidConfig};
+use qid_core::config::{DeploymentProfile, QidConfig, push_retention_seconds};
 use qid_core::state::{SharedState, WorkloadCaMaterial};
 #[cfg(test)]
 use qid_crypto::jwk::generate_es256;
@@ -14,7 +14,7 @@ use qid_proxy::{issue_assertion, pep_decision_routes};
 use qid_storage::AnyRepository;
 #[cfg(test)]
 use qid_storage::prelude::*;
-use qid_storage::prelude::{OidcContinuationRepository, TokenRepository};
+use qid_storage::prelude::{OidcContinuationRepository, PushRepository, TokenRepository};
 #[cfg(test)]
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -180,11 +180,18 @@ async fn run(args: &Args, config: QidConfig) -> anyhow::Result<()> {
     let shared_signal_publishers = install_shared_signal_publishers(&config, &state);
     let logout_delivery_worker = qid_oidc::start_logout_delivery_worker(state.clone())
         .context("failed to initialize OIDC logout delivery worker")?;
+    let push_retention_seconds = push_retention_seconds(
+        config
+            .realms
+            .iter()
+            .map(|realm| &realm.authentication.mfa.push),
+    );
     let file_protocol_cleanup_worker = matches!(repo.as_ref(), AnyRepository::File(_)).then(|| {
         start_file_protocol_cleanup_worker(
             repo.clone(),
             Duration::from_secs(config.ops.cleanup.file_protocol_state_interval_seconds),
             config.ops.cleanup.file_protocol_state_batch_limit,
+            push_retention_seconds,
         )
     });
     let shutdown = shutdown_future(signal, network_aaa_shutdown_senders, quic_listener);
@@ -253,10 +260,63 @@ impl FileProtocolCleanupWorker {
     }
 }
 
+async fn cleanup_file_protocol_state(
+    repo: &AnyRepository,
+    now: u64,
+    batch_limit: u32,
+    push_retention_seconds: u64,
+) {
+    match repo
+        .cleanup_expired_push_records(now, batch_limit, push_retention_seconds)
+        .await
+    {
+        Ok(deleted) if deleted > 0 => {
+            info!(deleted, "removed expired file-backed push records");
+        }
+        Ok(_) => {}
+        Err(error) => warn!(%error, "failed to clean expired file-backed push records"),
+    }
+    match repo
+        .cleanup_expired_device_authorization_grants(now, batch_limit)
+        .await
+    {
+        Ok(deleted) if deleted > 0 => {
+            info!(deleted, "removed expired file-backed device grants");
+        }
+        Ok(_) => {}
+        Err(error) => {
+            warn!(%error, "failed to clean expired file-backed device grants");
+        }
+    }
+    match repo
+        .cleanup_expired_oidc_continuations(now, batch_limit)
+        .await
+    {
+        Ok(deleted) if deleted > 0 => {
+            info!(deleted, "removed expired file-backed OIDC continuations");
+        }
+        Ok(_) => {}
+        Err(error) => warn!(%error, "failed to clean expired file-backed OIDC continuations"),
+    }
+    match repo
+        .cleanup_expired_backchannel_authentication_grants(now, batch_limit)
+        .await
+    {
+        Ok(deleted) if deleted > 0 => {
+            info!(deleted, "removed expired file-backed CIBA grants");
+        }
+        Ok(_) => {}
+        Err(error) => {
+            warn!(%error, "failed to clean expired file-backed CIBA grants");
+        }
+    }
+}
+
 fn start_file_protocol_cleanup_worker(
     repo: Arc<AnyRepository>,
     interval: Duration,
     batch_limit: u32,
+    push_retention_seconds: u64,
 ) -> FileProtocolCleanupWorker {
     let (shutdown, mut stop) = oneshot::channel();
     let task = tokio::spawn(async move {
@@ -266,40 +326,13 @@ fn start_file_protocol_cleanup_worker(
             tokio::select! {
                 _ = &mut stop => break,
                 _ = ticks.tick() => {
-                    let now = qid_core::util::now_seconds();
-                    match repo
-                        .cleanup_expired_device_authorization_grants(now, batch_limit)
-                        .await
-                    {
-                        Ok(deleted) if deleted > 0 => {
-                            info!(deleted, "removed expired file-backed device grants");
-                        }
-                        Ok(_) => {}
-                        Err(error) => {
-                            warn!(%error, "failed to clean expired file-backed device grants");
-                        }
-                    }
-                    match repo.cleanup_expired_oidc_continuations(now, batch_limit).await {
-                        Ok(deleted) if deleted > 0 => {
-                            info!(deleted, "removed expired file-backed OIDC continuations");
-                        }
-                        Ok(_) => {}
-                        Err(error) => {
-                            warn!(%error, "failed to clean expired file-backed OIDC continuations");
-                        }
-                    }
-                    match repo
-                        .cleanup_expired_backchannel_authentication_grants(now, batch_limit)
-                        .await
-                    {
-                        Ok(deleted) if deleted > 0 => {
-                            info!(deleted, "removed expired file-backed CIBA grants");
-                        }
-                        Ok(_) => {}
-                        Err(error) => {
-                            warn!(%error, "failed to clean expired file-backed CIBA grants");
-                        }
-                    }
+                    cleanup_file_protocol_state(
+                        repo.as_ref(),
+                        qid_core::util::now_seconds(),
+                        batch_limit,
+                        push_retention_seconds,
+                    )
+                    .await;
                 }
             }
         }

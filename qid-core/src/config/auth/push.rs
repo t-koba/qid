@@ -37,6 +37,23 @@ impl Default for PushConfig {
     }
 }
 
+/// Retain push issuance history through every realm's effective quota horizon.
+///
+/// The cleanup API stores one repository-wide retention horizon, so use the
+/// largest per-realm issuance window or configured retention floor. With no
+/// realms, keep the default 24-hour history floor.
+pub fn push_retention_seconds<'a>(policies: impl IntoIterator<Item = &'a PushConfig>) -> u64 {
+    const DEFAULT_FLOOR: u64 = 86_400;
+    policies
+        .into_iter()
+        .map(|push| {
+            push.issuance_window_seconds
+                .max(push.retention_seconds.unwrap_or(DEFAULT_FLOOR))
+        })
+        .max()
+        .unwrap_or(DEFAULT_FLOOR)
+}
+
 impl PushConfig {
     pub(crate) fn validate(&self) -> QidResult<()> {
         if self.ttl_seconds == 0

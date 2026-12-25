@@ -1,6 +1,6 @@
 use super::support::{
     LocalWormArchive, deliver_notification_via_smtp, load_timestamp_config,
-    parse_notification_channel, push_retention_seconds, read_key_rotation_plan,
+    parse_notification_channel, read_key_rotation_plan,
 };
 use super::*;
 

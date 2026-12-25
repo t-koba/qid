@@ -32,17 +32,6 @@ pub(crate) fn verify_worm_files(
     Ok(serde_json::json!({"command": "audit_worm_verify", "report": report}))
 }
 
-pub(crate) fn push_retention_seconds<'a>(policies: impl Iterator<Item = &'a PushConfig>) -> u64 {
-    const DEFAULT_FLOOR: u64 = 86_400;
-    policies
-        .map(|push| {
-            push.issuance_window_seconds
-                .max(push.retention_seconds.unwrap_or(DEFAULT_FLOOR))
-        })
-        .max()
-        .unwrap_or(DEFAULT_FLOOR)
-}
-
 pub(crate) fn open_config(config_path: &Path) -> anyhow::Result<QidConfig> {
     QidConfig::from_file(config_path.to_str().context("invalid config path")?)
         .context("failed to load config")

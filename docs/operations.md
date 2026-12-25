@@ -619,17 +619,17 @@ device authorization grants are removed under the same live file-store policy.
 These in-daemon cleanups apply only to file-backed storage; the worker cleans
 SQL stores and can clean file stores while qidd is stopped.
 
-Pending push records remain available through the maximum quota-retention
-horizon: login rows are retained
-until immutable expiry is strictly older than 86400 seconds, so resent sends
-cannot disappear from a rolling quota early. Pending registrations retain the
-original-issuance horizon and must also be expired. Enrolled and revoked
-authenticator records are retained. Expired OIDC continuations, including
-consumed records, CIAM attestations, AAuth agent enrollments (revoked or not),
-AAuth person-token interactions and grants, and DCR usage counters become
-eligible for removal at their expiry. Those categories wait for the external
-worker schedule; file-backed OIDC continuations, device grants and CIBA grants
-are also reclaimed by qidd while it is running.
+Pending push records remain available through the largest effective quota-history
+horizon across realms: each realm uses the greater of its issuance window and
+configured retention floor, with a 24-hour floor when retention is unset. Login
+rows are removed only when immutable expiry is strictly older than that horizon;
+pending registrations must also be expired and have original issuance strictly
+older than the horizon. Enrolled and revoked authenticator records are retained.
+Expired OIDC continuations, including consumed records, CIAM attestations, AAuth
+agent enrollments (revoked or not), AAuth person-token interactions and grants,
+and DCR usage counters become eligible for removal at their expiry. The external
+worker cleans these categories; while running, qidd also reclaims push records,
+OIDC continuations, device grants and CIBA grants from file-backed storage.
 
 ```sh
 cargo run --bin qid-worker -- --config /etc/qid/qid.yaml push-cleanup --limit 100

@@ -114,10 +114,10 @@ pub trait PushRepository: Send + Sync + 'static {
     /// `expires_at < now - retention_seconds`. Equality is retained. Never deletes
     /// enrolled or revoked authenticator rows. `limit` must be in 1..=1000
     /// (a hard per-call bound); `now` must fit signed storage and
-    /// `retention_seconds` must be positive. Callers pass the largest configured
-    /// issuance window, so rows younger than the retention are never deleted.
-    /// A future independent worker may schedule periodic calls; scheduling lives
-    /// outside qid-storage and qid-worker is untouched by this slice.
+    /// `retention_seconds` must be positive. Callers pass the largest effective
+    /// quota-history horizon across realms; rows younger than that horizon are
+    /// never deleted. Scheduling belongs to daemon and worker callers, not this storage
+    /// contract.
     async fn cleanup_expired_push_records(
         &self,
         now: u64,

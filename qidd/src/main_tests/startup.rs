@@ -442,7 +442,8 @@ async fn file_protocol_cleanup_worker_prunes_expired_ciba_grants_and_keeps_live_
         .expect("grant should be stored");
     }
 
-    let worker = start_file_protocol_cleanup_worker(repo.clone(), Duration::from_millis(10), 1);
+    let worker =
+        start_file_protocol_cleanup_worker(repo.clone(), Duration::from_millis(10), 1, 86_400);
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
             let first = repo
@@ -503,7 +504,8 @@ async fn file_protocol_cleanup_worker_prunes_expired_oidc_continuations_and_keep
             .expect("continuation should be stored");
     }
 
-    let worker = start_file_protocol_cleanup_worker(repo.clone(), Duration::from_millis(10), 1);
+    let worker =
+        start_file_protocol_cleanup_worker(repo.clone(), Duration::from_millis(10), 1, 86_400);
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
             let stored: serde_json::Value =
@@ -579,7 +581,8 @@ async fn file_protocol_cleanup_worker_prunes_expired_device_grants_and_keeps_liv
         .expect("device grant should be stored");
     }
 
-    let worker = start_file_protocol_cleanup_worker(repo.clone(), Duration::from_millis(10), 1);
+    let worker =
+        start_file_protocol_cleanup_worker(repo.clone(), Duration::from_millis(10), 1, 86_400);
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
             let first = repo

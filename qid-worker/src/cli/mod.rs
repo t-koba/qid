@@ -1,6 +1,6 @@
 use anyhow::{Context, ensure};
 use qid_core::{
-    config::{PushConfig, QidConfig},
+    config::{QidConfig, push_retention_seconds},
     util::now_seconds,
 };
 use qid_ops::{

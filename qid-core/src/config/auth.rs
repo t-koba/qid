@@ -17,7 +17,7 @@ pub use pep::{
     ProxyAssertionConfig,
 };
 pub use policy::{PolicyBundleConfig, PolicyConfig};
-pub use push::PushConfig;
+pub use push::{PushConfig, push_retention_seconds};
 pub use refresh_token::{REFRESH_REUSE_DETECTION_REVOKE_FAMILY, RefreshTokenConfig};
 pub use session::{BrowserSessionConfig, SessionConfig};
 pub use sms_recovery::{SMS_RECOVERY_BINDING_COOKIE_NAME, SmsRecoveryConfig};

@@ -12,9 +12,9 @@ use qid_diagnostics::{CheckItem, CheckStatus, build_check_report};
 use qid_policy::NativePolicyEngine;
 use qid_proxy::{issue_assertion, pep_decision_routes};
 use qid_storage::AnyRepository;
-use qid_storage::prelude::TokenRepository;
 #[cfg(test)]
 use qid_storage::prelude::*;
+use qid_storage::prelude::{OidcContinuationRepository, TokenRepository};
 #[cfg(test)]
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -180,11 +180,11 @@ async fn run(args: &Args, config: QidConfig) -> anyhow::Result<()> {
     let shared_signal_publishers = install_shared_signal_publishers(&config, &state);
     let logout_delivery_worker = qid_oidc::start_logout_delivery_worker(state.clone())
         .context("failed to initialize OIDC logout delivery worker")?;
-    let file_ciba_cleanup_worker = matches!(repo.as_ref(), AnyRepository::File(_)).then(|| {
-        start_file_ciba_grant_cleanup_worker(
+    let file_protocol_cleanup_worker = matches!(repo.as_ref(), AnyRepository::File(_)).then(|| {
+        start_file_protocol_cleanup_worker(
             repo.clone(),
-            Duration::from_secs(config.ops.cleanup.file_ciba_grant_interval_seconds),
-            config.ops.cleanup.file_ciba_grant_batch_limit,
+            Duration::from_secs(config.ops.cleanup.file_protocol_state_interval_seconds),
+            config.ops.cleanup.file_protocol_state_batch_limit,
         )
     });
     let shutdown = shutdown_future(signal, network_aaa_shutdown_senders, quic_listener);
@@ -196,7 +196,7 @@ async fn run(args: &Args, config: QidConfig) -> anyhow::Result<()> {
     // dropping AppState and closing storage.
     shutdown_background_services(
         logout_delivery_worker,
-        file_ciba_cleanup_worker,
+        file_protocol_cleanup_worker,
         shared_signal_publishers,
         network_aaa_listener_tasks,
         state,
@@ -239,25 +239,25 @@ fn start_metrics_exporter(config: &QidConfig) {
     }
 }
 
-struct FileCibaCleanupWorker {
+struct FileProtocolCleanupWorker {
     shutdown: oneshot::Sender<()>,
     task: JoinHandle<()>,
 }
 
-impl FileCibaCleanupWorker {
+impl FileProtocolCleanupWorker {
     async fn shutdown(self) {
         let _ = self.shutdown.send(());
         if let Err(error) = self.task.await {
-            warn!(%error, "file-backed CIBA cleanup worker did not stop cleanly");
+            warn!(%error, "file-backed protocol cleanup worker did not stop cleanly");
         }
     }
 }
 
-fn start_file_ciba_grant_cleanup_worker(
+fn start_file_protocol_cleanup_worker(
     repo: Arc<AnyRepository>,
     interval: Duration,
     batch_limit: u32,
-) -> FileCibaCleanupWorker {
+) -> FileProtocolCleanupWorker {
     let (shutdown, mut stop) = oneshot::channel();
     let task = tokio::spawn(async move {
         let mut ticks = tokio::time::interval(interval);
@@ -266,11 +266,18 @@ fn start_file_ciba_grant_cleanup_worker(
             tokio::select! {
                 _ = &mut stop => break,
                 _ = ticks.tick() => {
+                    let now = qid_core::util::now_seconds();
+                    match repo.cleanup_expired_oidc_continuations(now, batch_limit).await {
+                        Ok(deleted) if deleted > 0 => {
+                            info!(deleted, "removed expired file-backed OIDC continuations");
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            warn!(%error, "failed to clean expired file-backed OIDC continuations");
+                        }
+                    }
                     match repo
-                        .cleanup_expired_backchannel_authentication_grants(
-                            qid_core::util::now_seconds(),
-                            batch_limit,
-                        )
+                        .cleanup_expired_backchannel_authentication_grants(now, batch_limit)
                         .await
                     {
                         Ok(deleted) if deleted > 0 => {
@@ -285,14 +292,14 @@ fn start_file_ciba_grant_cleanup_worker(
             }
         }
     });
-    FileCibaCleanupWorker { shutdown, task }
+    FileProtocolCleanupWorker { shutdown, task }
 }
 
 /// Stop background workers, join network-AAA tasks, then drop the application
 /// state and close storage. Runs even when serving returned an error.
 async fn shutdown_background_services(
     logout_delivery_worker: qid_oidc::LogoutDeliveryWorker,
-    file_ciba_cleanup_worker: Option<FileCibaCleanupWorker>,
+    file_protocol_cleanup_worker: Option<FileProtocolCleanupWorker>,
     shared_signal_publishers: Vec<qid_oidc::shared_signals::PublisherRegistration>,
     network_aaa_listener_tasks: Vec<tokio::task::JoinHandle<()>>,
     state: AppState,
@@ -303,7 +310,7 @@ async fn shutdown_background_services(
     logout_delivery_worker
         .shutdown_until(publisher_deadline)
         .await;
-    if let Some(worker) = file_ciba_cleanup_worker {
+    if let Some(worker) = file_protocol_cleanup_worker {
         worker.shutdown().await;
     }
     for publisher in shared_signal_publishers {

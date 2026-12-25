@@ -240,8 +240,8 @@ ops:
   emergency:
     read_only: false
   cleanup:
-    file_ciba_grant_interval_seconds: 60
-    file_ciba_grant_batch_limit: 100
+    file_protocol_state_interval_seconds: 60
+    file_protocol_state_batch_limit: 100
 
 observability:
   logs:

@@ -409,7 +409,7 @@ async fn ingress_key_preflight_fails_before_storage_side_effects() {
 }
 
 #[tokio::test]
-async fn file_ciba_cleanup_worker_prunes_expired_grants_and_keeps_live_credentials() {
+async fn file_protocol_cleanup_worker_prunes_expired_ciba_grants_and_keeps_live_credentials() {
     use qid_core::models::{BackchannelAuthenticationGrant, ClientNotificationToken};
 
     let (_state_dir, repo) = test_repo("file-ciba-cleanup").await;
@@ -442,7 +442,7 @@ async fn file_ciba_cleanup_worker_prunes_expired_grants_and_keeps_live_credentia
         .expect("grant should be stored");
     }
 
-    let worker = start_file_ciba_grant_cleanup_worker(repo.clone(), Duration::from_millis(10), 1);
+    let worker = start_file_protocol_cleanup_worker(repo.clone(), Duration::from_millis(10), 1);
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
             let first = repo
@@ -472,6 +472,69 @@ async fn file_ciba_cleanup_worker_prunes_expired_grants_and_keeps_live_credentia
             .expect("live ping credential should remain")
             .as_str(),
         "token-live"
+    );
+    worker.shutdown().await;
+}
+
+#[tokio::test]
+async fn file_protocol_cleanup_worker_prunes_expired_oidc_continuations_and_keeps_live_ones() {
+    use qid_core::models::OidcAuthorizationContinuation;
+
+    let (state_dir, repo) = test_repo("file-oidc-continuation-cleanup").await;
+    let store_path = state_dir.path().join("store.json");
+    let now = qid_core::util::now_seconds();
+    for (id, created_at, expires_at) in [
+        ("expired-one", 10, 20),
+        ("expired-two", 30, 40),
+        ("live", now, now + 3600),
+    ] {
+        let record = OidcAuthorizationContinuation {
+            id: id.to_string(),
+            realm_id: "corp".to_string(),
+            user_id: "user".to_string(),
+            client_id: "client".to_string(),
+            context_json: r#"{"version":1}"#.to_string(),
+            browser_binding_sha256: [7; 32],
+            created_at,
+            expires_at,
+        };
+        repo.create_oidc_continuation(&record, created_at)
+            .await
+            .expect("continuation should be stored");
+    }
+
+    let worker = start_file_protocol_cleanup_worker(repo.clone(), Duration::from_millis(10), 1);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let stored: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&store_path).expect("read live store"))
+                    .expect("parse live store");
+            let continuations = &stored["store"]["oidc_continuations"];
+            if continuations.get("expired-one").is_none()
+                && continuations.get("expired-two").is_none()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("worker should prune both expired rows over bounded passes");
+
+    let live = repo
+        .consume_oidc_continuation(
+            &RealmId::from("corp"),
+            "user",
+            "client",
+            "live",
+            &[7; 32],
+            now,
+        )
+        .await
+        .expect("live continuation lookup should succeed");
+    assert!(
+        live.is_some(),
+        "unexpired continuation should remain consumable"
     );
     worker.shutdown().await;
 }

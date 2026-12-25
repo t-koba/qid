@@ -1,5 +1,7 @@
 use super::*;
 
+use qid_core::models::ClientType;
+
 pub async fn assert_client_id_uniqueness<R>(repo: &R)
 where
     R: RealmRepository + ClientRepository,
@@ -280,10 +282,24 @@ where
     .await
     .expect("create other client update realm failed");
 
-    let client = sample_cross_realm_client("client-update-a", &realm.0, "update-app");
+    let mut client = sample_cross_realm_client("client-update-a", &realm.0, "update-app");
+    client.client_type = ClientType::Confidential;
+    client.token_endpoint_auth_method = "tls_client_auth".to_string();
+    client.mtls_certificate_thumbprints =
+        vec!["AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8".to_string()];
     repo.create_client(&client)
         .await
         .expect("create client failed");
+    assert_eq!(
+        serde_json::to_value(
+            repo.get_client_by_client_id(&realm, "update-app")
+                .await
+                .expect("get created client failed")
+        )
+        .expect("serialize created client failed"),
+        serde_json::to_value(Some(client.clone())).expect("serialize expected client failed"),
+        "client creation must preserve every field"
+    );
 
     // A same-identity metadata update succeeds.
     let mut updated = client.clone();

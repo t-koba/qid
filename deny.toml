@@ -7,8 +7,8 @@ ignore = [
     # `.cargo/audit.toml` until those dependencies no longer pull it in.
     "RUSTSEC-2025-0134",
     # RUSTSEC-2026-0543 is an INFO/unmaintained notice, not a known vulnerability;
-    # no Chrono version is patched. qid's Bergshamra 0.12.2 dependency now uses
-    # tsp-ltv 0.7.0, which moved to jiff. The only remaining path is production
+    # no Chrono version is patched. qid's Bergshamra 0.12.3 dependency uses
+    # tsp-ltv 0.7.3, which uses jiff. The only remaining path is production
     # krb5 1.0.0 in qid-federation's SPNEGO acceptor; its published manifest still
     # requires chrono. Reassessed 2026-12-13: krb5 1.0.0 is still the newest
     # release and still requires chrono ^0.4 (non-optional), and the alternatives

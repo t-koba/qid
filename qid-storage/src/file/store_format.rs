@@ -46,7 +46,7 @@ pub(super) fn decode_current_store_bytes(bytes: &[u8]) -> Store {
         document.get("format_version"),
         Some(&serde_json::json!(STORE_FORMAT_VERSION))
     );
-    serde_json::from_value(document["store"].clone()).unwrap()
+    deserialize_current_store(&document["store"]).unwrap()
 }
 
 fn parse_current_store_value(content: &str) -> QidResult<serde_json::Value> {
@@ -86,7 +86,7 @@ fn parse_current_store_value(content: &str) -> QidResult<serde_json::Value> {
 }
 
 fn deserialize_current_store(store_value: &serde_json::Value) -> QidResult<Store> {
-    serde_json::from_value(store_value.clone()).map_err(|e| QidError::Internal {
+    Store::deserialize(store_value).map_err(|e| QidError::Internal {
         message: format!("failed to parse store file: {e}"),
     })
 }

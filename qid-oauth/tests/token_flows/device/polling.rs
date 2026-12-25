@@ -202,6 +202,92 @@ async fn pending_grant_throttles_then_consumes_after_approval() {
 }
 
 #[tokio::test]
+async fn expired_device_and_ciba_grants_return_expired_token() {
+    let mut config = test_helpers::test_config();
+    config.realms[0].protocols.oauth.ciba.enabled = true;
+    enable_device_authorization(&mut config);
+    let (app, token_path, state) = setup_with_config(config).await;
+    let now = util::now_seconds();
+
+    let device_client_id = "expired-device";
+    let device_code = "expired-device-code";
+    state
+        .repo
+        .create_client(&device_test_client("expired-device-id", device_client_id))
+        .await
+        .unwrap();
+    state
+        .repo
+        .store_device_authorization_grant(&qid_core::models::DeviceAuthorizationGrant {
+            device_code_hash: util::sha256_base64url(device_code),
+            user_code: "QID-EXPIRED".to_string(),
+            client_id: device_client_id.to_string(),
+            client_registration_id: Some("expired-device-id".to_string()),
+            realm_id: "test".to_string(),
+            scopes: vec!["api".to_string()],
+            resource: Vec::new(),
+            audience: Vec::new(),
+            user_id: None,
+            expires_at: now.saturating_sub(1),
+            approved_at: None,
+            consumed: false,
+            last_poll_at: None,
+            poll_interval_seconds: 5,
+            created_at: now.saturating_sub(10),
+        })
+        .await
+        .unwrap();
+
+    let auth_req_id = "expired-auth-request";
+    state
+        .repo
+        .store_backchannel_authentication_grant(&qid_core::models::BackchannelAuthenticationGrant {
+            auth_req_id_hash: util::sha256_base64url(auth_req_id),
+            client_id: "ciba-client".to_string(),
+            client_registration_id: Some("client-ciba-client".to_string()),
+            realm_id: "test".to_string(),
+            login_hint: "expired@example.com".to_string(),
+            binding_message: None,
+            client_notification_token: None,
+            scopes: vec!["openid".to_string()],
+            resource: Vec::new(),
+            audience: Vec::new(),
+            user_id: None,
+            expires_at: now.saturating_sub(1),
+            approved_at: None,
+            consumed: false,
+            last_poll_at: None,
+            poll_interval_seconds: 5,
+            created_at: now.saturating_sub(10),
+        })
+        .await
+        .unwrap();
+
+    for (label, poll) in [
+        (
+            "device",
+            format!(
+                "grant_type=urn:ietf:params:oauth:grant-type:device_code&client_id={device_client_id}&device_code={device_code}"
+            ),
+        ),
+        (
+            "ciba",
+            format!(
+                "grant_type=urn:openid:params:grant-type:ciba&client_id=ciba-client&client_secret=secret&auth_req_id={auth_req_id}"
+            ),
+        ),
+    ] {
+        let response = post_form(app.clone(), &token_path, poll).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{label}");
+        assert_eq!(
+            json_body(response).await["error"],
+            "expired_token",
+            "{label}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn ciba_ping_delivers_only_to_the_authorized_endpoint_without_following_redirects() {
     for (authorized, redirect) in [(true, true), (true, false), (false, false)] {
         check_ciba_ping_delivery(authorized, redirect).await;

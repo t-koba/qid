@@ -235,6 +235,10 @@ pub(super) fn categorize_grant_error(grant_type: &str, err: QidError) -> TokenEn
                 "slow_down",
                 "Polling too frequently; increase the interval before retrying.",
             )),
+            ErrorCode::ExpiredToken => Some((
+                "expired_token",
+                "The device code or authentication request identifier has expired.",
+            )),
             _ => None,
         };
         if let Some((error, description)) = polling_error {

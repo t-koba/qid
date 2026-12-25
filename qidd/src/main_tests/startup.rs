@@ -407,3 +407,71 @@ async fn ingress_key_preflight_fails_before_storage_side_effects() {
         "storage side effect must not happen before ingress preflight"
     );
 }
+
+#[tokio::test]
+async fn file_ciba_cleanup_worker_prunes_expired_grants_and_keeps_live_credentials() {
+    use qid_core::models::{BackchannelAuthenticationGrant, ClientNotificationToken};
+
+    let (_state_dir, repo) = test_repo("file-ciba-cleanup").await;
+    let now = qid_core::util::now_seconds();
+    for (id, expires_at) in [
+        ("expired-one", now.saturating_sub(2)),
+        ("expired-two", now.saturating_sub(1)),
+        ("live", now + 3600),
+    ] {
+        repo.store_backchannel_authentication_grant(&BackchannelAuthenticationGrant {
+            auth_req_id_hash: id.to_string(),
+            client_id: "ciba-client".to_string(),
+            client_registration_id: None,
+            realm_id: "corp".to_string(),
+            login_hint: "user@example.com".to_string(),
+            binding_message: None,
+            client_notification_token: Some(ClientNotificationToken::new(format!("token-{id}"))),
+            scopes: vec!["openid".to_string()],
+            resource: Vec::new(),
+            audience: Vec::new(),
+            user_id: None,
+            expires_at,
+            approved_at: None,
+            consumed: false,
+            last_poll_at: None,
+            poll_interval_seconds: 5,
+            created_at: now.saturating_sub(5),
+        })
+        .await
+        .expect("grant should be stored");
+    }
+
+    let worker = start_file_ciba_grant_cleanup_worker(repo.clone(), Duration::from_millis(10), 1);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let first = repo
+                .get_backchannel_authentication_grant("expired-one")
+                .await
+                .expect("lookup should succeed");
+            let second = repo
+                .get_backchannel_authentication_grant("expired-two")
+                .await
+                .expect("lookup should succeed");
+            if first.is_none() && second.is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("worker should prune both expired rows over bounded passes");
+
+    let live = repo
+        .get_backchannel_authentication_grant("live")
+        .await
+        .expect("live lookup should succeed")
+        .expect("unexpired grant should remain");
+    assert_eq!(
+        live.client_notification_token
+            .expect("live ping credential should remain")
+            .as_str(),
+        "token-live"
+    );
+    worker.shutdown().await;
+}

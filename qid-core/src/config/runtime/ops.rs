@@ -13,6 +13,8 @@ pub struct OpsConfig {
     pub backup: OpsBackupConfig,
     #[serde(default)]
     pub emergency: OpsEmergencyConfig,
+    #[serde(default)]
+    pub cleanup: OpsCleanupConfig,
 }
 
 impl OpsConfig {
@@ -20,6 +22,42 @@ impl OpsConfig {
         self.cache.validate()?;
         self.cluster.validate()?;
         self.backup.validate()?;
+        self.cleanup.validate()?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct OpsCleanupConfig {
+    #[serde(default = "default_file_ciba_grant_cleanup_interval_seconds")]
+    pub file_ciba_grant_interval_seconds: u64,
+    #[serde(default = "default_file_ciba_grant_cleanup_batch_limit")]
+    pub file_ciba_grant_batch_limit: u32,
+}
+
+impl Default for OpsCleanupConfig {
+    fn default() -> Self {
+        Self {
+            file_ciba_grant_interval_seconds: default_file_ciba_grant_cleanup_interval_seconds(),
+            file_ciba_grant_batch_limit: default_file_ciba_grant_cleanup_batch_limit(),
+        }
+    }
+}
+
+impl OpsCleanupConfig {
+    fn validate(&self) -> QidResult<()> {
+        if !(1..=86_400).contains(&self.file_ciba_grant_interval_seconds) {
+            return Err(QidError::Config {
+                message: "ops.cleanup.file_ciba_grant_interval_seconds must be in 1..=86400"
+                    .to_string(),
+            });
+        }
+        if !(1..=1000).contains(&self.file_ciba_grant_batch_limit) {
+            return Err(QidError::Config {
+                message: "ops.cleanup.file_ciba_grant_batch_limit must be in 1..=1000".to_string(),
+            });
+        }
         Ok(())
     }
 }
@@ -200,4 +238,12 @@ pub(crate) fn default_ops_cache_ttl_seconds() -> u64 {
 
 fn default_leader_lease_ttl_seconds() -> u64 {
     30
+}
+
+fn default_file_ciba_grant_cleanup_interval_seconds() -> u64 {
+    60
+}
+
+fn default_file_ciba_grant_cleanup_batch_limit() -> u32 {
+    100
 }

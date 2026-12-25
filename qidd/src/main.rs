@@ -12,6 +12,7 @@ use qid_diagnostics::{CheckItem, CheckStatus, build_check_report};
 use qid_policy::NativePolicyEngine;
 use qid_proxy::{issue_assertion, pep_decision_routes};
 use qid_storage::AnyRepository;
+use qid_storage::prelude::TokenRepository;
 #[cfg(test)]
 use qid_storage::prelude::*;
 #[cfg(test)]
@@ -20,6 +21,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 use tokio::time::Instant as TokioInstant;
 use tracing::{error, info, warn};
 
@@ -65,8 +68,6 @@ use signing_material::{
     safe_keyring_file_component, signing_key_paths,
 };
 use startup::{build_shared_state, initialize_signing_keys, initialize_storage, listen_address};
-#[cfg(test)]
-use tokio::sync::oneshot;
 #[cfg(test)]
 mod workload_ca_tests;
 
@@ -179,6 +180,13 @@ async fn run(args: &Args, config: QidConfig) -> anyhow::Result<()> {
     let shared_signal_publishers = install_shared_signal_publishers(&config, &state);
     let logout_delivery_worker = qid_oidc::start_logout_delivery_worker(state.clone())
         .context("failed to initialize OIDC logout delivery worker")?;
+    let file_ciba_cleanup_worker = matches!(repo.as_ref(), AnyRepository::File(_)).then(|| {
+        start_file_ciba_grant_cleanup_worker(
+            repo.clone(),
+            Duration::from_secs(config.ops.cleanup.file_ciba_grant_interval_seconds),
+            config.ops.cleanup.file_ciba_grant_batch_limit,
+        )
+    });
     let shutdown = shutdown_future(signal, network_aaa_shutdown_senders, quic_listener);
 
     let serve_result = serve_http(&config, listener, app, shutdown).await;
@@ -188,6 +196,7 @@ async fn run(args: &Args, config: QidConfig) -> anyhow::Result<()> {
     // dropping AppState and closing storage.
     shutdown_background_services(
         logout_delivery_worker,
+        file_ciba_cleanup_worker,
         shared_signal_publishers,
         network_aaa_listener_tasks,
         state,
@@ -230,10 +239,60 @@ fn start_metrics_exporter(config: &QidConfig) {
     }
 }
 
+struct FileCibaCleanupWorker {
+    shutdown: oneshot::Sender<()>,
+    task: JoinHandle<()>,
+}
+
+impl FileCibaCleanupWorker {
+    async fn shutdown(self) {
+        let _ = self.shutdown.send(());
+        if let Err(error) = self.task.await {
+            warn!(%error, "file-backed CIBA cleanup worker did not stop cleanly");
+        }
+    }
+}
+
+fn start_file_ciba_grant_cleanup_worker(
+    repo: Arc<AnyRepository>,
+    interval: Duration,
+    batch_limit: u32,
+) -> FileCibaCleanupWorker {
+    let (shutdown, mut stop) = oneshot::channel();
+    let task = tokio::spawn(async move {
+        let mut ticks = tokio::time::interval(interval);
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = &mut stop => break,
+                _ = ticks.tick() => {
+                    match repo
+                        .cleanup_expired_backchannel_authentication_grants(
+                            qid_core::util::now_seconds(),
+                            batch_limit,
+                        )
+                        .await
+                    {
+                        Ok(deleted) if deleted > 0 => {
+                            info!(deleted, "removed expired file-backed CIBA grants");
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            warn!(%error, "failed to clean expired file-backed CIBA grants");
+                        }
+                    }
+                }
+            }
+        }
+    });
+    FileCibaCleanupWorker { shutdown, task }
+}
+
 /// Stop background workers, join network-AAA tasks, then drop the application
 /// state and close storage. Runs even when serving returned an error.
 async fn shutdown_background_services(
     logout_delivery_worker: qid_oidc::LogoutDeliveryWorker,
+    file_ciba_cleanup_worker: Option<FileCibaCleanupWorker>,
     shared_signal_publishers: Vec<qid_oidc::shared_signals::PublisherRegistration>,
     network_aaa_listener_tasks: Vec<tokio::task::JoinHandle<()>>,
     state: AppState,
@@ -244,6 +303,9 @@ async fn shutdown_background_services(
     logout_delivery_worker
         .shutdown_until(publisher_deadline)
         .await;
+    if let Some(worker) = file_ciba_cleanup_worker {
+        worker.shutdown().await;
+    }
     for publisher in shared_signal_publishers {
         publisher.shutdown_until(publisher_deadline).await;
     }

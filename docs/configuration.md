@@ -39,7 +39,7 @@ cargo run --bin qidc -- --config base.yaml --config prod.yaml plan
 | `crypto` | no | Default signing algorithm and keyrings. |
 | `realms` | yes | Realm definitions. At least one realm is required. |
 | `observability` | no | Log format and metrics listener. |
-| `ops` | no | Ops cache, cluster, declared backup target/version, and restore/orchestration interlock. |
+| `ops` | no | Ops cache, cluster, declared backup target/version, file-backed CIBA cleanup, and restore/orchestration interlock. |
 
 ## Client callback destinations
 
@@ -1956,6 +1956,8 @@ Metrics should stay low-cardinality. User IDs, email addresses, raw host/path va
 - `cache`: disabled/redis/valkey-style cache config.
 - `cluster`: cluster ID, region, node ID, leader lease TTL, and the `multi_region_active_active` declared topology label (not validated active-active HA or leader election).
 - `backup`: `enabled` plus the declared external backup target `object_store_uri` and expected schema version `migration_version` (not evidence a backup ran).
+- `cleanup.file_ciba_grant_interval_seconds`: interval in `1..=86400` seconds for qidd's bounded cleanup of expired CIBA grants while it owns a file store (default `60`).
+- `cleanup.file_ciba_grant_batch_limit`: maximum expired file-backed CIBA grants removed per interval (default `100`, range `1..=1000`).
 - `emergency.read_only`: restore/orchestration interlock used by restore planning/execution, not daemon-enforced read-only.
 
 Backup enabled requires both `object_store_uri` (declared external target) and `migration_version` (expected schema version).

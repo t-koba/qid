@@ -95,3 +95,28 @@ fn storage_cache_requires_bounds_when_enabled() {
         err.message()
     );
 }
+
+#[test]
+fn file_ciba_cleanup_defaults_and_bounds_are_enforced() {
+    let mut ops = OpsConfig::default();
+    assert_eq!(ops.cleanup.file_ciba_grant_interval_seconds, 60);
+    assert_eq!(ops.cleanup.file_ciba_grant_batch_limit, 100);
+    assert!(ops.validate().is_ok());
+
+    for invalid_interval in [0, 86_401] {
+        ops.cleanup.file_ciba_grant_interval_seconds = invalid_interval;
+        let err = ops.validate().unwrap_err();
+        assert!(
+            err.message()
+                .contains("ops.cleanup.file_ciba_grant_interval_seconds")
+        );
+    }
+
+    ops.cleanup.file_ciba_grant_interval_seconds = 60;
+    ops.cleanup.file_ciba_grant_batch_limit = 1001;
+    let err = ops.validate().unwrap_err();
+    assert!(
+        err.message()
+            .contains("ops.cleanup.file_ciba_grant_batch_limit")
+    );
+}

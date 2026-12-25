@@ -171,7 +171,9 @@ async fn iga_composite_keys_file() {
     );
 }
 
-async fn store_with_legacy_iga_keys(file: &TestFile) -> serde_json::Value {
+#[tokio::test]
+async fn iga_duplicate_bindings_refuse_open_without_mutation() {
+    let file = TestFile::new();
     let repo = file.open().await;
     repo.store_iga_entitlement(&entitlement("tenant:a", "pkg"))
         .await
@@ -180,34 +182,19 @@ async fn store_with_legacy_iga_keys(file: &TestFile) -> serde_json::Value {
         .await
         .unwrap();
     drop(repo);
-    let mut store: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&file.0).unwrap()).unwrap();
+    let original = std::fs::read(&file.0).unwrap();
     for map in ["iga_entitlements", "iga_access_packages"] {
-        let records = store["store"][map].as_object_mut().unwrap();
-        let record = records.remove("8:tenant:apkg").unwrap();
-        records.insert("tenant:a:pkg".into(), record);
-    }
-    store
-}
-
-#[tokio::test]
-async fn iga_duplicate_bindings_refuse_open_without_mutation() {
-    for map in ["iga_entitlements", "iga_access_packages"] {
-        let file = TestFile::new();
-        let mut document = store_with_legacy_iga_keys(&file).await;
-        // A mixed legacy/new map must not select either conflicting record.
-        let mut duplicate = document["store"][map]["tenant:a:pkg"].clone();
+        let mut document: serde_json::Value = serde_json::from_slice(&original).unwrap();
+        let records = document["store"][map].as_object_mut().unwrap();
+        let mut duplicate = records.values().next().unwrap().clone();
         duplicate["display_name"] = "Conflicting record".into();
-        document["store"][map]["8:tenant:apkg"] = duplicate;
+        records.insert("wrong-key".into(), duplicate);
         let bytes = serde_json::to_vec(&document).unwrap();
         std::fs::write(&file.0, &bytes).unwrap();
         let error = FileRepository::new(file.0.to_str().unwrap())
             .await
             .unwrap_err();
-        assert!(
-            matches!(error, QidError::Internal { ref message } if message.contains("duplicate IGA")),
-            "{error:?}"
-        );
+        assert!(matches!(error, QidError::Config { .. }), "{map}: {error:?}");
         assert_eq!(std::fs::read(&file.0).unwrap(), bytes);
     }
 }

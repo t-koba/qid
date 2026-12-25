@@ -8,7 +8,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use qid_core::{
-    error::{QidError, QidResult},
+    error::{ErrorCode, QidError, QidResult},
     jwt::parse_jwt_unverified,
     models::{Client, ClientType, User},
     oauth::is_supported_grant_type,

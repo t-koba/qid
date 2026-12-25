@@ -12,6 +12,11 @@ pub(crate) enum TokenEndpointError {
     UnsupportedGrantType(QidError),
     InvalidScope(QidError),
     ServerError(QidError),
+    ExtensionGrant {
+        diagnostic: QidError,
+        error: &'static str,
+        description: &'static str,
+    },
     Other(QidError),
 }
 
@@ -119,6 +124,18 @@ pub(super) fn token_error_response<R: Repository>(
             StatusCode::INTERNAL_SERVER_ERROR,
             "server_error",
             "The authorization server encountered an unexpected condition that prevented it from fulfilling the request.",
+            None,
+            diagnostic,
+        ),
+        TokenEndpointError::ExtensionGrant {
+            diagnostic,
+            error,
+            description,
+        } => categorical_token_error(
+            nonce.as_deref(),
+            StatusCode::BAD_REQUEST,
+            error,
+            description,
             None,
             diagnostic,
         ),

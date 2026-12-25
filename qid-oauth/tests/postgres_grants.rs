@@ -226,13 +226,8 @@ async fn grant_flow(repo: Arc<SqlRepository>, ciba: bool) {
         )
     };
     let (pending_status, pending) = form(&app, &state.paths.token, &poll, None).await;
-    assert_eq!(pending_status, StatusCode::UNAUTHORIZED);
-    assert!(
-        pending["error"]
-            .as_str()
-            .unwrap()
-            .ends_with("authorization_pending")
-    );
+    assert_eq!(pending_status, StatusCode::BAD_REQUEST);
+    assert_eq!(pending["error"], "authorization_pending");
     let session = SessionManager::new(repo.clone(), 15, 1)
         .create(&realm, &user, "password", &[])
         .await

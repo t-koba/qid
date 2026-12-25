@@ -26,7 +26,7 @@ pub(super) async fn issue_grant<R: Repository>(
         metric_realm,
         result.is_ok(),
     );
-    result.map_err(categorize_grant_error)
+    result.map_err(|err| categorize_grant_error(&req.grant_type, err))
 }
 
 pub(super) async fn dispatch_grant<R: Repository>(
@@ -216,13 +216,38 @@ pub(super) async fn validate_token_exchange_actor<R: Repository>(
     }
 }
 
-/// Translate only the grant errors whose message has an unambiguous RFC 6749
-/// §5.2 code. Grant validity, expiry, revocation and policy failures keep
+/// Translate only grant errors with an unambiguous OAuth wire code.
+/// Unrecognized grant validity, expiry, revocation and policy failures keep
 /// qid's existing response rather than being guessed from a message.
-pub(super) fn categorize_grant_error(err: QidError) -> TokenEndpointError {
+pub(super) fn categorize_grant_error(grant_type: &str, err: QidError) -> TokenEndpointError {
+    // Device and CIBA polling errors are protocol values, not generic
+    // authorization failures. Restrict the mapping to those two grants.
+    if matches!(
+        grant_type,
+        "urn:ietf:params:oauth:grant-type:device_code" | "urn:openid:params:grant-type:ciba"
+    ) {
+        let polling_error = match err.error_code() {
+            ErrorCode::AuthorizationPending => Some((
+                "authorization_pending",
+                "The authorization request is still pending.",
+            )),
+            ErrorCode::SlowDown => Some((
+                "slow_down",
+                "Polling too frequently; increase the interval before retrying.",
+            )),
+            _ => None,
+        };
+        if let Some((error, description)) = polling_error {
+            return TokenEndpointError::ExtensionGrant {
+                diagnostic: err,
+                error,
+                description,
+            };
+        }
+    }
+
     // These are the RFC 6749 §5.2 invalid-grant conditions for the base
-    // authorization-code and refresh-token flows. Extension grants keep their
-    // own authorization_pending, slow_down and expired_token values.
+    // authorization-code and refresh-token flows.
     const INVALID_GRANT_MESSAGES: &[&str] = &[
         "invalid code",
         "invalid code_verifier",

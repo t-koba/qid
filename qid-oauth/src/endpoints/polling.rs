@@ -1,5 +1,8 @@
 //! The poll-interval rule shared by device authorization and CIBA grants.
 
+use qid_core::{QidError, QidResult};
+use std::future::Future;
+
 /// Upper bound the interval can grow to after repeated too-fast polls.
 const MAX_POLL_INTERVAL_SECONDS: u64 = 60;
 
@@ -22,6 +25,27 @@ pub(crate) fn next_poll_interval(
         poll_interval_seconds
     };
     (next_interval, too_early)
+}
+
+/// Record a poll with the updated interval, then return the shared OAuth response.
+pub(crate) async fn record_poll_and_enforce<F, Fut>(
+    last_poll_at: Option<u64>,
+    poll_interval_seconds: u64,
+    now: u64,
+    record_poll: F,
+) -> QidResult<()>
+where
+    F: FnOnce(u64) -> Fut + Send,
+    Fut: Future<Output = QidResult<()>> + Send,
+{
+    let (next_interval, too_early) = next_poll_interval(last_poll_at, poll_interval_seconds, now);
+    record_poll(next_interval).await?;
+    if too_early {
+        return Err(QidError::Unauthorized {
+            message: "slow_down".to_string(),
+        });
+    }
+    Ok(())
 }
 
 #[cfg(test)]

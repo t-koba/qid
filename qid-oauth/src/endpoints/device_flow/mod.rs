@@ -461,7 +461,17 @@ pub(crate) async fn device_code_grant<R: Repository>(
         });
     }
     if grant.user_id.is_none() {
-        enforce_device_poll_interval(state, &device_code_hash, &grant, now).await?;
+        super::polling::record_poll_and_enforce(
+            grant.last_poll_at,
+            grant.poll_interval_seconds,
+            now,
+            |next_interval| {
+                state
+                    .repo
+                    .record_device_authorization_poll(&device_code_hash, now, next_interval)
+            },
+        )
+        .await?;
     }
     let user_id = grant
         .user_id
@@ -554,26 +564,6 @@ pub(crate) async fn device_code_grant<R: Repository>(
         &scopes,
         qid_core::util::now_seconds(),
     ))
-}
-
-async fn enforce_device_poll_interval<R: Repository>(
-    state: &SharedState<R>,
-    device_code_hash: &str,
-    grant: &DeviceAuthorizationGrant,
-    now: u64,
-) -> QidResult<()> {
-    let (next_interval, too_early) =
-        super::polling::next_poll_interval(grant.last_poll_at, grant.poll_interval_seconds, now);
-    state
-        .repo
-        .record_device_authorization_poll(device_code_hash, now, next_interval)
-        .await?;
-    if too_early {
-        return Err(QidError::Unauthorized {
-            message: "slow_down".to_string(),
-        });
-    }
-    Ok(())
 }
 
 #[cfg(test)]

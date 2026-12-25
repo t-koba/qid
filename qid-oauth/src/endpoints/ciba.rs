@@ -616,30 +616,22 @@ async fn load_ciba_grant<R: Repository>(
         });
     }
     if grant.approved_at.is_none() {
-        enforce_ciba_poll_interval(state, &auth_req_id_hash, &grant, now).await?;
+        super::polling::record_poll_and_enforce(
+            grant.last_poll_at,
+            grant.poll_interval_seconds,
+            now,
+            |next_interval| {
+                state.repo.record_backchannel_authentication_poll(
+                    &auth_req_id_hash,
+                    now,
+                    next_interval,
+                )
+            },
+        )
+        .await?;
         return Err(QidError::Unauthorized {
             message: "authorization_pending".to_string(),
         });
     }
     Ok((auth_req_id_hash, grant))
-}
-
-async fn enforce_ciba_poll_interval<R: Repository>(
-    state: &SharedState<R>,
-    auth_req_id_hash: &str,
-    grant: &BackchannelAuthenticationGrant,
-    now: u64,
-) -> QidResult<()> {
-    let (next_interval, too_early) =
-        super::polling::next_poll_interval(grant.last_poll_at, grant.poll_interval_seconds, now);
-    state
-        .repo
-        .record_backchannel_authentication_poll(auth_req_id_hash, now, next_interval)
-        .await?;
-    if too_early {
-        return Err(QidError::Unauthorized {
-            message: "slow_down".to_string(),
-        });
-    }
-    Ok(())
 }

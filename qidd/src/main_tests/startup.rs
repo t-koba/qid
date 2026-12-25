@@ -538,3 +538,72 @@ async fn file_protocol_cleanup_worker_prunes_expired_oidc_continuations_and_keep
     );
     worker.shutdown().await;
 }
+
+#[tokio::test]
+async fn file_protocol_cleanup_worker_prunes_expired_device_grants_and_keeps_live_ones() {
+    use qid_core::models::DeviceAuthorizationGrant;
+
+    let (_state_dir, repo) = test_repo("file-device-grant-cleanup").await;
+    let now = qid_core::util::now_seconds();
+    for (hash, code, expires_at) in [
+        (
+            "expired-device-one",
+            "DEVICE-EXPIRED-ONE",
+            now.saturating_sub(2),
+        ),
+        (
+            "expired-device-two",
+            "DEVICE-EXPIRED-TWO",
+            now.saturating_sub(1),
+        ),
+        ("live-device", "DEVICE-LIVE", now + 3600),
+    ] {
+        repo.store_device_authorization_grant(&DeviceAuthorizationGrant {
+            device_code_hash: hash.to_string(),
+            user_code: code.to_string(),
+            client_id: "device-client".to_string(),
+            client_registration_id: None,
+            realm_id: "corp".to_string(),
+            scopes: vec!["openid".to_string()],
+            resource: Vec::new(),
+            audience: Vec::new(),
+            user_id: None,
+            expires_at,
+            approved_at: None,
+            consumed: false,
+            last_poll_at: None,
+            poll_interval_seconds: 5,
+            created_at: now.saturating_sub(5),
+        })
+        .await
+        .expect("device grant should be stored");
+    }
+
+    let worker = start_file_protocol_cleanup_worker(repo.clone(), Duration::from_millis(10), 1);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let first = repo
+                .get_device_authorization_grant("expired-device-one")
+                .await
+                .expect("expired grant lookup should succeed");
+            let second = repo
+                .get_device_authorization_grant("expired-device-two")
+                .await
+                .expect("expired grant lookup should succeed");
+            if first.is_none() && second.is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("worker should prune both expired rows over bounded passes");
+
+    assert!(
+        repo.get_device_authorization_grant("live-device")
+            .await
+            .expect("live grant lookup should succeed")
+            .is_some()
+    );
+    worker.shutdown().await;
+}

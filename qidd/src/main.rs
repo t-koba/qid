@@ -267,6 +267,18 @@ fn start_file_protocol_cleanup_worker(
                 _ = &mut stop => break,
                 _ = ticks.tick() => {
                     let now = qid_core::util::now_seconds();
+                    match repo
+                        .cleanup_expired_device_authorization_grants(now, batch_limit)
+                        .await
+                    {
+                        Ok(deleted) if deleted > 0 => {
+                            info!(deleted, "removed expired file-backed device grants");
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            warn!(%error, "failed to clean expired file-backed device grants");
+                        }
+                    }
                     match repo.cleanup_expired_oidc_continuations(now, batch_limit).await {
                         Ok(deleted) if deleted > 0 => {
                             info!(deleted, "removed expired file-backed OIDC continuations");

@@ -251,6 +251,7 @@ delegate!(SessionRepository {
 
 delegate!(TokenRepository {
     cleanup_expired_verified_claims_selectors(&self, now:u64, limit:u32) -> QidResult<u64>;
+    cleanup_expired_device_authorization_grants(&self, now:u64, limit:u32) -> QidResult<u64>;
     cleanup_expired_backchannel_authentication_grants(&self, now:u64, limit:u32) -> QidResult<u64>;
     create_authorization_code(&self, code: &qid_core::models::AuthorizationCode) -> QidResult<()>;
     create_cimd_authorization_code(&self, code: &qid_core::models::AuthorizationCode) -> QidResult<()>;

@@ -65,6 +65,9 @@ pub(crate) async fn run_push_cleanup(
     let push_deleted = repo
         .cleanup_expired_push_records(now, limit, retention_seconds)
         .await?;
+    let device_authorization_grants_deleted = repo
+        .cleanup_expired_device_authorization_grants(now, limit)
+        .await?;
     let oidc_continuations_deleted = repo.cleanup_expired_oidc_continuations(now, limit).await?;
     let ciam_attestations_deleted = repo.cleanup_expired_ciam_attestations(now, limit).await?;
     let aauth_agent_enrollments_deleted = repo
@@ -88,9 +91,10 @@ pub(crate) async fn run_push_cleanup(
         "ciam_attestations_deleted": ciam_attestations_deleted,
         "aauth_agent_enrollments_deleted": aauth_agent_enrollments_deleted,
         "aauth_person_token_records_deleted": aauth_person_token_records_deleted,
-        "deleted": ciam_attestations_deleted + aauth_agent_enrollments_deleted + aauth_person_token_records_deleted + push_deleted + oidc_continuations_deleted + admin_elevations_deleted + dcr_iat_uses_deleted + ciba_grants_deleted,
+        "deleted": ciam_attestations_deleted + aauth_agent_enrollments_deleted + aauth_person_token_records_deleted + push_deleted + oidc_continuations_deleted + device_authorization_grants_deleted + admin_elevations_deleted + dcr_iat_uses_deleted + ciba_grants_deleted,
         "push_deleted": push_deleted,
         "oidc_continuations_deleted": oidc_continuations_deleted,
+        "device_authorization_grants_deleted": device_authorization_grants_deleted,
         "admin_elevations_deleted": admin_elevations_deleted,
         "dcr_iat_uses_deleted": dcr_iat_uses_deleted
     }))

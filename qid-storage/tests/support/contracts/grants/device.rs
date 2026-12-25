@@ -488,3 +488,86 @@ where
         .expect("unregistered device grant missing");
     assert!(stored.user_id.is_none() && stored.approved_at.is_none() && !stored.consumed);
 }
+
+/// Expiry cleanup removes the oldest rows in bounded batches and leaves live
+/// device authorization grants untouched.
+pub async fn assert_device_authorization_grant_expiry_cleanup<R>(repo: &R)
+where
+    R: TokenRepository,
+{
+    let grant = |hash: &str, code: &str, expires_at| DeviceAuthorizationGrant {
+        client_registration_id: None,
+        resource: Vec::new(),
+        audience: Vec::new(),
+        device_code_hash: hash.into(),
+        user_code: code.into(),
+        client_id: "device-cleanup-client".into(),
+        realm_id: "realm-device-cleanup".into(),
+        scopes: Vec::new(),
+        user_id: None,
+        expires_at,
+        approved_at: None,
+        consumed: false,
+        last_poll_at: None,
+        poll_interval_seconds: 5,
+        created_at: 1,
+    };
+    let expired_old = grant("device-expired-old", "DEVICE-EXPIRED-OLD", 99);
+    let expired_new = grant("device-expired-new", "DEVICE-EXPIRED-NEW", 100);
+    let live = grant("device-live", "DEVICE-LIVE", 101);
+    for row in [&expired_old, &expired_new, &live] {
+        repo.store_device_authorization_grant(row)
+            .await
+            .expect("store device grant");
+    }
+
+    assert_eq!(
+        repo.cleanup_expired_device_authorization_grants(100, 0)
+            .await
+            .expect("zero-limit cleanup"),
+        0
+    );
+    assert_eq!(
+        repo.cleanup_expired_device_authorization_grants(100, 1)
+            .await
+            .expect("first bounded cleanup"),
+        1
+    );
+    assert!(
+        repo.get_device_authorization_grant(&expired_old.device_code_hash)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        repo.get_device_authorization_grant(&expired_new.device_code_hash)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        repo.get_device_authorization_grant(&live.device_code_hash)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    assert_eq!(
+        repo.cleanup_expired_device_authorization_grants(100, 1)
+            .await
+            .expect("second bounded cleanup"),
+        1
+    );
+    assert!(
+        repo.get_device_authorization_grant(&expired_new.device_code_hash)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        repo.get_device_authorization_grant(&live.device_code_hash)
+            .await
+            .unwrap()
+            .is_some()
+    );
+}

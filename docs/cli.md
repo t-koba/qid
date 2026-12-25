@@ -308,11 +308,15 @@ cargo run --bin qid-worker -- --config target/qid-dev/qid.yaml key-rotation-exec
 cargo run --bin qid-worker -- --config /etc/qid/qid.yaml push-cleanup --limit 100
 ```
 
-`push-cleanup` is a one-shot command. The external scheduler must run it
-repeatedly; qid does not schedule cleanup itself. `--limit` bounds each of the
-push, OIDC continuation, CIBA grant, CIAM attestation, AAuth agent enrollment, AAuth person-token record, admin elevation, and DCR initial access token usage batches independently
-(default `100`, allowed `1..=1000`). The same limit applies separately to clearing
-request selectors on expired authorization codes and token families (`selector_rows_cleared`).
+`push-cleanup` is a one-shot command; configure an external scheduler to run
+it repeatedly. `--limit` bounds each push, device authorization grant, OIDC
+continuation, CIBA grant, CIAM attestation, AAuth agent enrollment, AAuth
+person-token record, admin elevation, and DCR initial access token usage batch
+independently (default `100`, allowed `1..=1000`). The same limit separately
+bounds selector clearing for expired authorization codes and token families
+(`selector_rows_cleared`). While qidd owns a file store, it also reclaims expired
+device, OIDC continuation and CIBA grants on its configured protocol-state
+cleanup interval.
 
 ### SCIM outbound
 

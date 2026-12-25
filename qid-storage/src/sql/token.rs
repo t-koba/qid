@@ -467,6 +467,26 @@ impl TokenRepository for SqlRepository {
         )
     }
 
+    async fn cleanup_expired_device_authorization_grants(
+        &self,
+        now: u64,
+        limit: u32,
+    ) -> QidResult<u64> {
+        if !crate::domain::validate_cleanup_bound(now, limit)? {
+            return Ok(0);
+        }
+        let deleted = sqlx::query(
+            "DELETE FROM device_authorization_grants WHERE device_code_hash IN (SELECT device_code_hash FROM device_authorization_grants WHERE expires_at <= $1 ORDER BY expires_at, device_code_hash LIMIT $2)",
+        )
+        .bind(now as i64)
+        .bind(i64::from(limit))
+        .execute(&self.pool)
+        .await
+        .map_err(storage_to_qid_error)?
+        .rows_affected();
+        Ok(deleted)
+    }
+
     async fn store_device_authorization_grant(
         &self,
         grant: &DeviceAuthorizationGrant,

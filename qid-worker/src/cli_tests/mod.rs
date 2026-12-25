@@ -2,7 +2,9 @@ use super::support::push_retention_seconds;
 use super::*;
 use clap::Parser;
 use qid_core::{
-    models::{AdminElevation, AuditEvent, AuditRetentionConfig, ScimUser},
+    models::{
+        AdminElevation, AuditEvent, AuditRetentionConfig, DeviceAuthorizationGrant, ScimUser,
+    },
     tenant::RealmId,
 };
 use qid_storage::prelude::*;

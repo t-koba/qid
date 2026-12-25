@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use std::collections::BinaryHeap;
 
 use super::*;
 
@@ -45,6 +46,30 @@ impl SelectorExpiry {
         family.refresh_expires_at = deadline;
         self.add_family(family);
     }
+}
+
+pub(super) fn bounded_expired_keys<'a, T: 'a>(
+    rows: impl IntoIterator<Item = (&'a String, &'a T)>,
+    now: u64,
+    limit: u32,
+    mut expiry: impl FnMut(&String, &T) -> QidResult<u64>,
+) -> QidResult<Vec<String>> {
+    let mut oldest = BinaryHeap::<(u64, String)>::with_capacity(limit as usize);
+    for (id, row) in rows {
+        let expires_at = expiry(id, row)?;
+        if expires_at <= now {
+            let candidate = (expires_at, id.clone());
+            if oldest.len() < limit as usize {
+                oldest.push(candidate);
+            } else if oldest.peek().is_some_and(|last| candidate < *last) {
+                oldest.pop();
+                oldest.push(candidate);
+            }
+        }
+    }
+    let mut expired = oldest.into_vec();
+    expired.sort_unstable();
+    Ok(expired.into_iter().map(|(_, id)| id).collect())
 }
 
 impl Store {
@@ -435,6 +460,56 @@ impl TokenRepository for FileRepository {
         self.save().await
     }
 
+    async fn cleanup_expired_device_authorization_grants(
+        &self,
+        now: u64,
+        limit: u32,
+    ) -> QidResult<u64> {
+        if !crate::domain::validate_cleanup_bound(now, limit)? {
+            return Ok(0);
+        }
+        let repo = self.clone();
+        tokio::spawn(async move {
+            let save_guard = repo.save_lock.lock().await;
+            let mut store = repo.store.write().await;
+            let expired = bounded_expired_keys(
+                store.device_authorization_grants.iter(),
+                now,
+                limit,
+                |_, grant| Ok(grant.expires_at),
+            )?;
+            let removed: Vec<_> = expired
+                .into_iter()
+                .filter_map(|id| {
+                    store
+                        .device_authorization_grants
+                        .remove(&id)
+                        .map(|grant| (id, grant))
+                })
+                .collect();
+            let deleted = removed.len() as u64;
+            if deleted == 0 {
+                return Ok(0);
+            }
+            let written = async {
+                let content = encode_store_document(&store)?;
+                repo.write_store_content_locked(&save_guard, &content).await
+            }
+            .await;
+            if let Err(error) = written {
+                for (id, grant) in removed {
+                    store.device_authorization_grants.insert(id, grant);
+                }
+                return Err(error);
+            }
+            Ok(deleted)
+        })
+        .await
+        .map_err(|_| QidError::Internal {
+            message: "device grant cleanup task failed".into(),
+        })?
+    }
+
     async fn store_device_authorization_grant(
         &self,
         grant: &DeviceAuthorizationGrant,
@@ -662,24 +737,15 @@ impl TokenRepository for FileRepository {
         tokio::spawn(async move {
             let save_guard = repo.save_lock.lock().await;
             let mut store = repo.store.write().await;
-            let mut oldest =
-                std::collections::BinaryHeap::<(u64, String)>::with_capacity(limit as usize);
-            for (id, grant) in &store.backchannel_authentication_grants {
-                if grant.expires_at <= now {
-                    let candidate = (grant.expires_at, id.clone());
-                    if oldest.len() < limit as usize {
-                        oldest.push(candidate);
-                    } else if oldest.peek().is_some_and(|last| candidate < *last) {
-                        oldest.pop();
-                        oldest.push(candidate);
-                    }
-                }
-            }
-            let mut expired = oldest.into_vec();
-            expired.sort_unstable();
+            let expired = bounded_expired_keys(
+                store.backchannel_authentication_grants.iter(),
+                now,
+                limit,
+                |_, grant| Ok(grant.expires_at),
+            )?;
             let removed: Vec<_> = expired
                 .into_iter()
-                .filter_map(|(_, id)| {
+                .filter_map(|id| {
                     store
                         .backchannel_authentication_grants
                         .remove(&id)

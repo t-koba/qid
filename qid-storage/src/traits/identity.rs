@@ -104,6 +104,12 @@ pub trait TokenRepository: Send + Sync + 'static {
         now: u64,
         limit: u32,
     ) -> QidResult<u64>;
+    /// Delete up to `limit` expired device grants, ordered by expiry (0 is a no-op).
+    async fn cleanup_expired_device_authorization_grants(
+        &self,
+        now: u64,
+        limit: u32,
+    ) -> QidResult<u64>;
     /// Delete up to `limit` CIBA grants whose `expires_at` is at or before `now`.
     /// The bound is shared with other maintenance cleanup (0 is a no-op).
     async fn cleanup_expired_backchannel_authentication_grants(

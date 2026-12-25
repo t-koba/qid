@@ -588,13 +588,14 @@ never authoritative and must never be promoted as a backup.
 `qid-worker push-cleanup` is a one-shot, bounded cleanup operation. Configure an
 external scheduler to invoke it repeatedly with the current QID configuration;
 QID does not schedule the command. Each invocation deletes up to `--limit`
-expired records independently for push, OIDC authorization continuations, CIBA
-grants, CIAM attestations, AAuth agent enrollments, AAuth person-token
-interactions and grants, admin elevations, and DCR initial access token usage
+expired records independently for push, OIDC authorization continuations,
+device authorization grants, CIBA grants, CIAM attestations, AAuth agent
+enrollments, AAuth person-token interactions and grants, admin elevations, and
+DCR initial access token usage
 (default `100`, range `1..=1000`). With file storage, the worker can open the
 store only when the server or another process does not hold its exclusive lock.
 While qidd is running with a file store, it removes expired OIDC authorization
-continuations and CIBA grants at the configured
+continuations, device authorization grants and CIBA grants at the configured
 `ops.cleanup.file_protocol_state_interval_seconds`, up to
 `ops.cleanup.file_protocol_state_batch_limit` records of each type per pass.
 This keeps abandoned continuation state and Ping notification credentials on
@@ -613,10 +614,10 @@ revoking a family clears its selectors immediately. Issuance does not yet
 populate these fields.
 
 Expired CIBA grants are removed in their own bounded batch. This also deletes
-any unconsumed Ping notification credential. Expired OIDC continuations are
-removed under the same live file-store policy. These in-daemon cleanups apply
-only to file-backed storage; the worker cleans SQL stores and can clean file
-stores while qidd is stopped.
+any unconsumed Ping notification credential. Expired OIDC continuations and
+device authorization grants are removed under the same live file-store policy.
+These in-daemon cleanups apply only to file-backed storage; the worker cleans
+SQL stores and can clean file stores while qidd is stopped.
 
 Pending push records remain available through the maximum quota-retention
 horizon: login rows are retained
@@ -627,8 +628,8 @@ authenticator records are retained. Expired OIDC continuations, including
 consumed records, CIAM attestations, AAuth agent enrollments (revoked or not),
 AAuth person-token interactions and grants, and DCR usage counters become
 eligible for removal at their expiry. Those categories wait for the external
-worker schedule; file-backed OIDC continuations and CIBA grants are also
-reclaimed by qidd while it is running.
+worker schedule; file-backed OIDC continuations, device grants and CIBA grants
+are also reclaimed by qidd while it is running.
 
 ```sh
 cargo run --bin qid-worker -- --config /etc/qid/qid.yaml push-cleanup --limit 100

@@ -112,6 +112,26 @@ async fn push_cleanup_command_is_bounded_and_independent_of_audit() {
             event_hash: None,
         };
         seeded
+            .store_device_authorization_grant(&DeviceAuthorizationGrant {
+                device_code_hash: "expired-device".into(),
+                user_code: "EXPIRED-DEVICE".into(),
+                client_id: "device-client".into(),
+                client_registration_id: None,
+                realm_id: "r".into(),
+                scopes: vec!["openid".into()],
+                resource: Vec::new(),
+                audience: Vec::new(),
+                user_id: None,
+                expires_at: 1,
+                approved_at: None,
+                consumed: false,
+                last_poll_at: None,
+                poll_interval_seconds: 5,
+                created_at: 1,
+            })
+            .await
+            .unwrap();
+        seeded
             .put_aauth_person_token_interaction(&PersonTokenInteraction {
                 id: "expired-interaction".into(),
                 code_hash: "expired-code-hash".into(),
@@ -197,7 +217,8 @@ async fn push_cleanup_command_is_bounded_and_independent_of_audit() {
     .unwrap();
     let result = run(args).await.unwrap();
     assert_eq!(result["command"], "push_cleanup");
-    assert_eq!(result["deleted"], 7);
+    assert_eq!(result["deleted"], 8);
+    assert_eq!(result["device_authorization_grants_deleted"], 1);
     assert_eq!(result["ciba_grants_deleted"], 1);
     assert_eq!(result["selector_rows_cleared"], 0);
     assert_eq!(result["ciam_attestations_deleted"], 1);
@@ -216,6 +237,12 @@ async fn push_cleanup_command_is_bounded_and_independent_of_audit() {
     );
     assert!(
         repo.get_backchannel_authentication_grant("expired-ciba")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        repo.get_device_authorization_grant("expired-device")
             .await
             .unwrap()
             .is_none()

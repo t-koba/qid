@@ -1,7 +1,6 @@
 use super::*;
 use crate::{OidcContinuationRepository, oidc_continuation as state};
 use async_trait::async_trait;
-use std::collections::BinaryHeap;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct StoredContinuation {
@@ -121,27 +120,21 @@ impl OidcContinuationRepository for FileRepository {
         tokio::spawn(async move {
             let save_guard = repo.save_lock.lock().await;
             let mut store = repo.store.write().await;
-            let mut oldest = BinaryHeap::<(u64, String)>::with_capacity(limit as usize);
-            for (id, row) in &store.oidc_continuations {
-                state::validate(&row.record)?;
-                if row.record.id != *id {
-                    return Err(state::invalid());
-                }
-                if row.record.expires_at <= now {
-                    let candidate = (row.record.expires_at, id.clone());
-                    if oldest.len() < limit as usize {
-                        oldest.push(candidate);
-                    } else if oldest.peek().is_some_and(|last| candidate < *last) {
-                        oldest.pop();
-                        oldest.push(candidate);
+            let expired = super::token::bounded_expired_keys(
+                store.oidc_continuations.iter(),
+                now,
+                limit,
+                |id, row| {
+                    state::validate(&row.record)?;
+                    if row.record.id != *id {
+                        return Err(state::invalid());
                     }
-                }
-            }
-            let mut expired = oldest.into_vec();
-            expired.sort_unstable();
+                    Ok(row.record.expires_at)
+                },
+            )?;
             let removed: Vec<_> = expired
                 .into_iter()
-                .filter_map(|(_, id)| store.oidc_continuations.remove(&id).map(|row| (id, row)))
+                .filter_map(|id| store.oidc_continuations.remove(&id).map(|row| (id, row)))
                 .collect();
             let deleted = removed.len() as u64;
             if deleted == 0 {

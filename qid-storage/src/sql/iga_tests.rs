@@ -93,6 +93,28 @@ async fn grant_batch_serializes_independent_sqlite_repositories() {
 }
 
 #[tokio::test]
+async fn grant_expiry_cannot_wrap_into_a_future_entitlement() {
+    let db = IsolatedDb::setup().await;
+    let repo = db.repo();
+    let mut grant = fixture().1.remove(0);
+    grant.expires_at_epoch_seconds = Some(u64::MAX);
+    assert!(repo.store_iga_access_grant(&grant).await.is_err());
+    grant.expires_at_epoch_seconds = None;
+    repo.store_iga_access_grant(&grant).await.unwrap();
+    sqlx::query("UPDATE iga_access_grants SET expires_at_epoch_seconds = -1 WHERE id = ?")
+        .bind(&grant.id)
+        .execute(&repo.pool)
+        .await
+        .unwrap();
+    assert!(
+        repo.list_iga_access_grants(&grant.tenant_id, Some(&grant.subject))
+            .await
+            .is_err()
+    );
+    db.cleanup().await;
+}
+
+#[tokio::test]
 async fn grant_batch_preserves_revoked_incumbent_and_rejects_malformed_evidence() {
     let db = IsolatedDb::setup().await;
     let repo = db.repo();

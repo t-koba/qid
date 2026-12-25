@@ -139,40 +139,39 @@ pub(in crate::sql) struct IgaAccessGrantRow {
     revoked: i64,
 }
 
-impl IgaAccessGrantRow {
-    // Batch reconciliation additionally validates the incumbent grant's
-    // timestamps and status, which row decoding cannot express.
-    pub(in crate::sql) fn into_checked(self) -> QidResult<IgaAccessGrantRecord> {
-        if self.granted_at_epoch_seconds <= 0
-            || self
-                .expires_at_epoch_seconds
-                .is_some_and(|expiry| expiry <= self.granted_at_epoch_seconds)
-            || !matches!(self.revoked, 0 | 1)
-        {
-            return Err(QidError::BadRequest {
-                message: "IGA incumbent grant has malformed timestamps or revoked status"
-                    .to_string(),
-            });
-        }
-        let record: IgaAccessGrantRecord = self.into();
-        record.validate()?;
-        Ok(record)
+fn grant_time(value: i64) -> QidResult<u64> {
+    value.try_into().map_err(|_| QidError::Internal {
+        message: "negative stored IGA grant timestamp".into(),
+    })
+}
+
+fn grant_revoked(value: i64) -> QidResult<bool> {
+    match value {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(QidError::Internal {
+            message: "invalid stored IGA grant revocation status".into(),
+        }),
     }
 }
 
-impl From<IgaAccessGrantRow> for IgaAccessGrantRecord {
-    fn from(row: IgaAccessGrantRow) -> Self {
-        Self {
+impl TryFrom<IgaAccessGrantRow> for IgaAccessGrantRecord {
+    type Error = QidError;
+
+    fn try_from(row: IgaAccessGrantRow) -> QidResult<Self> {
+        let grant = Self {
             id: row.id,
             tenant_id: row.tenant_id,
             request_id: row.request_id,
             subject: row.subject,
             entitlement: row.entitlement,
-            granted_at_epoch_seconds: row.granted_at_epoch_seconds as u64,
-            expires_at_epoch_seconds: row.expires_at_epoch_seconds.map(|value| value as u64),
+            granted_at_epoch_seconds: grant_time(row.granted_at_epoch_seconds)?,
+            expires_at_epoch_seconds: row.expires_at_epoch_seconds.map(grant_time).transpose()?,
             approval_ids: row.approval_ids_json.0,
-            revoked: row.revoked != 0,
-        }
+            revoked: grant_revoked(row.revoked)?,
+        };
+        grant.validate()?;
+        Ok(grant)
     }
 }
 
@@ -192,9 +191,11 @@ pub(in crate::sql) struct IgaJitPrivilegeGrantRow {
     constraints_json: StoredJson,
 }
 
-impl From<IgaJitPrivilegeGrantRow> for IgaJitPrivilegeGrantRecord {
-    fn from(row: IgaJitPrivilegeGrantRow) -> Self {
-        Self {
+impl TryFrom<IgaJitPrivilegeGrantRow> for IgaJitPrivilegeGrantRecord {
+    type Error = QidError;
+
+    fn try_from(row: IgaJitPrivilegeGrantRow) -> QidResult<Self> {
+        let grant = Self {
             id: row.id,
             tenant_id: row.tenant_id,
             subject: row.subject,
@@ -202,11 +203,13 @@ impl From<IgaJitPrivilegeGrantRow> for IgaJitPrivilegeGrantRecord {
             requested_by: row.requested_by,
             approved_by: row.approved_by,
             reason: row.reason,
-            issued_at_epoch_seconds: row.issued_at_epoch_seconds as u64,
-            expires_at_epoch_seconds: row.expires_at_epoch_seconds as u64,
-            revoked: row.revoked != 0,
+            issued_at_epoch_seconds: grant_time(row.issued_at_epoch_seconds)?,
+            expires_at_epoch_seconds: grant_time(row.expires_at_epoch_seconds)?,
+            revoked: grant_revoked(row.revoked)?,
             constraints_json: row.constraints_json.0,
-        }
+        };
+        grant.validate()?;
+        Ok(grant)
     }
 }
 

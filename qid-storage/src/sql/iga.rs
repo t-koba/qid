@@ -2,6 +2,15 @@ use async_trait::async_trait;
 
 use super::*;
 
+fn check_grant_range(start: u64, expiry: Option<u64>) -> QidResult<()> {
+    // Domain validation guarantees expiry, when present, is later than start.
+    i64::try_from(expiry.unwrap_or(start))
+        .map(|_| ())
+        .map_err(|_| QidError::BadRequest {
+            message: "IGA grant timestamps exceed SQL storage range".into(),
+        })
+}
+
 #[async_trait]
 impl IgaRepository for SqlRepository {
     async fn store_iga_entitlement(&self, entitlement: &IgaEntitlementRecord) -> QidResult<()> {
@@ -195,6 +204,10 @@ impl IgaRepository for SqlRepository {
 
     async fn store_iga_access_grant(&self, grant: &IgaAccessGrantRecord) -> QidResult<()> {
         grant.validate()?;
+        check_grant_range(
+            grant.granted_at_epoch_seconds,
+            grant.expires_at_epoch_seconds,
+        )?;
         let result = sqlx::query(
             "INSERT INTO iga_access_grants (id, tenant_id, request_id, subject, entitlement, granted_at_epoch_seconds, expires_at_epoch_seconds, approval_ids_json, revoked) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT(id) DO NOTHING",
         )
@@ -219,15 +232,10 @@ impl IgaRepository for SqlRepository {
     ) -> QidResult<Vec<IgaAccessGrantRecord>> {
         let first = crate::iga_grants::validate_candidates(candidates)?;
         for candidate in candidates {
-            if i64::try_from(candidate.granted_at_epoch_seconds).is_err()
-                || candidate
-                    .expires_at_epoch_seconds
-                    .is_some_and(|expiry| i64::try_from(expiry).is_err())
-            {
-                return Err(QidError::BadRequest {
-                    message: "IGA grant timestamps exceed SQL storage range".to_string(),
-                });
-            }
+            check_grant_range(
+                candidate.granted_at_epoch_seconds,
+                candidate.expires_at_epoch_seconds,
+            )?;
         }
 
         let mut tx = self.pool.begin().await.map_err(storage_to_qid_error)?;
@@ -261,7 +269,7 @@ impl IgaRepository for SqlRepository {
             .fetch_all(&mut *tx)
             .await
             .map_err(storage_to_qid_error)?;
-            let incumbents: Vec<_> = rows.into_iter().map(IgaAccessGrantRow::into_checked).collect::<QidResult<_>>()?;
+            let incumbents: Vec<_> = rows.into_iter().map(IgaAccessGrantRecord::try_from).collect::<QidResult<_>>()?;
             // Request rows already cover local IDs. One foreign match suffices
             // to reject the entire set. Only numeric placeholders vary.
             let mut foreign_id = false;
@@ -335,7 +343,7 @@ impl IgaRepository for SqlRepository {
             .await
             .map_err(storage_to_qid_error)?
         };
-        Ok(rows.into_iter().map(Into::into).collect())
+        rows.into_iter().map(TryInto::try_into).collect()
     }
 
     async fn revoke_iga_access_grant(&self, tenant_id: &str, id: &str) -> QidResult<()> {
@@ -353,6 +361,10 @@ impl IgaRepository for SqlRepository {
         grant: &IgaJitPrivilegeGrantRecord,
     ) -> QidResult<()> {
         grant.validate()?;
+        check_grant_range(
+            grant.issued_at_epoch_seconds,
+            Some(grant.expires_at_epoch_seconds),
+        )?;
         let result = sqlx::query(
             "INSERT INTO iga_jit_privilege_grants (id, tenant_id, subject, entitlement, requested_by, approved_by, reason, issued_at_epoch_seconds, expires_at_epoch_seconds, revoked, constraints_json) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) ON CONFLICT(id) DO NOTHING",
         )
@@ -398,7 +410,7 @@ impl IgaRepository for SqlRepository {
             .await
             .map_err(storage_to_qid_error)?
         };
-        Ok(rows.into_iter().map(Into::into).collect())
+        rows.into_iter().map(TryInto::try_into).collect()
     }
 
     async fn revoke_iga_jit_privilege_grant(&self, tenant_id: &str, id: &str) -> QidResult<()> {

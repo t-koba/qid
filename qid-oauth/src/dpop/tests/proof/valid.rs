@@ -2,7 +2,6 @@ use super::*;
 
 #[test]
 fn valid_dpop_proof_succeeds() {
-    let signer = test_signer();
     let now = qid_core::util::now_seconds();
     let payload = serde_json::json!({
         "jti": "unique-proof-id",
@@ -18,7 +17,6 @@ fn valid_dpop_proof_succeeds() {
         "POST",
         "https://id.example.com/token",
         None,
-        &signer,
     );
     assert!(
         result.is_ok(),

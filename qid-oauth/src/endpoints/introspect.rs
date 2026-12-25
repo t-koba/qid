@@ -122,7 +122,6 @@ pub fn enforce_sender_constrained_access_token_with_nonce<R: Repository>(
             method.as_str(),
             htu,
             required_nonce,
-            state.signer.as_ref(),
         )?;
         crate::dpop::validate_dpop_ath(&proof_token, access_token)?;
         let presented_jkt = crate::dpop::dpop_jkt_from_proof(&proof_token)?;

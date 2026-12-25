@@ -3,7 +3,6 @@ use super::*;
 
 /// Validate a signed proof against the expected HTTP URI provided by the caller.
 fn htu_is_accepted_against(htu: &str, expected: &str) -> bool {
-    let signer = test_signer();
     let payload = serde_json::json!({
         "jti": "htu-normalization-proof",
         "htm": "POST",
@@ -11,7 +10,7 @@ fn htu_is_accepted_against(htu: &str, expected: &str) -> bool {
         "iat": now_seconds(),
     });
     let proof = build_jwt(&dpop_header(), &payload);
-    validate_dpop_proof(&DpopState::new(), &proof, "POST", expected, None, &signer).is_ok()
+    validate_dpop_proof(&DpopState::new(), &proof, "POST", expected, None).is_ok()
 }
 
 /// Validate a signed proof whose only varying claim is `htu`.

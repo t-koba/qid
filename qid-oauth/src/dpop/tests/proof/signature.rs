@@ -2,7 +2,6 @@ use super::*;
 
 #[test]
 fn dpop_tampered_payload_signature_fails() {
-    let signer = test_signer();
     let now = qid_core::util::now_seconds();
     let payload = serde_json::json!({
         "jti": "tampered-proof",
@@ -35,7 +34,6 @@ fn dpop_tampered_payload_signature_fails() {
         "POST",
         "https://id.example.com/token",
         None,
-        &signer,
     );
     assert!(result.is_err(), "tampered DPoP proof should fail");
 }

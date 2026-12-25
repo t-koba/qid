@@ -2,7 +2,6 @@ use super::*;
 
 #[test]
 fn dpop_proof_with_private_jwk_members_is_rejected() {
-    let signer = test_signer();
     let htu = "https://id.example.com/token";
     let payload = serde_json::json!({
         "jti": "private-jwk-proof",
@@ -23,7 +22,7 @@ fn dpop_proof_with_private_jwk_members_is_rejected() {
         );
         assert!(
             matches!(
-                validate_dpop_proof(&DpopState::new(), &proof, "POST", htu, None, &signer),
+                validate_dpop_proof(&DpopState::new(), &proof, "POST", htu, None),
                 Err(QidError::BadRequest { .. })
             ),
             "jwk member {member} must be rejected"
@@ -46,14 +45,7 @@ fn dpop_proof_with_private_jwk_members_is_rejected() {
     );
     let escaped_proof = build_jwt_with_raw_header(&escaped_header, &payload);
     assert!(matches!(
-        validate_dpop_proof(
-            &DpopState::new(),
-            &escaped_proof,
-            "POST",
-            htu,
-            None,
-            &signer
-        ),
+        validate_dpop_proof(&DpopState::new(), &escaped_proof, "POST", htu, None),
         Err(QidError::BadRequest { .. })
     ));
     assert!(matches!(
@@ -64,7 +56,7 @@ fn dpop_proof_with_private_jwk_members_is_rejected() {
     // A public-only JWK remains usable on both paths.
     let public_proof = build_jwt(&public_header, &payload);
     assert_eq!(
-        validate_dpop_proof(&DpopState::new(), &public_proof, "POST", htu, None, &signer).unwrap(),
+        validate_dpop_proof(&DpopState::new(), &public_proof, "POST", htu, None).unwrap(),
         "private-jwk-proof"
     );
     assert!(dpop_jkt_from_proof(&public_proof).is_ok());
@@ -76,7 +68,6 @@ fn dpop_proof_with_jwk_key_type_mismatching_alg_is_rejected() {
         ecdsa::{Signature, SigningKey, signature::Signer},
         pkcs8::DecodePrivateKey,
     };
-    let signer = test_signer();
     let htu = "https://id.example.com/token";
     let payload = serde_json::json!({
         "jti": "mixed-kty-proof",
@@ -119,7 +110,7 @@ fn dpop_proof_with_jwk_key_type_mismatching_alg_is_rejected() {
         "mixed JWK must present a thumbprint derived from the RSA kty members"
     );
 
-    let result = validate_dpop_proof(&DpopState::new(), &mixed_proof, "POST", htu, None, &signer);
+    let result = validate_dpop_proof(&DpopState::new(), &mixed_proof, "POST", htu, None);
     assert!(
         result.is_err(),
         "JWK with kty mismatch must be rejected even when its signature verifies: {:?}",

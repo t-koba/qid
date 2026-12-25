@@ -2,7 +2,6 @@ use super::*;
 
 #[test]
 fn dpop_replay_expiry_covers_fresh_and_future_dated_proofs() {
-    let signer = test_signer();
     let header = dpop_header();
     let htu = "https://id.example.com/token";
     for skew in [0, 60] {
@@ -14,14 +13,13 @@ fn dpop_replay_expiry_covers_fresh_and_future_dated_proofs() {
             &serde_json::json!({"jti": "replay-window", "htm": "POST", "htu": htu, "iat": iat}),
         );
 
-        validate_dpop_proof(&state, &proof, "POST", htu, None, &signer).unwrap();
+        validate_dpop_proof(&state, &proof, "POST", htu, None).unwrap();
         cache.assert_covers(iat);
     }
 }
 
 #[test]
 fn dpop_iat_too_old_fails() {
-    let signer = test_signer();
     let old_iat = qid_core::util::now_seconds() - 300; // 5 minutes ago
     let payload = serde_json::json!({
         "jti": "proof-old",
@@ -37,14 +35,12 @@ fn dpop_iat_too_old_fails() {
         "POST",
         "https://id.example.com/token",
         None,
-        &signer,
     );
     assert!(result.is_err(), "stale iat should fail");
 }
 
 #[test]
 fn dpop_iat_in_future_fails() {
-    let signer = test_signer();
     let future_iat = qid_core::util::now_seconds() + 120; // 2 minutes in the future
     let payload = serde_json::json!({
         "jti": "proof-future",
@@ -60,7 +56,6 @@ fn dpop_iat_in_future_fails() {
         "POST",
         "https://id.example.com/token",
         None,
-        &signer,
     );
     assert!(result.is_err(), "future iat should fail");
 }

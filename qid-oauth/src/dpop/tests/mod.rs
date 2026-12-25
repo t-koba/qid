@@ -6,16 +6,12 @@ use qid_core::cache::SharedCache;
 use qid_core::dpop::DpopState;
 use qid_core::error::QidError;
 use qid_core::util::now_seconds;
-use qid_crypto::{Jwk, LocalSigner, jwk::generate_es256, jwt::sign_es256_jwt_with_jwk_header};
+use qid_crypto::{Jwk, jwk::generate_es256, jwt::sign_es256_jwt_with_jwk_header};
 use qid_ops::{
     CacheBackendConfig, CacheBackendKind, RedisLikeCache, RedisLikeCommand, RedisLikeTransport,
 };
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};
-fn test_signer() -> LocalSigner {
-    LocalSigner::from_secret("test", b"test-secret-for-unit-tests")
-}
-
 fn dpop_private_pem_and_jwk() -> (String, Jwk) {
     static KEY: OnceLock<(String, Jwk)> = OnceLock::new();
     KEY.get_or_init(|| {

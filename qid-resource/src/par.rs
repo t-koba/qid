@@ -345,7 +345,6 @@ fn resolve_par_dpop_jkt<R: Repository>(
             "POST",
             &htu,
             required_nonce.as_deref(),
-            state.signer.as_ref(),
         )
         .map_err(par_dpop_error)?;
         let jkt = qid_oauth::dpop::dpop_jkt_from_proof(&token).map_err(par_dpop_error)?;

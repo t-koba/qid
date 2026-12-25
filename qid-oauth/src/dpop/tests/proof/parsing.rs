@@ -2,28 +2,24 @@ use super::*;
 
 #[test]
 fn dpop_invalid_jwt_format_fails() {
-    let signer = test_signer();
     let result = validate_dpop_proof(
         &DpopState::new(),
         "not-a-jwt",
         "POST",
         "https://id.example.com/token",
         None,
-        &signer,
     );
     assert!(result.is_err(), "invalid JWT should fail");
 }
 
 #[test]
 fn dpop_invalid_base64_fails() {
-    let signer = test_signer();
     let result = validate_dpop_proof(
         &DpopState::new(),
         "!!!.payload.sig",
         "POST",
         "https://id.example.com/token",
         None,
-        &signer,
     );
     assert!(result.is_err(), "invalid base64 should fail");
 }

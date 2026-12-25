@@ -3,7 +3,6 @@ use super::*;
 
 #[test]
 fn dpop_replay_detected() {
-    let signer = test_signer();
     let now = qid_core::util::now_seconds();
     let payload = serde_json::json!({
         "jti": "replay-proof",
@@ -16,31 +15,16 @@ fn dpop_replay_detected() {
 
     // First use should succeed
     let state = DpopState::new();
-    let r1 = validate_dpop_proof(
-        &state,
-        &proof,
-        "POST",
-        "https://id.example.com/token",
-        None,
-        &signer,
-    );
+    let r1 = validate_dpop_proof(&state, &proof, "POST", "https://id.example.com/token", None);
     assert!(r1.is_ok(), "first use should succeed");
 
     // Second use with same jti should fail
-    let r2 = validate_dpop_proof(
-        &state,
-        &proof,
-        "POST",
-        "https://id.example.com/token",
-        None,
-        &signer,
-    );
+    let r2 = validate_dpop_proof(&state, &proof, "POST", "https://id.example.com/token", None);
     assert!(r2.is_err(), "replay should be rejected");
 }
 
 #[test]
 fn dpop_required_nonce_is_consumed_once() {
-    let signer = test_signer();
     let now = qid_core::util::now_seconds();
     let state = DpopState::new();
     let nonce = state.issue_nonce(now).unwrap();
@@ -60,7 +44,6 @@ fn dpop_required_nonce_is_consumed_once() {
         "POST",
         "https://id.example.com/token",
         Some(&nonce),
-        &signer,
     );
     assert!(first.is_ok(), "fresh nonce should succeed");
 
@@ -70,14 +53,12 @@ fn dpop_required_nonce_is_consumed_once() {
         "POST",
         "https://id.example.com/token",
         Some(&nonce),
-        &signer,
     );
     assert!(second.is_err(), "nonce replay should be rejected");
 }
 
 #[test]
 fn dpop_required_nonce_mismatch_fails() {
-    let signer = test_signer();
     let now = qid_core::util::now_seconds();
     let state = DpopState::new();
     let nonce = state.issue_nonce(now).unwrap();
@@ -97,14 +78,12 @@ fn dpop_required_nonce_mismatch_fails() {
         "POST",
         "https://id.example.com/token",
         Some(&nonce),
-        &signer,
     );
     assert!(result.is_err(), "nonce mismatch should fail");
 }
 
 #[test]
 fn dpop_replay_detected_with_external_cache() {
-    let signer = test_signer();
     let header = dpop_header();
     let iat = now_seconds() + 60;
     let payload = serde_json::json!({
@@ -123,7 +102,6 @@ fn dpop_replay_detected_with_external_cache() {
         "POST",
         "https://id.example.com/token",
         None,
-        &signer,
     );
     assert!(first.is_ok(), "first use should succeed");
     replay_expiry.assert_covers(iat);
@@ -134,14 +112,12 @@ fn dpop_replay_detected_with_external_cache() {
         "POST",
         "https://id.example.com/token",
         None,
-        &signer,
     );
     assert!(second.is_err(), "external cache replay should be rejected");
 }
 
 #[test]
 fn external_cache_replay_rejects_reuse_across_query_variants() {
-    let signer = test_signer();
     let now = qid_core::util::now_seconds();
     let payload = serde_json::json!({
         "jti": "query-variant-replay-proof",
@@ -159,7 +135,6 @@ fn external_cache_replay_rejects_reuse_across_query_variants() {
         "GET",
         "https://id.example.com/resource?client=one",
         None,
-        &signer,
     );
     assert!(first.is_ok(), "first use should succeed");
 
@@ -169,7 +144,6 @@ fn external_cache_replay_rejects_reuse_across_query_variants() {
         "GET",
         "https://id.example.com/resource?client=two",
         None,
-        &signer,
     );
     assert!(
         second.is_err(),
@@ -198,7 +172,6 @@ fn dpop_nonce_concurrent_consumption_detected() {
         "POST",
         "https://id.example.com/token",
         Some(&nonce),
-        &test_signer(),
     );
     let r2 = validate_dpop_proof(
         &state,
@@ -206,7 +179,6 @@ fn dpop_nonce_concurrent_consumption_detected() {
         "POST",
         "https://id.example.com/token",
         Some(&nonce),
-        &test_signer(),
     );
 
     assert!(r1.is_ok(), "first nonce consumption should succeed");

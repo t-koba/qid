@@ -2,7 +2,6 @@ use super::*;
 
 #[test]
 fn dpop_missing_jti_fails() {
-    let signer = test_signer();
     let now = qid_core::util::now_seconds();
     let payload = serde_json::json!({
         "htm": "POST",
@@ -17,7 +16,6 @@ fn dpop_missing_jti_fails() {
         "POST",
         "https://id.example.com/token",
         None,
-        &signer,
     );
     assert!(result.is_err(), "missing jti should fail");
 }

@@ -2,7 +2,6 @@ use super::*;
 
 #[test]
 fn dpop_missing_typ_fails() {
-    let signer = test_signer();
     let now = qid_core::util::now_seconds();
     let payload = serde_json::json!({
         "jti": "proof-4",
@@ -21,14 +20,12 @@ fn dpop_missing_typ_fails() {
         "POST",
         "https://id.example.com/token",
         None,
-        &signer,
     );
     assert!(result.is_err(), "missing typ should fail");
 }
 
 #[test]
 fn dpop_wrong_typ_fails() {
-    let signer = test_signer();
     let now = qid_core::util::now_seconds();
     let payload = serde_json::json!({
         "jti": "proof-5",
@@ -48,7 +45,6 @@ fn dpop_wrong_typ_fails() {
         "POST",
         "https://id.example.com/token",
         None,
-        &signer,
     );
     assert!(result.is_err(), "wrong typ should fail");
 }

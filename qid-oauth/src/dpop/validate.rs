@@ -2,7 +2,6 @@
 
 use qid_core::dpop::DpopState;
 use qid_core::error::{QidError, QidResult};
-use qid_core::jwt::Signer;
 use qid_core::util::now_seconds;
 use qid_crypto::{Jwk, jwt::verify_jwt_signature_with_jwk};
 use qid_ops::{CacheKey, CachePut, RedisLikeCache, RedisLikeTransport};
@@ -30,7 +29,6 @@ pub fn validate_dpop_proof(
     expected_htm: &str,
     expected_htu: &str,
     required_nonce: Option<&str>,
-    _signer: &dyn Signer,
 ) -> QidResult<String> {
     let claims = validate_dpop_proof_claims(dpop_proof, expected_htm, expected_htu)?;
     if let Some(required_nonce) = required_nonce {
@@ -57,7 +55,6 @@ pub fn validate_dpop_proof_with_cache<T: RedisLikeTransport>(
     expected_htm: &str,
     expected_htu: &str,
     required_nonce: Option<&str>,
-    _signer: &dyn Signer,
 ) -> QidResult<String> {
     let claims = validate_dpop_proof_claims(dpop_proof, expected_htm, expected_htu)?;
     if let Some(required_nonce) = required_nonce

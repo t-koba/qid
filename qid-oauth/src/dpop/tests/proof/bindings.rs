@@ -2,7 +2,6 @@ use super::*;
 
 #[test]
 fn dpop_wrong_htm_fails() {
-    let signer = test_signer();
     let now = qid_core::util::now_seconds();
     let payload = serde_json::json!({
         "jti": "proof-2",
@@ -18,14 +17,12 @@ fn dpop_wrong_htm_fails() {
         "POST",
         "https://id.example.com/token",
         None,
-        &signer,
     );
     assert!(result.is_err(), "wrong htm should fail");
 }
 
 #[test]
 fn dpop_wrong_htu_fails() {
-    let signer = test_signer();
     let now = qid_core::util::now_seconds();
     let payload = serde_json::json!({
         "jti": "proof-3",
@@ -41,14 +38,12 @@ fn dpop_wrong_htu_fails() {
         "POST",
         "https://id.example.com/token",
         None,
-        &signer,
     );
     assert!(result.is_err(), "wrong htu should fail");
 }
 
 #[test]
 fn dpop_missing_jwk_fails() {
-    let signer = test_signer();
     let now = qid_core::util::now_seconds();
     let payload = serde_json::json!({
         "jti": "proof-6",
@@ -67,7 +62,6 @@ fn dpop_missing_jwk_fails() {
         "POST",
         "https://id.example.com/token",
         None,
-        &signer,
     );
     assert!(result.is_err(), "missing jwk should fail");
 }

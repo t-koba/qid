@@ -115,7 +115,6 @@ pub(super) fn dpop_confirmation_jkt<R: Repository>(
         "POST",
         &htu,
         required_dpop_nonce_for_realm(realm_config, &token)?.as_deref(),
-        state.signer.as_ref(),
     )?;
     Ok(Some(crate::dpop::dpop_jkt_from_proof(&token)?))
 }

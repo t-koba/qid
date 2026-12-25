@@ -107,3 +107,64 @@ where
         "cross-owner ID reuse must not create a foreign profile"
     );
 }
+
+pub async fn assert_ciam_progressive_profile_migration_marker_is_preserved<R>(repo: &R)
+where
+    R: RealmRepository + UserRepository + CiamRepository,
+{
+    let realm = RealmId::from("realm-ciam-profile-marker");
+    repo.create_realm(
+        &TenantId::from("tenant-ciam-profile-marker"),
+        &realm,
+        "https://ciam-profile-marker.example.com",
+        Some("CIAM Profile Marker"),
+    )
+    .await
+    .expect("create CIAM profile marker realm failed");
+    let user = User {
+        id: "user-ciam-profile-marker".to_string(),
+        realm_id: realm.0.clone(),
+        email: Some("profile-marker@example.com".to_string()),
+        email_verified: false,
+        display_name: Some("Profile Marker".to_string()),
+        failed_login_attempts: 0,
+        locked_until: None,
+        org: None,
+    };
+    repo.create_user(&user)
+        .await
+        .expect("create CIAM profile marker user failed");
+
+    let migrated = CiamProgressiveProfile {
+        id: "ciam-progressive-profile-marker".to_string(),
+        realm_id: realm.0.clone(),
+        user_id: user.id.clone(),
+        profile_json: serde_json::json!({"name": "Migrated"}),
+        passwordless_migrated_at: Some(200),
+        created_at: 100,
+        updated_at: 200,
+    };
+    repo.store_ciam_progressive_profile(&migrated)
+        .await
+        .expect("store migrated CIAM progressive profile failed");
+
+    let update = CiamProgressiveProfile {
+        profile_json: serde_json::json!({"name": "Updated after migration"}),
+        passwordless_migrated_at: None,
+        updated_at: 300,
+        ..migrated.clone()
+    };
+    repo.store_ciam_progressive_profile(&update)
+        .await
+        .expect("store CIAM progressive profile update failed");
+
+    assert_eq!(
+        repo.get_ciam_progressive_profile(&realm, &user.id)
+            .await
+            .expect("get updated CIAM progressive profile failed"),
+        Some(CiamProgressiveProfile {
+            passwordless_migrated_at: Some(200),
+            ..update
+        })
+    );
+}

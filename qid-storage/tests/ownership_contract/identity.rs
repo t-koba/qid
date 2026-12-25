@@ -17,11 +17,13 @@ async fn ciam_consent_grant_owner_conflict_holds_in_both_backends() {
 }
 
 #[tokio::test]
-async fn ciam_progressive_profile_owner_conflict_holds_in_both_backends() {
+async fn ciam_progressive_profile_contract_holds_in_both_backends() {
     let sql = support::sql_repo().await;
     support::assert_ciam_progressive_profile_owner_conflict(&sql).await;
+    support::assert_ciam_progressive_profile_migration_marker_is_preserved(&sql).await;
     let file = support::file_repo("ownership-contract-ciam-progressive-profile").await;
     support::assert_ciam_progressive_profile_owner_conflict(&file).await;
+    support::assert_ciam_progressive_profile_migration_marker_is_preserved(&file).await;
 }
 
 #[tokio::test]

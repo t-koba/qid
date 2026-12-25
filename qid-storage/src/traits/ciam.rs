@@ -414,6 +414,8 @@ pub trait CiamRepository: Send + Sync + 'static {
         realm_id: &RealmId,
         user_id: &str,
     ) -> QidResult<Option<CiamProgressiveProfile>>;
+    /// Store or update a progressive profile. An update with no migration
+    /// timestamp preserves the existing passwordless-migration marker.
     async fn store_ciam_progressive_profile(
         &self,
         profile: &CiamProgressiveProfile,

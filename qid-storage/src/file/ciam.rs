@@ -719,7 +719,13 @@ impl CiamRepository for FileRepository {
             (&profile.id, &profile.realm_id, &profile.user_id),
             crate::domain::conflict::ciam_profile_identity,
         )?;
-        store.ciam_profiles.insert(key, profile.clone());
+        let mut updated = profile.clone();
+        if let Some(stored) = incumbent {
+            updated.passwordless_migrated_at = updated
+                .passwordless_migrated_at
+                .or(stored.passwordless_migrated_at);
+        }
+        store.ciam_profiles.insert(key, updated);
         drop(store);
         self.save().await
     }

@@ -170,7 +170,14 @@ impl UserRepository for SqlRepository {
     }
 
     async fn update_user(&self, user: &User, realm: Option<&str>) -> QidResult<()> {
-        let result = sqlx::query("UPDATE users SET email = $1, email_verified = $2, display_name = $3, failed_login_attempts = $4, locked_until = $5, org = $6, updated_at = strftime('%s', 'now') WHERE id = $7 AND realm_id = COALESCE($8, realm_id)")
+        let updated_at = match self.database_kind {
+            SqlDatabaseKind::Postgres => POSTGRES_EPOCH_DEFAULT,
+            SqlDatabaseKind::Sqlite => "strftime('%s', 'now')",
+        };
+        let query = AssertSqlSafe(format!(
+            "UPDATE users SET email = $1, email_verified = $2, display_name = $3, failed_login_attempts = $4, locked_until = $5, org = $6, updated_at = {updated_at} WHERE id = $7 AND realm_id = COALESCE($8, realm_id)"
+        ));
+        let result = sqlx::query(query)
             .bind(&user.email)
             .bind(user.email_verified as i64)
             .bind(&user.display_name)
@@ -181,12 +188,14 @@ impl UserRepository for SqlRepository {
             .bind(realm)
             .execute(&self.pool)
             .await
-            .map_err(|error| unique_violation_to_qid_error(error, || {
-                crate::ownership::user_email_conflict(
-                    user.email.as_deref().unwrap_or_default(),
-                    &user.realm_id,
-                )
-            }))?;
+            .map_err(|error| {
+                unique_violation_to_qid_error(error, || {
+                    crate::ownership::user_email_conflict(
+                        user.email.as_deref().unwrap_or_default(),
+                        &user.realm_id,
+                    )
+                })
+            })?;
         if realm.is_some() {
             crate::ownership::ensure_row_present(result.rows_affected(), || {
                 format!("user {}", user.id)

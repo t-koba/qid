@@ -152,11 +152,13 @@ jobs:
     needs: preflight
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      # The CLI graph needs Rust 1.97; qid itself stays on 1.96.
       - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
         with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          toolchain: "1.97"
+      # Resolve current transitive deps; 0.5.10's published lock has affected versions.
       - name: Install cargo-cyclonedx
-        run: cargo install cargo-cyclonedx
+        run: cargo install --version 0.5.10 cargo-cyclonedx
       - name: Generate CycloneDX SBOM
         run: cargo cyclonedx --all --format json --features qidd/aws-kms-signer
       - name: Upload SBOM artifact

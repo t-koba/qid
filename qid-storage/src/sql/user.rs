@@ -196,11 +196,9 @@ impl UserRepository for SqlRepository {
                     )
                 })
             })?;
-        if realm.is_some() {
-            crate::ownership::ensure_row_present(result.rows_affected(), || {
-                format!("user {}", user.id)
-            })?;
-        }
+        crate::ownership::ensure_row_present(result.rows_affected(), || {
+            format!("user {}", user.id)
+        })?;
         Ok(())
     }
 }

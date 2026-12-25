@@ -105,15 +105,20 @@ impl UserRepository for FileRepository {
 
     async fn update_user(&self, user: &User, realm: Option<&str>) -> QidResult<()> {
         let mut store = self.store.write().await;
-        let incumbent = store.users.get(&user.id);
-        if realm.is_some_and(|realm| incumbent.is_none_or(|stored| stored.realm_id != realm)) {
+        let incumbent = store
+            .users
+            .get(&user.id)
+            .ok_or_else(|| QidError::NotFound {
+                resource: format!("user {}", user.id),
+            })?;
+        if realm.is_some_and(|realm| incumbent.realm_id != realm) {
             return Err(QidError::NotFound {
                 resource: format!("user {}", user.id),
             });
         }
         // Preserve the incumbent realm, as SQL does.
         let mut user = user.clone();
-        user.realm_id = incumbent.map_or(user.realm_id, |stored| stored.realm_id.clone());
+        user.realm_id.clone_from(&incumbent.realm_id);
         if let Some(email) = email_held_by_another(&store, &user) {
             return Err(crate::ownership::user_email_conflict(email, &user.realm_id));
         }

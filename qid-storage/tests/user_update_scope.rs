@@ -92,16 +92,20 @@ async fn scoped_update_contract_file_and_sql() {
 }
 
 #[tokio::test]
-async fn unscoped_missing_update_retains_backend_semantics() {
-    let file = support::file_repo("user-update-upsert").await;
+async fn unscoped_missing_update_is_not_found_in_file_and_sql() {
     let missing = user("missing", "a");
-    file.update_user(&missing, None).await.unwrap();
-    assert_eq!(
-        serde_json::to_value(file.get_user_by_id("missing").await.unwrap().unwrap()).unwrap(),
-        serde_json::to_value(&missing).unwrap()
-    );
+    let file = support::file_repo("user-update-missing").await;
+    assert!(matches!(
+        file.update_user(&missing, None).await,
+        Err(QidError::NotFound { .. })
+    ));
+    assert!(file.get_user_by_id("missing").await.unwrap().is_none());
+
     let sql = support::sql_repo().await;
-    sql.update_user(&missing, None).await.unwrap();
+    assert!(matches!(
+        sql.update_user(&missing, None).await,
+        Err(QidError::NotFound { .. })
+    ));
     assert!(sql.get_user_by_id("missing").await.unwrap().is_none());
 }
 

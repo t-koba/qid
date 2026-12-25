@@ -457,7 +457,7 @@ pub(super) async fn resource_bound_polling_flow(ciba: bool, require_proof: bool)
     };
     assert_eq!(
         post_token_status(app.clone(), &token_path, poll.clone()).await,
-        StatusCode::UNAUTHORIZED
+        StatusCode::BAD_REQUEST
     );
     if !ciba {
         let page = get_response(

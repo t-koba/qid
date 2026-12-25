@@ -263,23 +263,30 @@ impl CiamRepository for SqlRepository {
                 message: crate::domain::conflict::ciam_verification_challenge(),
             });
         }
-        let current_owner: Option<String> = sqlx::query_scalar(match self.database_kind {
-            SqlDatabaseKind::Sqlite => {
-                "SELECT id FROM users WHERE id = $1 AND realm_id = $2 AND ($5 = 'sms_recovery' OR (email = $3 AND email_verified = $4))"
-            }
-            SqlDatabaseKind::Postgres => {
-                "SELECT id FROM users WHERE id = $1 AND realm_id = $2 AND ($5 = 'sms_recovery' OR (email = $3 AND email_verified = $4)) FOR UPDATE"
-            }
-        })
-        .bind(&challenge.user_id)
-        .bind(&challenge.realm_id)
-        .bind(&challenge.address)
-        .bind(i64::from(crate::domain::delivery_issue_requires_verified_email(&challenge.purpose)))
-        .bind(&challenge.purpose)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(storage_to_qid_error)?;
-        if current_owner.is_none() {
+        let current_owner: Option<(String, Option<String>, i64)> =
+            sqlx::query_as(match self.database_kind {
+                SqlDatabaseKind::Sqlite => {
+                    "SELECT realm_id, email, CAST(email_verified AS BIGINT) FROM users WHERE id = $1 AND realm_id = $2"
+                }
+                SqlDatabaseKind::Postgres => {
+                    "SELECT realm_id, email, CAST(email_verified AS BIGINT) FROM users WHERE id = $1 AND realm_id = $2 FOR UPDATE"
+                }
+            })
+            .bind(&challenge.user_id)
+            .bind(&challenge.realm_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(storage_to_qid_error)?;
+        let Some((owner_realm_id, owner_email, owner_email_verified)) = current_owner else {
+            tx.rollback().await.map_err(storage_to_qid_error)?;
+            return Ok(false);
+        };
+        if !crate::domain::delivery_issue_owner_matches(
+            challenge,
+            &owner_realm_id,
+            owner_email.as_deref(),
+            owner_email_verified != 0,
+        ) {
             tx.rollback().await.map_err(storage_to_qid_error)?;
             return Ok(false);
         }

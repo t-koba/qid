@@ -294,13 +294,12 @@ impl CiamRepository for FileRepository {
                 crate::domain::conflict::ciam_verification_challenge,
             )?;
             if !store.users.get(&challenge.user_id).is_some_and(|user| {
-                user.realm_id == challenge.realm_id
-                    && (crate::domain::delivery_is_sms(&challenge.purpose)
-                        || user.email.as_deref() == Some(challenge.address.as_str())
-                            && user.email_verified
-                                == crate::domain::delivery_issue_requires_verified_email(
-                                    &challenge.purpose,
-                                ))
+                crate::domain::delivery_issue_owner_matches(
+                    &challenge,
+                    &user.realm_id,
+                    user.email.as_deref(),
+                    user.email_verified,
+                )
             }) {
                 return Ok(false);
             }

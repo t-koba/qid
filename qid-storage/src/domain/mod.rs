@@ -458,6 +458,21 @@ pub(crate) fn delivery_issue_requires_verified_email(purpose: &str) -> bool {
     purpose == "email_magic_link"
 }
 
+/// A delivery challenge must match the user's current realm and destination;
+/// email purposes also require the verification state appropriate to the flow.
+pub(crate) fn delivery_issue_owner_matches(
+    challenge: &qid_core::models::CiamVerificationChallengeRecord,
+    owner_realm_id: &str,
+    owner_email: Option<&str>,
+    owner_email_verified: bool,
+) -> bool {
+    owner_realm_id == challenge.realm_id.as_str()
+        && (delivery_is_sms(&challenge.purpose)
+            || owner_email == Some(challenge.address.as_str())
+                && owner_email_verified
+                    == delivery_issue_requires_verified_email(&challenge.purpose))
+}
+
 /// A delivered-secret attempt time must fit the stored signed timestamp.
 pub(crate) fn delivery_attempt_time(attempted_at: u64) -> Option<i64> {
     i64::try_from(attempted_at).ok()

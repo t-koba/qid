@@ -145,6 +145,7 @@ fn repository_url(options: &PgConnectOptions, app: &str, isolation: &str) -> Str
     url.to_string()
 }
 
+mod delivery;
 mod provisioning;
 mod push_quota;
 #[path = "scim/mod.rs"]

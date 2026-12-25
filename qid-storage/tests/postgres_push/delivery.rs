@@ -1,7 +1,7 @@
 use super::*;
 
 #[tokio::test]
-async fn postgres_delivery_challenge_uses_shared_owner_eligibility() {
+async fn postgres_delivery_challenge_contract() {
     let url = match std::env::var("QID_TEST_POSTGRES_URL") {
         Ok(url) => url,
         Err(std::env::VarError::NotPresent) => {
@@ -75,5 +75,6 @@ async fn postgres_delivery_challenge_uses_shared_owner_eligibility() {
             .is_none()
     );
 
+    delivery_challenge_expiry::contract(&repo, &suffix.to_string()).await;
     repo.delete_realm(&realm, &tenant).await.unwrap();
 }

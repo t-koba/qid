@@ -93,13 +93,24 @@ async fn delivered_link_needs_explicit_post_and_regenerates_a_browser_session_on
         "{cookie}; {}={}",
         f.state.plan.realms[0].browser_session.cookie_name, old.id
     );
-    let response = post(
-        &f.app,
-        "/api/v1/test/auth/email-magic-link/verify",
-        Some(&with_old),
-        credential.clone(),
-    )
-    .await;
+    // The real browser POST from the issuer's page carries same-origin
+    // provenance alongside the ambient session cookie.
+    let response = f
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/test/auth/email-magic-link/verify")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::HOST, "id.example.com")
+                .header(header::ORIGIN, "https://id.example.com")
+                .header(header::COOKIE, &with_old)
+                .body(Body::from(credential.clone().to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let session_cookie = response.headers()[header::SET_COOKIE].to_str().unwrap();
     assert!(session_cookie.starts_with("__Host-qid=sid_") && !session_cookie.contains(&old.id));

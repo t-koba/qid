@@ -33,13 +33,22 @@ fn fixture(realm: &str) -> Value {
     }
     let mut fixture: Value =
         serde_json::from_str(include_str!("../../../tests/fixtures/realm_store.json")).unwrap();
-    for records in fixture.as_object_mut().unwrap().values_mut() {
+    for (field, records) in fixture.as_object_mut().unwrap() {
         if let Value::Object(entries) = records {
             *entries = std::mem::take(entries)
                 .into_iter()
                 .map(|(key, mut value)| {
                     replace_values(&mut value, realm);
-                    (key.replace("realm", realm), value)
+                    let key = match field.as_str() {
+                        "ciam_profiles" => {
+                            scoped_record_key(realm, value["user_id"].as_str().unwrap())
+                        }
+                        "audit_retention_configs" => {
+                            crate::domain::audit_retention_stream_id(Some(realm))
+                        }
+                        _ => key.replace("realm", realm),
+                    };
+                    (key, value)
                 })
                 .collect();
         } else {
@@ -70,30 +79,6 @@ fn seeded_store(deleted: bool) -> Store {
     merge(&mut value, fixture("realm-peer"), false);
     merge(&mut value, fixture("realm"), deleted);
     let mut store: Store = serde_json::from_value(value).unwrap();
-    rekey_records(
-        &mut store.ciam_profiles,
-        |p| scoped_record_key(&p.realm_id, &p.user_id),
-        "CIAM progressive profile owners",
-    )
-    .unwrap();
-    rekey_records(
-        &mut store.audit_retention_configs,
-        |c| crate::domain::audit_retention_stream_id(c.realm_id.as_deref()),
-        "audit retention streams",
-    )
-    .unwrap();
-    rekey_records(
-        &mut store.iga_entitlements,
-        |e| scoped_record_key(&e.tenant_id, &e.id),
-        "IGA entitlement owners",
-    )
-    .unwrap();
-    rekey_records(
-        &mut store.iga_access_packages,
-        |p| scoped_record_key(&p.tenant_id, &p.id),
-        "IGA access package owners",
-    )
-    .unwrap();
     // Non-user tokens outside the deleted realm have no user ownership link.
     for subject in ["service", "workload"] {
         let mut token = store.access_tokens["realm-peer-record"].clone();

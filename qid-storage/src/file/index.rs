@@ -3,7 +3,7 @@ use super::*;
 /// Validate loaded records and rebuild derived indexes without persisting.
 ///
 /// Runtime opens reject stores that require key or DCR normalization.
-pub(in crate::file) fn index_loaded_store(store: &mut Store) -> QidResult<bool> {
+pub(in crate::file) fn index_loaded_store(store: &mut Store) -> QidResult<()> {
     store.dcr_rebuild_index();
     store.index_selectors()?;
     store.oidc_logout_delivery_due.clear();
@@ -124,46 +124,42 @@ pub(in crate::file) fn index_loaded_store(store: &mut Store) -> QidResult<bool> 
             .admin_elevation_expiries
             .insert((row.elevation_expires_at, id.clone()));
     }
-    // Duplicate profile IDs across distinct owners are corruption: SQL
-    // primary keys cannot represent that state, and puts already refuse
-    // new foreign bindings.
-    {
-        let mut profile_owners: std::collections::HashMap<&str, (&str, &str)> =
-            std::collections::HashMap::new();
-        for profile in store.ciam_profiles.values() {
-            match profile_owners.get(profile.id.as_str()) {
-                Some(owner) if *owner != (profile.realm_id.as_str(), profile.user_id.as_str()) => {
-                    return Err(QidError::Internal {
-                        message: "duplicate CIAM progressive profile id".into(),
-                    });
-                }
-                Some(_) => {}
-                None => {
-                    profile_owners
-                        .insert(profile.id.as_str(), (&profile.realm_id, &profile.user_id));
-                }
-            }
+    // Strict JSON parsing guarantees unique keys. Requiring the canonical
+    // key for every record therefore also guarantees unique owner bindings.
+    let mut profile_ids = HashSet::new();
+    for (key, profile) in &store.ciam_profiles {
+        validate_key(key, scoped_record_key(&profile.realm_id, &profile.user_id))?;
+        if !profile_ids.insert(&profile.id) {
+            return Err(QidError::Internal {
+                message: "duplicate CIAM progressive profile id".into(),
+            });
         }
     }
-    let mut rekeyed = rekey_records(
-        &mut store.ciam_profiles,
-        |p| scoped_record_key(&p.realm_id, &p.user_id),
-        "CIAM progressive profile owners",
-    )?;
-    rekeyed |= rekey_records(
-        &mut store.audit_retention_configs,
-        |c| crate::domain::audit_retention_stream_id(c.realm_id.as_deref()),
-        "audit retention streams",
-    )?;
-    rekeyed |= rekey_records(
-        &mut store.iga_entitlements,
-        |e| scoped_record_key(&e.tenant_id, &e.id),
-        "IGA entitlement owners",
-    )?;
-    rekeyed |= rekey_records(
-        &mut store.iga_access_packages,
-        |p| scoped_record_key(&p.tenant_id, &p.id),
-        "IGA access package owners",
-    )?;
-    Ok(rekeyed)
+    for (key, config) in &store.audit_retention_configs {
+        validate_key(
+            key,
+            crate::domain::audit_retention_stream_id(config.realm_id.as_deref()),
+        )?;
+    }
+    for (key, entitlement) in &store.iga_entitlements {
+        validate_key(
+            key,
+            scoped_record_key(&entitlement.tenant_id, &entitlement.id),
+        )?;
+    }
+    for (key, package) in &store.iga_access_packages {
+        validate_key(key, scoped_record_key(&package.tenant_id, &package.id))?;
+    }
+    Ok(())
+}
+
+fn validate_key(actual: &str, expected: String) -> QidResult<()> {
+    if actual != expected {
+        return Err(QidError::Config {
+            message:
+                "file store contains unnormalized keys; only the current store format is supported"
+                    .into(),
+        });
+    }
+    Ok(())
 }

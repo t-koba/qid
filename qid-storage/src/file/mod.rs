@@ -240,8 +240,6 @@ struct Store {
     audit_retention_configs: HashMap<String, AuditRetentionConfig>,
 }
 
-// Rebuild from record bindings, not legacy keys; reject ambiguous owners before saving.
-
 /// File-backed repository implementation.
 ///
 /// Persists all data as a single JSON file. Suitable for development
@@ -679,6 +677,6 @@ mod store_format;
 use index::index_loaded_store;
 use process_lock::{ProcessLock, acquire_process_lock};
 use store_format::encode_store_document;
+use store_format::parse_current_store;
 #[cfg(test)]
 use store_format::{current_store_document, decode_current_store_bytes};
-use store_format::{parse_current_store, rekey_records};

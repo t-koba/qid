@@ -1,25 +1,5 @@
 use super::*;
 
-pub(super) fn rekey_records<T: Clone>(
-    records: &mut HashMap<String, T>,
-    key: impl Fn(&T) -> String,
-    bindings: &str,
-) -> QidResult<bool> {
-    let mut rekeyed = HashMap::with_capacity(records.len());
-    let mut changed = false;
-    for (old_key, record) in records.iter() {
-        let new_key = key(record);
-        changed |= *old_key != new_key;
-        if rekeyed.insert(new_key, record.clone()).is_some() {
-            return Err(QidError::Internal {
-                message: format!("file store contains duplicate {bindings}"),
-            });
-        }
-    }
-    *records = rekeyed;
-    Ok(changed)
-}
-
 const STORE_FORMAT_VERSION: u32 = 1;
 
 fn parse_store_json(content: &str) -> QidResult<serde_json::Value> {
@@ -114,13 +94,7 @@ fn deserialize_current_store(store_value: &serde_json::Value) -> QidResult<Store
 pub(super) fn parse_current_store(content: &str) -> QidResult<Store> {
     let store_value = parse_current_store_value(content)?;
     let mut store = deserialize_current_store(&store_value)?;
-    if index_loaded_store(&mut store)? {
-        return Err(QidError::Config {
-            message:
-                "file store contains unnormalized keys; only the current store format is supported"
-                    .into(),
-        });
-    }
+    index_loaded_store(&mut store)?;
     let canonical = serde_json::to_value(&store).map_err(|e| QidError::Internal {
         message: format!("failed to serialize store: {e}"),
     })?;

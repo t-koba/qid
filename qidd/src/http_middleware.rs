@@ -61,6 +61,10 @@ pub(crate) fn with_http_middleware(
             qid_http::CsrfConfig::new(
                 config.server.paths.clone(),
                 public_url_scheme(&config.server.public_base_url),
+                config
+                    .realms
+                    .iter()
+                    .map(|realm| realm.sessions.browser.cookie_name.clone()),
             ),
             qid_http::csrf_protection_layer,
         ))

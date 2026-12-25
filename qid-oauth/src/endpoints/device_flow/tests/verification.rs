@@ -117,7 +117,15 @@ async fn verification_payload_approves_authenticated_session_then_redeems_device
     );
     let app = super::super::super::routes(&state.paths, state.config.server.max_dcr_request_bytes)
         .layer(middleware::from_fn_with_state(
-            qid_http::CsrfConfig::new(state.paths.clone(), "https"),
+            qid_http::CsrfConfig::new(
+                state.paths.clone(),
+                "https",
+                state
+                    .config
+                    .realms
+                    .iter()
+                    .map(|realm| realm.sessions.browser.cookie_name.clone()),
+            ),
             qid_http::csrf_protection_layer,
         ))
         .with_state(state.clone());

@@ -97,7 +97,7 @@ async fn csrf_layer_ignores_absolute_request_uri_scheme() {
     let app = Router::new()
         .route("/admin/api/v1/test/clients", post(|| async { "ok" }))
         .layer(axum::middleware::from_fn_with_state(
-            CsrfConfig::new(ServerPaths::default(), "https"),
+            CsrfConfig::new(ServerPaths::default(), "https", ["__Host-qid"]),
             csrf_protection_layer,
         ));
     let req = Request::builder()
@@ -114,7 +114,7 @@ async fn csrf_layer_ignores_absolute_request_uri_scheme() {
     let app = Router::new()
         .route("/admin/api/v1/test/clients", post(|| async { "ok" }))
         .layer(axum::middleware::from_fn_with_state(
-            CsrfConfig::new(ServerPaths::default(), "http"),
+            CsrfConfig::new(ServerPaths::default(), "http", ["__Host-qid"]),
             csrf_protection_layer,
         ));
     let req = Request::builder()

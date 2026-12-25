@@ -5,7 +5,7 @@
 use axum::extract::{Request, State};
 use axum::http::{
     HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri,
-    header::{CONTENT_SECURITY_POLICY, HOST, ORIGIN, REFERER, STRICT_TRANSPORT_SECURITY},
+    header::{CONTENT_SECURITY_POLICY, COOKIE, HOST, ORIGIN, REFERER, STRICT_TRANSPORT_SECURITY},
     uri::Authority,
 };
 use axum::middleware::Next;
@@ -18,6 +18,7 @@ use url::{Origin, Url};
 
 use crate::security_headers::apply_security_headers;
 use crate::sole_header_value;
+use std::{collections::HashSet, sync::Arc};
 
 mod http_message_signatures;
 
@@ -170,19 +171,31 @@ fn matches_path_template(template: &str, path: &str) -> bool {
     }
 }
 
-/// State for same-origin CSRF protection: configured paths and the
-/// authoritative scheme from the deployment's `server.public_base_url`.
+/// State for same-origin CSRF protection: configured paths, the authoritative
+/// scheme, and browser-session cookie names. Unsafe requests carrying one of
+/// these cookies require at least one browser provenance header; requests
+/// without them may omit browser metadata.
 #[derive(Clone, Debug)]
 pub struct CsrfConfig {
     paths: ServerPaths,
     public_scheme: String,
+    session_cookie_names: Arc<HashSet<String>>,
 }
 
 impl CsrfConfig {
-    pub fn new(paths: ServerPaths, public_scheme: &str) -> Self {
+    /// `session_cookie_names` are ambient browser-session cookie names from
+    /// the deployment's realm configuration.
+    pub fn new<I, S>(paths: ServerPaths, public_scheme: &str, session_cookie_names: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
         Self {
             paths,
             public_scheme: public_scheme.to_string(),
+            session_cookie_names: Arc::new(
+                session_cookie_names.into_iter().map(Into::into).collect(),
+            ),
         }
     }
 }
@@ -190,7 +203,8 @@ impl CsrfConfig {
 /// CSRF protection that exempts non-cookie OAuth routes.
 ///
 /// Wire with `axum::middleware::from_fn_with_state(CsrfConfig::new(..), ..)`
-/// so configured `server.paths` and the public scheme are honoured. Approval
+/// so configured `server.paths`, public scheme, and realm session-cookie
+/// names are honoured. Approval
 /// sub-paths (`.../approve`) remain protected because matching is exact,
 /// except for the templated dynamic client registration management route.
 ///
@@ -202,14 +216,18 @@ pub async fn csrf_protection_layer(
     req: Request,
     next: Next,
 ) -> Response {
-    if is_state_changing_method(req.method())
-        && !is_csrf_exempt_path(req.uri().path(), &config.paths)
-        && is_cross_site_request(req.headers(), req.uri(), config.public_scheme.as_str())
-    {
+    let protected_mutation = is_state_changing_method(req.method())
+        && !is_csrf_exempt_path(req.uri().path(), &config.paths);
+    let cross_site = protected_mutation
+        && is_cross_site_request(req.headers(), req.uri(), config.public_scheme.as_str());
+    let session_cookie_without_provenance = protected_mutation
+        && has_session_cookie(req.headers(), &config.session_cookie_names)
+        && !has_browser_provenance(req.headers());
+    if cross_site || session_cookie_without_provenance {
         warn!(
             method = %req.method(),
             path = %req.uri().path(),
-            "CSRF check rejected cross-site request"
+            "CSRF check rejected cross-site or unproven session request"
         );
         return (StatusCode::FORBIDDEN, "CSRF check failed").into_response();
     }
@@ -221,6 +239,31 @@ fn is_state_changing_method(method: &Method) -> bool {
         *method,
         Method::POST | Method::PUT | Method::DELETE | Method::PATCH
     )
+}
+
+fn has_browser_provenance(headers: &HeaderMap) -> bool {
+    headers.contains_key(&ORIGIN)
+        || headers.contains_key(&REFERER)
+        || headers.contains_key("sec-fetch-site")
+}
+
+/// Detect a configured ambient browser-session cookie without parsing values.
+/// When names are configured, invalid Cookie bytes fail closed because their
+/// contents cannot be ruled out.
+fn has_session_cookie(headers: &HeaderMap, cookie_names: &HashSet<String>) -> bool {
+    if cookie_names.is_empty() {
+        return false;
+    }
+    headers.get_all(&COOKIE).iter().any(|header| {
+        let Ok(value) = header.to_str() else {
+            return true;
+        };
+        value.split(';').any(|cookie| {
+            cookie.trim().split_once('=').is_some_and(|(name, _)| {
+                cookie_names.iter().any(|expected| name.trim() == expected)
+            })
+        })
+    })
 }
 
 fn is_cross_site_request(headers: &HeaderMap, uri: &Uri, public_scheme: &str) -> bool {

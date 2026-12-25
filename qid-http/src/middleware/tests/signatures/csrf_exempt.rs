@@ -140,7 +140,7 @@ async fn composed_router_allows_spa_token_but_protects_session() {
         .route(&token_path, post(|| async { "token-ok" }))
         .route(&session_template, post(|| async { "session-ok" }))
         .layer(axum::middleware::from_fn_with_state(
-            CsrfConfig::new(paths.clone(), "https"),
+            CsrfConfig::new(paths.clone(), "https", ["__Host-qid"]),
             csrf_protection_layer,
         ))
         .layer(axum::middleware::from_fn(csp_headers_layer))

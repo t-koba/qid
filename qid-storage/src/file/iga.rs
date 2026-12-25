@@ -475,27 +475,21 @@ impl FileRepository {
             .get(&first.request_id)
             .filter(|request| request.tenant_id == first.tenant_id)
             .ok_or_else(crate::iga_grants::access_request_not_found)?;
-        let incumbents: Vec<_> = store
+        let same_request = |grant: &IgaAccessGrantRecord| {
+            grant.tenant_id == first.tenant_id && grant.request_id == first.request_id
+        };
+        let incumbents = store
             .iga_access_grants
             .values()
-            .filter(|grant| {
-                grant.tenant_id == first.tenant_id && grant.request_id == first.request_id
-            })
-            .cloned()
-            .collect();
-        let missing = crate::iga_grants::missing_grants(candidates, request, &incumbents)?;
-        for candidate in candidates {
-            if let Some(incumbent) = store.iga_access_grants.get(&candidate.id)
-                && (incumbent.tenant_id != candidate.tenant_id
-                    || incumbent.request_id != candidate.request_id
-                    || incumbent.subject != candidate.subject
-                    || incumbent.entitlement != candidate.entitlement)
-            {
-                return Err(QidError::BadRequest {
-                    message: crate::domain::conflict::iga_grant_other_binding(),
-                });
-            }
-        }
+            .filter(|grant| same_request(grant));
+        let foreign_id = candidates.iter().any(|candidate| {
+            store
+                .iga_access_grants
+                .get(&candidate.id)
+                .is_some_and(|grant| !same_request(grant))
+        });
+        let missing =
+            crate::iga_grants::missing_grants(candidates, request, incumbents, foreign_id)?;
         if missing.is_empty() {
             return Ok(missing);
         }

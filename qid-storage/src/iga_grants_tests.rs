@@ -124,7 +124,13 @@ pub(crate) async fn rejects_invalid_sets(repo: &impl IgaRepository) {
         match kind {
             "subject" => incumbent.subject = "other".into(),
             "entitlement" => incumbent.entitlement = "unexpected".into(),
-            "id-alias" => incumbent.request_id = "another-request".into(),
+            "id-alias" => {
+                // This entitlement is already present: no INSERT would catch the alias.
+                let mut existing = incumbent.clone();
+                existing.id = "original-grant".into();
+                repo.store_iga_access_grant(&existing).await.unwrap();
+                incumbent.request_id = "another-request".into();
+            }
             "duplicate" => {
                 let mut duplicate = incumbent.clone();
                 duplicate.id = "historical-duplicate".into();

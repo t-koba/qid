@@ -2,16 +2,8 @@ use super::*;
 use crate::sql::row::StoredStrings;
 
 pub(super) fn scim_id_batch_statement(table: &'static str, id_count: usize) -> String {
-    let mut statement = format!("SELECT * FROM {table} WHERE realm_id = $1 AND id IN (");
-    for index in 0..id_count {
-        if index > 0 {
-            statement.push_str(", ");
-        }
-        statement.push('$');
-        statement.push_str(&(index + 2).to_string());
-    }
-    statement.push(')');
-    statement
+    let slots = bind_slots(2, id_count);
+    format!("SELECT * FROM {table} WHERE realm_id = $1 AND id IN ({slots})")
 }
 
 pub(super) fn decode_resource(row: sqlx::any::AnyRow, rank: u8) -> sqlx::Result<ScimResource> {
@@ -39,7 +31,7 @@ pub(super) async fn scim_resources_for_keys(
             .map(|(index, (id, _))| (id.as_str(), index))
             .collect();
         let ids: Vec<_> = positions.keys().copied().collect();
-        for batch in ids.chunks(SCIM_RESOURCE_ID_BATCH_SIZE) {
+        for batch in ids.chunks(ID_BATCH_SIZE) {
             let mut query =
                 sqlx::query(AssertSqlSafe(scim_id_batch_statement(table, batch.len()))).bind(realm);
             for &id in batch {

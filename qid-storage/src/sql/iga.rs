@@ -262,29 +262,23 @@ impl IgaRepository for SqlRepository {
             .await
             .map_err(storage_to_qid_error)?;
             let incumbents: Vec<_> = rows.into_iter().map(IgaAccessGrantRow::into_checked).collect::<QidResult<_>>()?;
-            let missing = crate::iga_grants::missing_grants(candidates, &request.into(), &incumbents)?;
-            // Even ignored replay IDs must not alias a different binding.
-            for candidate in candidates {
-                let row: Option<IgaAccessGrantRow> = sqlx::query_as(
-                    "SELECT * FROM iga_access_grants WHERE id = $1",
-                )
-                .bind(&candidate.id)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(storage_to_qid_error)?;
-                if let Some(row) = row {
-                    let incumbent: IgaAccessGrantRecord = row.into();
-                    if incumbent.tenant_id != candidate.tenant_id
-                        || incumbent.request_id != candidate.request_id
-                        || incumbent.subject != candidate.subject
-                        || incumbent.entitlement != candidate.entitlement
-                    {
-                        return Err(QidError::BadRequest {
-                            message: crate::domain::conflict::iga_grant_other_binding(),
-                        });
-                    }
+            // Request rows already cover local IDs. One foreign match suffices
+            // to reject the entire set. Only numeric placeholders vary.
+            let mut foreign_id = false;
+            for batch in candidates.chunks(ID_BATCH_SIZE) {
+                let slots = bind_slots(3, batch.len());
+                let mut query = sqlx::query_scalar::<_, String>(AssertSqlSafe(format!(
+                    "SELECT id FROM iga_access_grants WHERE NOT (tenant_id = $1 AND request_id = $2) AND id IN ({slots}) LIMIT 1"
+                ))).bind(&first.tenant_id).bind(&first.request_id);
+                for candidate in batch {
+                    query = query.bind(&candidate.id);
+                }
+                if query.fetch_optional(&mut *tx).await.map_err(storage_to_qid_error)?.is_some() {
+                    foreign_id = true;
+                    break;
                 }
             }
+            let missing = crate::iga_grants::missing_grants(candidates, &request.into(), &incumbents, foreign_id)?;
             for grant in &missing {
                 sqlx::query(
                     "INSERT INTO iga_access_grants (id, tenant_id, request_id, subject, entitlement, granted_at_epoch_seconds, expires_at_epoch_seconds, approval_ids_json, revoked) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",

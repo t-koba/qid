@@ -231,10 +231,6 @@ pub(crate) fn delegated_admin_foreign_or_revoked() -> String {
     "delegated tenant admin ID is foreign or revoked".to_string()
 }
 
-pub(crate) fn iga_grant_other_binding() -> String {
-    "IGA grant ID belongs to another binding".to_string()
-}
-
 pub(crate) fn spiffe_identity_registered() -> String {
     "SPIFFE identity already registered in this realm".to_string()
 }

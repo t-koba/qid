@@ -20,6 +20,16 @@ use crate::{
     VcRepository, WorkloadRepository,
 };
 
+// Leave room for scope parameters below SQLite's common 999-bind limit.
+const ID_BATCH_SIZE: usize = 500;
+
+fn bind_slots(first: usize, count: usize) -> String {
+    (first..first + count)
+        .map(|n| format!("${n}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 // SQLite serializes writers. PostgreSQL needs a row lock through the
 // INSERT: deletion takes FOR UPDATE before sweeping grants, so it either
 // sees the committed insert or the insert sees a missing registration.

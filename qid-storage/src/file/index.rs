@@ -126,6 +126,9 @@ pub(in crate::file) fn index_loaded_store(store: &mut Store) -> QidResult<()> {
     }
     // Strict JSON parsing guarantees unique keys. Requiring the canonical
     // key for every record therefore also guarantees unique owner bindings.
+    for (key, grant) in &store.iga_access_grants {
+        validate_key(key, &grant.id)?;
+    }
     let mut profile_ids = HashSet::new();
     for (key, profile) in &store.ciam_profiles {
         validate_key(key, scoped_record_key(&profile.realm_id, &profile.user_id))?;
@@ -153,8 +156,8 @@ pub(in crate::file) fn index_loaded_store(store: &mut Store) -> QidResult<()> {
     Ok(())
 }
 
-fn validate_key(actual: &str, expected: String) -> QidResult<()> {
-    if actual != expected {
+fn validate_key(actual: &str, expected: impl AsRef<str>) -> QidResult<()> {
+    if actual != expected.as_ref() {
         return Err(QidError::Config {
             message:
                 "file store contains unnormalized keys; only the current store format is supported"

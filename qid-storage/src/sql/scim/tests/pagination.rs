@@ -8,7 +8,7 @@ async fn scim_root_page_preserves_descending_order_across_id_batches() {
     use qid_core::tenant::RealmId;
 
     let repo = sqlite_repo().await;
-    let count = super::super::SCIM_RESOURCE_ID_BATCH_SIZE + 1;
+    let count = super::super::ID_BATCH_SIZE + 1;
     sqlx::query("INSERT INTO realms (id, tenant_id, issuer) VALUES ('realm', 'tenant', 'https://example.com')")
         .execute(&repo.pool).await.unwrap();
     sqlx::query(

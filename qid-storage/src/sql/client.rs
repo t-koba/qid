@@ -282,8 +282,7 @@ impl ClientRepository for SqlRepository {
         // One read answers the client id in every named realm. The index on
         // (client_id, realm_id) keeps it cheap, and the realms outside the
         // list are never read.
-        let slots = (2..realm_ids.len() + 2).map(|n| format!("${n}"));
-        let placeholders = slots.collect::<Vec<_>>().join(", ");
+        let placeholders = bind_slots(2, realm_ids.len());
         let sql = format!(
             "SELECT id, realm_id, client_id, client_type, token_endpoint_auth_method, client_secret_hash, mtls_certificate_thumbprints, jwks, redirect_uris, grant_types, client_name, client_uri, logo_uri, contacts, post_logout_redirect_uris, default_max_age, require_auth_time, sector_identifier_uri, subject_type, backchannel_logout_uri, frontchannel_logout_uri, backchannel_client_notification_endpoint, require_pushed_authorization_requests FROM clients WHERE client_id = $1 AND realm_id IN ({placeholders})"
         );

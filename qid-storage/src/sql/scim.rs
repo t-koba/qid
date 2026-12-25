@@ -17,10 +17,6 @@ mod query;
 use query::{ComplexValueIndex, CustomProjection, FilterArguments, scim_filter};
 
 const SCIM_BACKFILL_BATCH_SIZE: usize = 128;
-// Keep each ID lookup below SQLite's common 999-bind limit and fetch the
-// request page in a handful of batched queries rather than one query per row.
-const SCIM_RESOURCE_ID_BATCH_SIZE: usize = 500;
-
 // Test-only rendezvous proving the cross-resource page reads from a single
 // snapshot: the scoped query signals after its COUNT(s) and waits before
 // materializing the page, so a concurrent commit cannot leak into it.

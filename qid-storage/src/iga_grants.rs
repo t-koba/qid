@@ -1,6 +1,6 @@
 //! Shared validation for atomic grant-set materialization. Persistence and its
 //! serialization boundary belong to each backend, not to this reconciliation.
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use qid_core::{
     error::{QidError, QidResult},
@@ -45,11 +45,12 @@ pub(crate) fn validate_candidates(
 
 /// Call only after validate_candidates, while holding the backend's boundary.
 /// Incumbents must include *all* grants for the tenant/request, not just active
-/// grants or grants for the expected subject. Never choose among duplicates.
-pub(crate) fn missing_grants(
+/// grants for the expected subject. Check foreign IDs even on complete replay.
+pub(crate) fn missing_grants<'a>(
     candidates: &[IgaAccessGrantRecord],
     request: &IgaAccessRequestRecord,
-    incumbents: &[IgaAccessGrantRecord],
+    incumbents: impl IntoIterator<Item = &'a IgaAccessGrantRecord>,
+    foreign_id: bool,
 ) -> QidResult<Vec<IgaAccessGrantRecord>> {
     let first = &candidates[0];
     if request.status != "approved"
@@ -76,6 +77,7 @@ pub(crate) fn missing_grants(
             "IGA grant candidates must cover the complete request snapshot",
         ));
     }
+    let by_id: BTreeMap<_, _> = candidates.iter().map(|g| (&g.id, &g.entitlement)).collect();
     let mut present = BTreeSet::new();
     for incumbent in incumbents {
         incumbent.validate()?;
@@ -84,14 +86,17 @@ pub(crate) fn missing_grants(
             || incumbent.subject != first.subject
             || !bindings.contains(&incumbent.entitlement)
             || !present.insert(&incumbent.entitlement)
-            || candidates.iter().any(|candidate| {
-                candidate.id == incumbent.id && candidate.entitlement != incumbent.entitlement
-            })
+            || by_id
+                .get(&incumbent.id)
+                .is_some_and(|expected| *expected != &incumbent.entitlement)
         {
             return Err(invalid(
                 "IGA access request has inconsistent incumbent grant bindings",
             ));
         }
+    }
+    if foreign_id {
+        return Err(invalid("IGA grant ID belongs to another binding"));
     }
     Ok(candidates
         .iter()

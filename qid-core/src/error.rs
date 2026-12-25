@@ -88,6 +88,8 @@ pub enum QidError {
     NotFound { resource: String },
     #[error("unauthorized: {message}")]
     Unauthorized { message: String },
+    #[error("access denied: {message}")]
+    AccessDenied { message: String },
     #[error("bad request: {message}")]
     BadRequest { message: String },
     #[error("internal error: {message}")]
@@ -125,7 +127,9 @@ impl QidError {
             QidError::Unauthorized { message } if message == "authorization_pending" => {
                 ErrorCode::AuthorizationPending
             }
-            QidError::Unauthorized { .. } => ErrorCode::AccessDenied,
+            QidError::Unauthorized { .. } | QidError::AccessDenied { .. } => {
+                ErrorCode::AccessDenied
+            }
             QidError::BadRequest { .. } => ErrorCode::InvalidRequest,
             QidError::Internal { .. } | QidError::PublicInternal { .. } => ErrorCode::ServerError,
             QidError::TooManyRequests { .. } => ErrorCode::TooManyRequests,
@@ -145,7 +149,7 @@ impl QidError {
             QidError::Crypto { .. } => 400,
             QidError::Storage { .. } | QidError::PublicStorage { .. } => 503,
             QidError::NotFound { .. } => 404,
-            QidError::Unauthorized { .. } => 401,
+            QidError::Unauthorized { .. } | QidError::AccessDenied { .. } => 401,
             QidError::BadRequest { .. } => 400,
             QidError::Internal { .. } | QidError::PublicInternal { .. } => 500,
             QidError::TooManyRequests { .. } => 429,

@@ -102,10 +102,12 @@ Registration and management request bodies are capped by `server.max_dcr_request
 | `POST` | configurable `dynamic_client_registration`, default `/oauth2/register` | Dynamic client registration. A client id the realm already holds is refused, and so is a client id another realm the deployment serves holds, because such an id names no single client. |
 | `GET, PUT, DELETE` | configurable `dynamic_client_registration_management`, default `/oauth2/register/:client_id` | DCR management. RATs expire `server.dcr_registration_access_token_ttl_seconds` (default 3600 seconds, one hour) after issue; a successful GET/PUT can return a fresh RAT, which clients should retain. An expired public client cannot reuse or delete its registration until it is removed by other means, and re-registering creates a separate registration with a fresh client id rather than reclaiming the old one. |
 | `POST` | configurable `device_authorization`, default `/oauth2/device_authorization` | Device authorization. |
-| `POST` | `<device_authorization>/approve` | Device flow approval. |
-| `GET` | configurable `device_verification`, default `/oauth2/device` | Device verification interaction page. |
+| `POST` | `<device_authorization>/approve` | Authenticated device-flow approval. |
+| `POST` | `<device_authorization>/deny` | Authenticated device-flow denial. |
+| `GET` | configurable `device_verification`, default `/oauth2/device` | Device verification interaction page with approve and deny actions. |
 | `POST` | configurable `backchannel_authentication`, default `/oauth2/backchannel-authentication` | CIBA back-channel authentication. |
-| `GET, POST` | `<backchannel_authentication>/approve` | CIBA approval context (`GET ?auth_req_id=...`, browser session only) and approval (`POST`). |
+| `GET, POST` | `<backchannel_authentication>/approve` | CIBA decision context (`GET ?auth_req_id=...`, matching browser session only) and approval (`POST`). |
+| `POST` | `<backchannel_authentication>/deny` | Authenticated CIBA denial. |
 | `POST` | `/oauth2/challenge` | OAuth challenge helper (see below). |
 | `POST` | configurable `par`, default `/oauth2/par` | Pushed Authorization Request, installed when PAR is enabled. |
 
@@ -2338,10 +2340,23 @@ required and the requested scopes must fit its configured ceiling. Initiation
 validates that authorization context without pretending to possess a sender
 proof. CIBA initiation accepts `client_secret_post` clients and verifies the secret
 immediately. The durable grant records the exact resource, resolved API audience
-and scopes before approval; approval only binds the subject and approval time. The
-device verification page displays that stored resource alongside the scopes. The CIBA approval path serves the same stored `client_id`, `scopes`, `resource`, and resolved `audience` read-only at `GET <backchannel_authentication>/approve?auth_req_id=...` before approval: it requires the same live browser session whose user and realm match the grant's bound user/realm, rejects missing, expired, or consumed grants without revealing the context to another user, and never approves or consumes the grant. It also returns the optional `binding_message` stored from CIBA initiation when one was supplied, so the approving user can compare the client's anti-phishing message with the request; the field is omitted when no message was stored.
+and scopes before the user decides. The device verification page displays that
+stored resource alongside the scopes and offers both Approve and Deny. The CIBA
+decision context serves the same stored `client_id`, `scopes`, `resource`, and
+resolved `audience` read-only at `GET <backchannel_authentication>/approve?auth_req_id=...`:
+it requires the same live browser session whose user and realm match the grant's
+bound user/realm, rejects missing, expired, or consumed grants without revealing
+the context to another user, and never changes the grant. It also returns the
+optional `binding_message` stored from CIBA initiation when one was supplied, so
+the user can compare the client's anti-phishing message with the request; the
+field is omitted when no message was stored. The device decision POSTs accept
+`{"user_code":"..."}`; the CIBA decision POSTs accept
+`{"auth_req_id":"...","user_id":"..."}`. Both require the matching live
+browser session in the grant's realm, and the CIBA `user_id` must match its bound
+login hint. Approval and denial are mutually exclusive terminal decisions, and
+subsequent attempts are refused.
 
-In CIBA Ping mode, initiation requires the registered `backchannel_client_notification_endpoint` and a `client_notification_token` form parameter. qid validates RFC 6750 bearer-token syntax and the 1024-character limit, stores the credential only with the pending grant, then sends it as `Authorization: Bearer ...` on the approval notification. The notification is asynchronous, uses the realm's `ciba_notification` destination policy, and never follows redirects. Poll mode does not require this parameter.
+In CIBA Ping mode, initiation requires the registered `backchannel_client_notification_endpoint` and a `client_notification_token` form parameter. qid validates RFC 6750 bearer-token syntax and the 1024-character limit, stores the credential only with the pending grant, then sends it as `Authorization: Bearer ...` when the user approves or denies. The notification is asynchronous, uses the realm's `ciba_notification` destination policy, and never follows redirects; after denial, token polling returns HTTP 400 with `error: access_denied`. Poll mode does not require this parameter. Device and CIBA token polls likewise return HTTP 400 with `error: access_denied` after an authenticated user denial.
 
 Token polling may omit `resource` and `audience` or repeat the stored target and
 resolved audience, but cannot replace them. An optional `scope` may only narrow

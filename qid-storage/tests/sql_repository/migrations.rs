@@ -418,6 +418,7 @@ async fn test_polling_grant_target_migration_defaults_existing_rows() {
          INSERT INTO ciam_consent_grants (id, realm_id, user_id, client_id, granted_claims_json, granted_at_epoch_seconds) VALUES ('consent', 'test', 'user', 'client', '[]', 1);",
         include_str!("../../migrations/20261215000003_registration_explicit_form.sql"),
         include_str!("../../migrations/20261225000001_ciba_notification_token.sql"),
+        include_str!("../../migrations/20261225000002_grant_denial.sql"),
     ] {
         sqlx::raw_sql(sql).execute(&pool).await.unwrap();
     }

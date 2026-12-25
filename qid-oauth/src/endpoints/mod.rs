@@ -92,10 +92,13 @@ pub fn signed_routes<R: Repository>(
 /// OAuth routes that must remain reachable without message signatures.
 pub fn unsigned_routes<R: Repository>(paths: &ServerPaths) -> Router<Arc<SharedState<R>>> {
     let device_approval_path = format!("{}/approve", paths.device_authorization);
+    let device_denial_path = format!("{}/deny", paths.device_authorization);
     let ciba_approval_path = format!("{}/approve", paths.backchannel_authentication);
+    let ciba_denial_path = format!("{}/deny", paths.backchannel_authentication);
     Router::new()
         .route(&paths.device_authorization, post(device_authorization))
         .route(&device_approval_path, post(device_authorization_approve))
+        .route(&device_denial_path, post(device_authorization_deny))
         .route(&paths.device_verification, get(device_verification_page))
         .route(
             &paths.backchannel_authentication,
@@ -105,6 +108,7 @@ pub fn unsigned_routes<R: Repository>(paths: &ServerPaths) -> Router<Arc<SharedS
             &ciba_approval_path,
             get(backchannel_authentication_context).post(backchannel_authentication_approve),
         )
+        .route(&ciba_denial_path, post(backchannel_authentication_deny))
         .route("/oauth2/challenge", post(challenge::<R>))
 }
 
@@ -309,7 +313,7 @@ pub use challenge::challenge;
 pub(crate) use ciba::ciba_grant;
 pub use ciba::{
     backchannel_authentication, backchannel_authentication_approve,
-    backchannel_authentication_context,
+    backchannel_authentication_context, backchannel_authentication_deny,
 };
 pub use dcr::{
     dynamic_client_registration, dynamic_client_registration_delete,
@@ -317,7 +321,8 @@ pub use dcr::{
 };
 pub(crate) use device_flow::device_code_grant;
 pub use device_flow::{
-    device_authorization, device_authorization_approve, device_verification_page,
+    device_authorization, device_authorization_approve, device_authorization_deny,
+    device_verification_page,
 };
 pub use introspect::{
     DecodedAccessToken, bearer_token_from_value, decode_access_token,

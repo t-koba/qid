@@ -201,6 +201,127 @@ async fn pending_grant_throttles_then_consumes_after_approval() {
     }
 }
 
+async fn denial_polling_flow(ciba: bool) {
+    let mut config = test_helpers::test_config();
+    config.realms[0].protocols.oauth.ciba.enabled = true;
+    if ciba {
+        config.realms[0].protocols.oauth.ciba.mode = qid_core::config::CibaMode::Poll;
+    } else {
+        enable_device_authorization(&mut config);
+    }
+    let (app, token_path, state) = setup_with_config(config).await;
+    let client_id = if ciba {
+        "ciba-client"
+    } else {
+        "device-denial-client"
+    };
+    let user_id = if ciba {
+        "ciba-denial-user"
+    } else {
+        "device-denial-user"
+    };
+    let email = if ciba {
+        "ciba-denial@example.com"
+    } else {
+        "device-denial@example.com"
+    };
+    if !ciba {
+        state
+            .repo
+            .create_client(&device_test_client("device-denial-client-id", client_id))
+            .await
+            .unwrap();
+        state
+            .repo
+            .create_client(&device_test_client(
+                "device-denial-other-client-id",
+                "device-denial-other-client",
+            ))
+            .await
+            .unwrap();
+    }
+    state
+        .repo
+        .create_user(&verified_user(user_id, email))
+        .await
+        .unwrap();
+
+    let initiation_path = if ciba {
+        &state.paths.backchannel_authentication
+    } else {
+        &state.paths.device_authorization
+    };
+    let initiation = if ciba {
+        format!(
+            "client_id={client_id}&client_secret=secret&login_hint={}&scope=openid",
+            urlencoding::encode(email)
+        )
+    } else {
+        format!("client_id={client_id}&scope=api")
+    };
+    let response = post_form(app.clone(), initiation_path, initiation).await;
+    assert_eq!(response.status(), StatusCode::OK, "ciba={ciba}");
+    let authorization = json_body(response).await;
+    let credential = authorization[if ciba { "auth_req_id" } else { "device_code" }]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let user_code = authorization["user_code"].as_str().map(ToOwned::to_owned);
+
+    let session = create_session(&state, user_id, (15, 1), &[]).await;
+    let cookie_name = &state.config.realms[0].sessions.browser.cookie_name;
+    let denial = if ciba {
+        serde_json::json!({ "auth_req_id": credential, "user_id": user_id })
+    } else {
+        serde_json::json!({ "user_code": user_code.unwrap() })
+    };
+    let response = deny(
+        app.clone(),
+        initiation_path,
+        cookie_name,
+        &session.id,
+        denial,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK, "ciba={ciba}");
+    assert_eq!(json_body(response).await["approved"], false);
+
+    if !ciba {
+        let mismatched = post_form(
+            app.clone(),
+            &token_path,
+            format!(
+                "grant_type=urn:ietf:params:oauth:grant-type:device_code&client_id=device-denial-other-client&device_code={credential}"
+            ),
+        )
+        .await;
+        assert_ne!(json_body(mismatched).await["error"], "access_denied");
+    }
+    let poll = if ciba {
+        format!(
+            "grant_type=urn:openid:params:grant-type:ciba&client_id={client_id}&client_secret=secret&auth_req_id={credential}"
+        )
+    } else {
+        format!(
+            "grant_type=urn:ietf:params:oauth:grant-type:device_code&client_id={client_id}&device_code={credential}"
+        )
+    };
+    let response = post_form(app, &token_path, poll).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST, "ciba={ciba}");
+    assert_eq!(
+        json_body(response).await["error"],
+        "access_denied",
+        "ciba={ciba}"
+    );
+}
+
+#[tokio::test]
+async fn denied_device_and_ciba_grants_return_access_denied() {
+    for ciba in [false, true] {
+        denial_polling_flow(ciba).await;
+    }
+}
+
 #[tokio::test]
 async fn expired_device_and_ciba_grants_return_expired_token() {
     let mut config = test_helpers::test_config();
@@ -230,6 +351,7 @@ async fn expired_device_and_ciba_grants_return_expired_token() {
             user_id: None,
             expires_at: now.saturating_sub(1),
             approved_at: None,
+            denied_at: None,
             consumed: false,
             last_poll_at: None,
             poll_interval_seconds: 5,
@@ -255,6 +377,7 @@ async fn expired_device_and_ciba_grants_return_expired_token() {
             user_id: None,
             expires_at: now.saturating_sub(1),
             approved_at: None,
+            denied_at: None,
             consumed: false,
             last_poll_at: None,
             poll_interval_seconds: 5,
@@ -288,13 +411,14 @@ async fn expired_device_and_ciba_grants_return_expired_token() {
 }
 
 #[tokio::test]
-async fn ciba_ping_delivers_only_to_the_authorized_endpoint_without_following_redirects() {
+async fn ciba_ping_notifies_decisions_only_at_the_authorized_endpoint_without_redirects() {
     for (authorized, redirect) in [(true, true), (true, false), (false, false)] {
-        check_ciba_ping_delivery(authorized, redirect).await;
+        check_ciba_ping_delivery(authorized, redirect, false).await;
     }
+    check_ciba_ping_delivery(true, false, true).await;
 }
 
-async fn check_ciba_ping_delivery(authorized: bool, redirect: bool) {
+async fn check_ciba_ping_delivery(authorized: bool, redirect: bool, denied: bool) {
     let target_requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let target_capture = target_requests.clone();
     let target_app = Router::new().fallback(move || async move {
@@ -359,7 +483,7 @@ async fn check_ciba_ping_delivery(authorized: bool, redirect: bool) {
             .allowed_origins
             .push(endpoint_origin);
     }
-    let (app, _, state) = setup_with_config(config).await;
+    let (app, token_path, state) = setup_with_config(config).await;
     let mut client = ciba_client("ciba-client");
     state.repo.update_client(&client).await.unwrap();
     state
@@ -419,8 +543,9 @@ async fn check_ciba_ping_delivery(authorized: bool, redirect: bool) {
     let request = Request::builder()
         .method(Method::POST)
         .uri(format!(
-            "{}/approve",
-            state.paths.backchannel_authentication
+            "{}/{}",
+            state.paths.backchannel_authentication,
+            if denied { "deny" } else { "approve" }
         ))
         .header("Content-Type", "application/json")
         .header(
@@ -435,8 +560,9 @@ async fn check_ciba_ping_delivery(authorized: bool, redirect: bool) {
                 .to_string(),
         ))
         .unwrap();
-    let response = app.oneshot(request).await.unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(json_body(response).await["approved"], !denied);
 
     let stored = state
         .repo
@@ -444,8 +570,21 @@ async fn check_ciba_ping_delivery(authorized: bool, redirect: bool) {
         .await
         .unwrap()
         .unwrap();
-    assert!(stored.approved_at.is_some());
+    assert_eq!(stored.approved_at.is_some(), !denied);
+    assert_eq!(stored.denied_at.is_some(), denied);
     assert_eq!(stored.client_notification_token, None);
+    if denied {
+        let response = post_form(
+            app.clone(),
+            &token_path,
+            format!(
+                "grant_type=urn:openid:params:grant-type:ciba&client_id=ciba-client&client_secret=secret&auth_req_id={auth_req_id}"
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(json_body(response).await["error"], "access_denied");
+    }
     if authorized {
         // Require the actual POST before checking the redirect target.
         for _ in 0..100 {

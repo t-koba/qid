@@ -91,6 +91,7 @@ async fn device_token_auth_time_is_the_approval_time_not_redemption_time() {
         user_id: Some("test-user".into()),
         expires_at: now + 600,
         approved_at: Some(approved_at),
+        denied_at: None,
         consumed: false,
         last_poll_at: None,
         poll_interval_seconds: 5,

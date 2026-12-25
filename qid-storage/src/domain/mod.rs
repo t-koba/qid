@@ -152,16 +152,17 @@ pub fn validate_authz_code_reuse(code: &AuthorizationCode) -> QidResult<()> {
     Ok(())
 }
 
-/// A backchannel grant may be approved only while it is pending and live:
-/// not yet approved, not consumed, and not expired at the approval instant
-/// (`approved_at` doubles as `now`). `user_id` is no part of the check: the
-/// grant records its subject at issuance, so `approved_at` alone marks the
-/// pending state.
-pub(crate) fn validate_backchannel_grant_approval(
+/// A backchannel grant may receive exactly one user decision while live.
+pub(crate) fn validate_backchannel_grant_decision(
     grant: &BackchannelAuthenticationGrant,
-    approved_at: u64,
+    decided_at: u64,
 ) -> QidResult<()> {
-    if grant.approved_at.is_some() || grant.consumed || grant.expires_at <= approved_at {
+    if grant.denied_at.is_some() {
+        return Err(QidError::Conflict {
+            message: conflict::backchannel_grant_already_denied(),
+        });
+    }
+    if grant.approved_at.is_some() || grant.consumed || grant.expires_at <= decided_at {
         return Err(QidError::Conflict {
             message: conflict::backchannel_grant_already_approved(),
         });
@@ -169,17 +170,20 @@ pub(crate) fn validate_backchannel_grant_approval(
     Ok(())
 }
 
-/// A device grant may be approved only while it is pending and live:
-/// no approver recorded yet, not consumed, and not expired at the approval
-/// instant (`approved_at` doubles as `now`).
-pub(crate) fn validate_device_grant_approval(
+/// A device grant may receive exactly one user decision while live.
+pub(crate) fn validate_device_grant_decision(
     grant: &DeviceAuthorizationGrant,
-    approved_at: u64,
+    decided_at: u64,
 ) -> QidResult<()> {
+    if grant.denied_at.is_some() {
+        return Err(QidError::Conflict {
+            message: conflict::device_grant_already_denied(),
+        });
+    }
     if grant.user_id.is_some()
         || grant.approved_at.is_some()
         || grant.consumed
-        || grant.expires_at <= approved_at
+        || grant.expires_at <= decided_at
     {
         return Err(QidError::Conflict {
             message: conflict::device_grant_already_approved(),

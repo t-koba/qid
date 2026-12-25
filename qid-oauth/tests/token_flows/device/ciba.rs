@@ -150,6 +150,7 @@ async fn ciba_approval_context_returns_bound_target_without_approving() {
             user_id: Some("context-user".to_string()),
             expires_at: util::now_seconds().saturating_sub(1),
             approved_at: None,
+            denied_at: None,
             consumed: false,
             last_poll_at: None,
             poll_interval_seconds: 5,

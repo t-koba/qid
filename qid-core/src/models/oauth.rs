@@ -298,6 +298,8 @@ pub struct DeviceAuthorizationGrant {
     pub user_id: Option<String>,
     pub expires_at: u64,
     pub approved_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub denied_at: Option<u64>,
     pub consumed: bool,
     #[serde(default)]
     pub last_poll_at: Option<u64>,
@@ -354,6 +356,8 @@ pub struct BackchannelAuthenticationGrant {
     pub user_id: Option<String>,
     pub expires_at: u64,
     pub approved_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub denied_at: Option<u64>,
     pub consumed: bool,
     #[serde(default)]
     pub last_poll_at: Option<u64>,

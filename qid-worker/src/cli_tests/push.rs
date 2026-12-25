@@ -124,6 +124,7 @@ async fn push_cleanup_command_is_bounded_and_independent_of_audit() {
                 user_id: None,
                 expires_at: 1,
                 approved_at: None,
+                denied_at: None,
                 consumed: false,
                 last_poll_at: None,
                 poll_interval_seconds: 5,

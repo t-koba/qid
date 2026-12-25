@@ -19,7 +19,7 @@ under `client_callback_destinations` (see [Configuration](configuration.md#clien
 Omission or an empty list denies every destination. DCR checks both callback fields
 on create and update, even for disabled features, and dispatch rechecks authorization
 for callback recipients immediately before POST. Destination denial sends no
-request, but local logout completion and recorded CIBA approval still succeed.
+request, but local logout completion and the recorded CIBA decision still succeed.
 OIDC logout notifies only client registrations with a token family bound to that
 browser session. Back-channel `sub` is the exact public or pairwise subject issued
 to that client; the browser-session identifier is never exposed as `sid`. Front-
@@ -36,8 +36,10 @@ followed, even to allowed origins; logout HTTP requests and CIBA requests retain
 their five- and ten-second timeouts. CIBA Ping requires a registered notification
 endpoint and an RFC 6750 bearer-token `client_notification_token` no longer than
 1024 characters. qid keeps that secret only on the pending grant, returns and
-clears it on the first successful approval, and removes expired grants through
-scheduled `push-cleanup`.
+clears it on the first successful approval or denial, and removes expired grants through
+scheduled `push-cleanup`. Successful device and CIBA decisions are audit-logged with
+the realm, client, subject, and outcome; user codes, CIBA request identifiers, and
+notification credentials are not logged.
 
 Use trusted HTTPS origins in normal deployments. Nothing infers trust from the
 issuer, redirect URIs, tokens, client authentication, localhost, another realm or
@@ -204,7 +206,7 @@ Failure behavior is intentionally split by security impact:
 - standard security headers
 - configured CORS
 
-CSRF checks reject cross-site state-changing requests with an `Origin`/`Referer`/`Sec-Fetch-Site` mismatch. Non-cookie OAuth routes authenticate with client credentials, bearer tokens, DPoP/mTLS proof, or PKCE rather than the session cookie and are exempt by exact configured `server.paths` match: token, introspection, revocation, PAR, device/CIBA initiation, dynamic client registration (including the concrete `/:client_id` instance), and `/oauth2/challenge`. Device/CIBA approval sub-paths (`.../approve`) and all session, authorize, logout, and admin operations stay fail-closed. A CORS `allowed_origins` entry does not imply CSRF exemption for session routes.
+CSRF checks reject cross-site state-changing requests with an `Origin`/`Referer`/`Sec-Fetch-Site` mismatch. Non-cookie OAuth routes authenticate with client credentials, bearer tokens, DPoP/mTLS proof, or PKCE rather than the session cookie and are exempt by exact configured `server.paths` match: token, introspection, revocation, PAR, device/CIBA initiation, dynamic client registration (including the concrete `/:client_id` instance), and `/oauth2/challenge`. Device/CIBA approval and denial sub-paths (`.../approve` and `.../deny`) and all session, authorize, logout, and admin operations stay fail-closed. A CORS `allowed_origins` entry does not imply CSRF exemption for session routes.
 The expected scheme always comes from the configured `server.public_base_url` (invalid or unsupported public URLs fall back to https at config resolution); neither `X-Forwarded-Proto` nor the request URI scheme overrides it. Operators must configure the external scheme (typically `https`) when qid runs behind TLS termination, so cookie-based CSRF checks compare against the scheme browsers use.
 The target authority comes from the literal `Host` header, falling back to the request URI authority on native HTTP/2; ingress must preserve the browser-supplied authority unchanged, and forwarded-host headers are not trusted. The configured public URL pins only the expected scheme, not the target host — qid derives the compared authority from each request — so ingress must reject, or never forward, `Host` authorities qid is not configured to serve. Allowlisting authorities at ingress is the operator's trust decision; an authority spoofed or rewritten before it reaches qid becomes the authority CSRF checks compare against.
 

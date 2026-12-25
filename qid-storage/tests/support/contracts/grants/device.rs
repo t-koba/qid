@@ -56,6 +56,7 @@ where
         user_id: None,
         expires_at: 3000,
         approved_at: None,
+        denied_at: None,
         consumed: false,
         last_poll_at: None,
         poll_interval_seconds: 5,
@@ -103,6 +104,7 @@ where
         user_id: None,
         expires_at: 4000,
         approved_at: None,
+        denied_at: None,
         consumed: false,
         last_poll_at: None,
         poll_interval_seconds: 5,
@@ -147,6 +149,7 @@ where
         user_id: None,
         expires_at: 4000,
         approved_at: None,
+        denied_at: None,
         consumed: false,
         last_poll_at: None,
         poll_interval_seconds: 5,
@@ -181,9 +184,9 @@ where
     assert_eq!(stored.last_poll_at, Some(1100));
 }
 
-/// A device authorization grant is approved once: a second approval from a
-/// different user conflicts and leaves the first approver and user code intact.
-pub async fn assert_device_authorization_grant_approval_is_one_time<R>(repo: &R)
+/// Device approval and denial are one-shot decisions: neither can replace the
+/// other, including when both race for a pending grant.
+pub async fn assert_device_authorization_grant_decision_is_one_time<R>(repo: &R)
 where
     R: ClientRepository + RealmRepository + UserRepository + TokenRepository,
 {
@@ -235,6 +238,7 @@ where
         user_id: None,
         expires_at: 3000,
         approved_at: None,
+        denied_at: None,
         consumed: false,
         last_poll_at: None,
         poll_interval_seconds: 5,
@@ -264,12 +268,52 @@ where
     assert_eq!(stored.user_code, grant.user_code);
     assert_eq!(stored.user_id.as_deref(), Some("device-approval-first"));
     assert_eq!(stored.approved_at, Some(1200));
+    assert_eq!(stored.denied_at, None);
     assert!(!stored.consumed);
 
-    // A second, still-pending grant is approved by two users at the same
-    // time. The barrier releases both futures before either reaches the
-    // repository, so an atomic one-time approval must still yield one winner
-    // and one conflict regardless of which future is polled first.
+    let denial_grant = DeviceAuthorizationGrant {
+        device_code_hash: "device-denial-contract-hash".into(),
+        user_code: "DEVICE-DENIAL-CONTRACT".into(),
+        ..grant.clone()
+    };
+    repo.store_device_authorization_grant(&denial_grant)
+        .await
+        .expect("store pending device denial grant");
+    repo.deny_device_authorization_grant(&denial_grant.user_code, "device-approval-first", 1500)
+        .await
+        .expect("first denial must succeed");
+    let denied = repo
+        .get_device_authorization_grant_by_user_code(&denial_grant.user_code)
+        .await
+        .expect("get denied device grant")
+        .expect("denied device grant missing");
+    assert_eq!(denied.user_id.as_deref(), Some("device-approval-first"));
+    assert_eq!(denied.approved_at, None);
+    assert_eq!(denied.denied_at, Some(1500));
+    for error in [
+        repo.approve_device_authorization_grant(
+            &denial_grant.user_code,
+            "device-approval-second",
+            1600,
+        )
+        .await
+        .expect_err("approval after denial must conflict"),
+        repo.deny_device_authorization_grant(
+            &denial_grant.user_code,
+            "device-approval-second",
+            1700,
+        )
+        .await
+        .expect_err("second denial must conflict"),
+    ] {
+        assert!(
+            matches!(error, QidError::Conflict { .. }),
+            "decision after denial returned {error:?}"
+        );
+    }
+
+    // Competing approval and denial of a pending grant must have exactly one
+    // winner, regardless of which future reaches the atomic repository write first.
     let concurrent_grant = DeviceAuthorizationGrant {
         client_registration_id: Some("device-approval-contract-client".into()),
         resource: Vec::new(),
@@ -282,6 +326,7 @@ where
         user_id: None,
         expires_at: 3000,
         approved_at: None,
+        denied_at: None,
         consumed: false,
         last_poll_at: None,
         poll_interval_seconds: 5,
@@ -305,7 +350,7 @@ where
         },
         async {
             second_barrier.wait().await;
-            repo.approve_device_authorization_grant(
+            repo.deny_device_authorization_grant(
                 &concurrent_grant.user_code,
                 "device-approval-second",
                 2300,
@@ -314,15 +359,17 @@ where
         },
     );
     let (winner, loser) = match (first, second) {
-        (Ok(()), Err(error)) => (("device-approval-first", 2200), error),
-        (Err(error), Ok(())) => (("device-approval-second", 2300), error),
+        (Ok(()), Err(error)) => (("device-approval-first", 2200, true), error),
+        (Err(error), Ok(())) => (("device-approval-second", 2300, false), error),
         (first, second) => {
-            panic!("expected exactly one overlapping approval to win: {first:?} vs {second:?}")
+            panic!(
+                "expected exactly one overlapping grant decision to win: {first:?} vs {second:?}"
+            )
         }
     };
     assert!(
         matches!(loser, QidError::Conflict { .. }),
-        "losing overlapping approval returned {loser:?}"
+        "losing overlapping decision returned {loser:?}"
     );
     let stored = repo
         .get_device_authorization_grant_by_user_code(&concurrent_grant.user_code)
@@ -332,7 +379,8 @@ where
     assert_eq!(stored.device_code_hash, concurrent_grant.device_code_hash);
     assert_eq!(stored.user_code, concurrent_grant.user_code);
     assert_eq!(stored.user_id.as_deref(), Some(winner.0));
-    assert_eq!(stored.approved_at, Some(winner.1));
+    assert_eq!(stored.approved_at, winner.2.then_some(winner.1));
+    assert_eq!(stored.denied_at, (!winner.2).then_some(winner.1));
     assert!(!stored.consumed);
 
     let error = repo
@@ -396,6 +444,7 @@ where
         user_id: None,
         expires_at: 1000,
         approved_at: None,
+        denied_at: None,
         consumed: false,
         last_poll_at: None,
         poll_interval_seconds: 5,
@@ -507,6 +556,7 @@ where
         user_id: None,
         expires_at,
         approved_at: None,
+        denied_at: None,
         consumed: false,
         last_poll_at: None,
         poll_interval_seconds: 5,

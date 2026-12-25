@@ -5,9 +5,11 @@ use super::*;
 
 fn verification_submission_serializes_json_without_script_injection() {
     let hostile = "\"\\\n&</script><script>alert('x')</script><!--\u{2028}\u{2029}";
-    let path = format!("/device/{hostile}/approve");
+    let approval_path = format!("/device/{hostile}/approve");
+    let denial_path = format!("/device/{hostile}/deny");
     let page = verification_page_for_grant(
-        &path,
+        &approval_path,
+        &denial_path,
         hostile,
         &[hostile.to_string()],
         &[hostile.to_string()],
@@ -15,13 +17,17 @@ fn verification_submission_serializes_json_without_script_injection() {
     );
     assert_eq!(page.matches("<script>").count(), 1);
     assert_eq!(page.matches("</script>").count(), 1);
+    assert!(page.contains("id=\"approve\">Approve"));
+    assert!(page.contains("id=\"deny\">Deny"));
+    assert!(page.contains("approve_path"));
+    assert!(page.contains("deny_path"));
     assert!(page.contains(&html_escape(hostile)));
     let script = page.split_once("<script>").unwrap().1;
     assert!(!script.contains(hostile));
     assert!(script.contains("\\u003c/script>"));
     assert!(script.contains("\\u2028\\u2029"));
     let (actual_path, body) = page_submission(&page);
-    assert_eq!(actual_path, path);
+    assert_eq!(actual_path, approval_path);
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&body).unwrap(),
         serde_json::json!({"user_code": hostile})

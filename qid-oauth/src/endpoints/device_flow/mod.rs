@@ -135,6 +135,7 @@ pub async fn device_authorization<R: Repository>(
         user_id: None,
         expires_at,
         approved_at: None,
+        denied_at: None,
         consumed: false,
         last_poll_at: None,
         poll_interval_seconds: 5,
@@ -298,6 +299,7 @@ pub async fn device_verification_page<R: Repository>(
     let page = match grant {
         Some(grant) => verification_page_for_grant(
             &format!("{}/approve", state.paths.device_authorization),
+            &format!("{}/deny", state.paths.device_authorization),
             &grant.client_id,
             &grant.scopes,
             &grant.resource,
@@ -317,6 +319,7 @@ fn verification_code_entry_page(verification_path: &str) -> String {
 
 fn verification_page_for_grant(
     approval_path: &str,
+    denial_path: &str,
     client_id: &str,
     scopes: &[String],
     resource: &[String],
@@ -324,8 +327,9 @@ fn verification_page_for_grant(
 ) -> String {
     // JSON supplies JavaScript string escaping; escaping '<' also prevents an
     // embedded value from closing the HTML script element.
-    let approval_request = serde_json::json!({
-        "path": approval_path,
+    let decision_request = serde_json::json!({
+        "approve_path": approval_path,
+        "deny_path": denial_path,
         "body": {"user_code": user_code},
     })
     .to_string()
@@ -333,12 +337,12 @@ fn verification_page_for_grant(
     .replace('\u{2028}', "\\u2028")
     .replace('\u{2029}', "\\u2029");
     format!(
-        "<!doctype html><html><body><h1>Authorize device?</h1><p>Client <b>{}</b> requests access with scopes: {}.</p><p>Resource: {}</p><p>Confirm the code on your device matches: <b>{}</b></p><button id=\"approve\">Approve</button> <span id=\"result\"></span><script>const request={};const approve=document.getElementById(\"approve\"),result=document.getElementById(\"result\");approve.onclick=async()=>{{const r=await fetch(request.path,{{method:\"POST\",headers:{{\"Content-Type\":\"application/json\"}},body:JSON.stringify(request.body),credentials:\"same-origin\"}});result.textContent=r.ok?\"Approved. You may close this page.\":\"Approval failed: \"+r.status;}};</script></body></html>",
+        "<!doctype html><html><body><h1>Authorize device?</h1><p>Client <b>{}</b> requests access with scopes: {}.</p><p>Resource: {}</p><p>Confirm the code on your device matches: <b>{}</b></p><button id=\"approve\">Approve</button> <button id=\"deny\">Deny</button> <span id=\"result\"></span><script>const request={};const approve=document.getElementById(\"approve\"),deny=document.getElementById(\"deny\"),result=document.getElementById(\"result\");const decide=async(path,label)=>{{approve.disabled=true;deny.disabled=true;const r=await fetch(path,{{method:\"POST\",headers:{{\"Content-Type\":\"application/json\"}},body:JSON.stringify(request.body),credentials:\"same-origin\"}});result.textContent=r.ok?label+\". You may close this page.\":\"Decision failed: \"+r.status;}};approve.onclick=()=>decide(request.approve_path,\"Approved\");deny.onclick=()=>decide(request.deny_path,\"Denied\");</script></body></html>",
         html_escape(client_id),
         html_escape(&scopes.join(" ")),
         html_escape(&resource.join(" ")),
         html_escape(user_code),
-        approval_request,
+        decision_request,
     )
 }
 
@@ -347,20 +351,45 @@ pub async fn device_authorization_approve<R: Repository>(
     headers: HeaderMap,
     JsonObject(req): JsonObject<DeviceAuthorizationApprovalRequest>,
 ) -> Response {
-    match approve_device_authorization(&state, &req, &headers).await {
+    match decide_device_authorization(&state, &req, &headers, true).await {
         Ok(()) => Json(DeviceAuthorizationApprovalResponse {
             approved: true,
             user_code: req.user_code,
         })
         .into_response(),
-        Err(e) => qid_http::error_response(e),
+        Err(error) => qid_http::error_response(error),
     }
 }
 
+pub async fn device_authorization_deny<R: Repository>(
+    State(state): State<Arc<SharedState<R>>>,
+    headers: HeaderMap,
+    JsonObject(req): JsonObject<DeviceAuthorizationApprovalRequest>,
+) -> Response {
+    match decide_device_authorization(&state, &req, &headers, false).await {
+        Ok(()) => Json(DeviceAuthorizationApprovalResponse {
+            approved: false,
+            user_code: req.user_code,
+        })
+        .into_response(),
+        Err(error) => qid_http::error_response(error),
+    }
+}
+
+#[cfg(test)]
 async fn approve_device_authorization<R: Repository>(
     state: &SharedState<R>,
     req: &DeviceAuthorizationApprovalRequest,
     headers: &HeaderMap,
+) -> QidResult<()> {
+    decide_device_authorization(state, req, headers, true).await
+}
+
+async fn decide_device_authorization<R: Repository>(
+    state: &SharedState<R>,
+    req: &DeviceAuthorizationApprovalRequest,
+    headers: &HeaderMap,
+    approved: bool,
 ) -> QidResult<()> {
     let grant = state
         .repo
@@ -419,10 +448,34 @@ async fn approve_device_authorization<R: Repository>(
         });
     }
 
-    state
-        .repo
-        .approve_device_authorization_grant(&req.user_code, &user_id, qid_core::util::now_seconds())
-        .await
+    if approved {
+        state
+            .repo
+            .approve_device_authorization_grant(
+                &req.user_code,
+                &user_id,
+                qid_core::util::now_seconds(),
+            )
+            .await?;
+    } else {
+        state
+            .repo
+            .deny_device_authorization_grant(
+                &req.user_code,
+                &user_id,
+                qid_core::util::now_seconds(),
+            )
+            .await?;
+    }
+    tracing::info!(
+        target: "audit",
+        event = "device_authorization.decision",
+        realm_id = %grant.realm_id,
+        client_id = %grant.client_id,
+        subject = %user_id,
+        decision = if approved { "approved" } else { "denied" },
+    );
+    Ok(())
 }
 
 pub(crate) async fn device_code_grant<R: Repository>(
@@ -458,6 +511,11 @@ pub(crate) async fn device_code_grant<R: Repository>(
     if req.client_id.as_deref() != Some(grant.client_id.as_str()) {
         return Err(QidError::Unauthorized {
             message: "client_id does not match device_code".to_string(),
+        });
+    }
+    if grant.denied_at.is_some() {
+        return Err(QidError::AccessDenied {
+            message: "device authorization request was denied".to_string(),
         });
     }
     if grant.user_id.is_none() {

@@ -141,6 +141,7 @@ async fn pairwise_ciba_token(
             user_id: Some("ciba-pairwise-user".to_string()),
             expires_at: now + 300,
             approved_at: Some(now),
+            denied_at: None,
             consumed: false,
             last_poll_at: None,
             poll_interval_seconds: 5,

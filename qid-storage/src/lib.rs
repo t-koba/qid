@@ -273,11 +273,13 @@ delegate!(TokenRepository {
     get_device_authorization_grant(&self, device_code_hash: &str) -> QidResult<Option<qid_core::models::DeviceAuthorizationGrant>>;
     get_device_authorization_grant_by_user_code(&self, user_code: &str) -> QidResult<Option<qid_core::models::DeviceAuthorizationGrant>>;
     approve_device_authorization_grant(&self, user_code: &str, user_id: &str, approved_at: u64) -> QidResult<()>;
+    deny_device_authorization_grant(&self, user_code: &str, user_id: &str, denied_at: u64) -> QidResult<()>;
     record_device_authorization_poll(&self, device_code_hash: &str, polled_at: u64, poll_interval_seconds: u64) -> QidResult<()>;
     consume_device_authorization_grant(&self, device_code_hash: &str) -> QidResult<()>;
     store_backchannel_authentication_grant(&self, grant: &qid_core::models::BackchannelAuthenticationGrant) -> QidResult<()>;
     get_backchannel_authentication_grant(&self, auth_req_id_hash: &str) -> QidResult<Option<qid_core::models::BackchannelAuthenticationGrant>>;
     approve_backchannel_authentication_grant(&self, auth_req_id_hash: &str, user_id: &str, approved_at: u64) -> QidResult<Option<qid_core::models::ClientNotificationToken>>;
+    deny_backchannel_authentication_grant(&self, auth_req_id_hash: &str, user_id: &str, denied_at: u64) -> QidResult<Option<qid_core::models::ClientNotificationToken>>;
     record_backchannel_authentication_poll(&self, auth_req_id_hash: &str, polled_at: u64, poll_interval_seconds: u64) -> QidResult<()>;
     consume_backchannel_authentication_grant(&self, auth_req_id_hash: &str) -> QidResult<()>;
 });

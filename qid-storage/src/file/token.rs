@@ -125,6 +125,89 @@ impl FileRepository {
         drop(store);
         self.save().await
     }
+
+    async fn decide_device_authorization_grant(
+        &self,
+        user_code: &str,
+        user_id: &str,
+        decided_at: u64,
+        approved: bool,
+    ) -> QidResult<()> {
+        let mut store = self.store.write().await;
+        let snapshot = unique_match(
+            store
+                .device_authorization_grants
+                .values()
+                .filter(|grant| grant.user_code == user_code),
+            "ambiguous device user code",
+        )?
+        .cloned()
+        .ok_or(QidError::NotFound {
+            resource: crate::domain::resource::DEVICE_AUTHORIZATION_GRANT.into(),
+        })?;
+        crate::domain::validate_device_grant_decision(&snapshot, decided_at)?;
+        if !snapshot
+            .client_registration_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .and_then(|id| store.clients.get(id))
+            .is_some_and(|client| {
+                client.realm_id == snapshot.realm_id && client.client_id == snapshot.client_id
+            })
+        {
+            return Err(crate::ownership::client_registration_conflict(
+                snapshot.client_registration_id.as_deref(),
+                &snapshot.client_id,
+                &snapshot.realm_id,
+            ));
+        }
+        let grant = unique_match(
+            store
+                .device_authorization_grants
+                .values_mut()
+                .filter(|grant| grant.user_code == user_code),
+            "ambiguous device user code",
+        )?
+        .ok_or(QidError::NotFound {
+            resource: crate::domain::resource::DEVICE_AUTHORIZATION_GRANT.into(),
+        })?;
+        crate::domain::validate_device_grant_decision(grant, decided_at)?;
+        grant.user_id = Some(user_id.to_string());
+        if approved {
+            grant.approved_at = Some(decided_at);
+        } else {
+            grant.denied_at = Some(decided_at);
+        }
+        drop(store);
+        self.save().await
+    }
+
+    async fn decide_backchannel_authentication_grant(
+        &self,
+        auth_req_id_hash: &str,
+        user_id: &str,
+        decided_at: u64,
+        approved: bool,
+    ) -> QidResult<Option<ClientNotificationToken>> {
+        let mut store = self.store.write().await;
+        let grant = store
+            .backchannel_authentication_grants
+            .get_mut(auth_req_id_hash)
+            .ok_or_else(|| QidError::NotFound {
+                resource: "backchannel authentication grant".to_string(),
+            })?;
+        crate::domain::validate_backchannel_grant_decision(grant, decided_at)?;
+        if approved {
+            grant.user_id = Some(user_id.to_string());
+            grant.approved_at = Some(decided_at);
+        } else {
+            grant.denied_at = Some(decided_at);
+        }
+        let notification_token = grant.client_notification_token.take();
+        drop(store);
+        self.save().await?;
+        Ok(notification_token)
+    }
 }
 
 #[async_trait]
@@ -556,55 +639,18 @@ impl TokenRepository for FileRepository {
         user_id: &str,
         approved_at: u64,
     ) -> QidResult<()> {
-        let mut store = self.store.write().await;
-        // Snapshot under the write lock, then verify liveness against the
-        // clients map while holding only shared borrows. The lock is held
-        // throughout, so the `delete_client` sweep cannot interleave.
-        let snapshot = unique_match(
-            store
-                .device_authorization_grants
-                .values()
-                .filter(|g| g.user_code == user_code),
-            "ambiguous device user code",
-        )?
-        .cloned()
-        .ok_or(QidError::NotFound {
-            resource: crate::domain::resource::DEVICE_AUTHORIZATION_GRANT.into(),
-        })?;
-        // `approved_at` is the approval instant, so it doubles as `now` for
-        // the liveness check.
-        crate::domain::validate_device_grant_approval(&snapshot, approved_at)?;
-        if !snapshot
-            .client_registration_id
-            .as_deref()
-            .filter(|id| !id.is_empty())
-            .and_then(|id| store.clients.get(id))
-            .is_some_and(|client| {
-                client.realm_id == snapshot.realm_id && client.client_id == snapshot.client_id
-            })
-        {
-            return Err(crate::ownership::client_registration_conflict(
-                snapshot.client_registration_id.as_deref(),
-                &snapshot.client_id,
-                &snapshot.realm_id,
-            ));
-        }
-        let grant = unique_match(
-            store
-                .device_authorization_grants
-                .values_mut()
-                .filter(|g| g.user_code == user_code),
-            "ambiguous device user code",
-        )?
-        .ok_or(QidError::NotFound {
-            resource: crate::domain::resource::DEVICE_AUTHORIZATION_GRANT.into(),
-        })?;
-        // Re-check the one-shot transition under the same lock before writing.
-        crate::domain::validate_device_grant_approval(grant, approved_at)?;
-        grant.user_id = Some(user_id.to_string());
-        grant.approved_at = Some(approved_at);
-        drop(store);
-        self.save().await
+        self.decide_device_authorization_grant(user_code, user_id, approved_at, true)
+            .await
+    }
+
+    async fn deny_device_authorization_grant(
+        &self,
+        user_code: &str,
+        user_id: &str,
+        denied_at: u64,
+    ) -> QidResult<()> {
+        self.decide_device_authorization_grant(user_code, user_id, denied_at, false)
+            .await
     }
 
     async fn record_device_authorization_poll(
@@ -668,22 +714,18 @@ impl TokenRepository for FileRepository {
         user_id: &str,
         approved_at: u64,
     ) -> QidResult<Option<ClientNotificationToken>> {
-        let mut store = self.store.write().await;
-        let grant = store
-            .backchannel_authentication_grants
-            .get_mut(auth_req_id_hash)
-            .ok_or_else(|| QidError::NotFound {
-                resource: "backchannel authentication grant".to_string(),
-            })?;
-        // One-shot transition under the write lock: only the winning
-        // approver receives the Ping credential, which is removed from storage.
-        crate::domain::validate_backchannel_grant_approval(grant, approved_at)?;
-        grant.user_id = Some(user_id.to_string());
-        grant.approved_at = Some(approved_at);
-        let notification_token = grant.client_notification_token.take();
-        drop(store);
-        self.save().await?;
-        Ok(notification_token)
+        self.decide_backchannel_authentication_grant(auth_req_id_hash, user_id, approved_at, true)
+            .await
+    }
+
+    async fn deny_backchannel_authentication_grant(
+        &self,
+        auth_req_id_hash: &str,
+        user_id: &str,
+        denied_at: u64,
+    ) -> QidResult<Option<ClientNotificationToken>> {
+        self.decide_backchannel_authentication_grant(auth_req_id_hash, user_id, denied_at, false)
+            .await
     }
 
     async fn record_backchannel_authentication_poll(

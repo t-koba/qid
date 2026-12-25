@@ -49,11 +49,11 @@ async fn device_authorization_grant_expiry_cleanup_is_bounded_in_both_backends()
 }
 
 #[tokio::test]
-async fn device_authorization_grant_approval_is_one_time_holds_in_both_backends() {
+async fn device_authorization_grant_decision_is_one_time_holds_in_both_backends() {
     let sql = support::sql_repo().await;
-    support::assert_device_authorization_grant_approval_is_one_time(&sql).await;
+    support::assert_device_authorization_grant_decision_is_one_time(&sql).await;
     let file = support::file_repo("ownership-contract-device-approval").await;
-    support::assert_device_authorization_grant_approval_is_one_time(&file).await;
+    support::assert_device_authorization_grant_decision_is_one_time(&file).await;
 }
 
 #[tokio::test]
@@ -81,11 +81,11 @@ async fn backchannel_authentication_grant_create_only_holds_in_both_backends() {
 }
 
 #[tokio::test]
-async fn backchannel_authentication_grant_approval_is_one_time_and_live_holds_in_both_backends() {
+async fn backchannel_authentication_grant_decision_is_one_time_and_live_holds_in_both_backends() {
     let sql = support::sql_repo().await;
-    support::assert_backchannel_authentication_grant_approval_is_one_time_and_live(&sql).await;
+    support::assert_backchannel_authentication_grant_decision_is_one_time_and_live(&sql).await;
     let file = support::file_repo("ownership-contract-backchannel-approval").await;
-    support::assert_backchannel_authentication_grant_approval_is_one_time_and_live(&file).await;
+    support::assert_backchannel_authentication_grant_decision_is_one_time_and_live(&file).await;
 }
 
 #[tokio::test]

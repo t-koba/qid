@@ -181,6 +181,14 @@ pub trait TokenRepository: Send + Sync + 'static {
         user_id: &str,
         approved_at: u64,
     ) -> QidResult<()>;
+    /// Deny a pending live grant exactly once. The check and write are one
+    /// atomic transition, so an approval and denial cannot both win.
+    async fn deny_device_authorization_grant(
+        &self,
+        user_code: &str,
+        user_id: &str,
+        denied_at: u64,
+    ) -> QidResult<()>;
     async fn record_device_authorization_poll(
         &self,
         device_code_hash: &str,
@@ -208,6 +216,14 @@ pub trait TokenRepository: Send + Sync + 'static {
         auth_req_id_hash: &str,
         user_id: &str,
         approved_at: u64,
+    ) -> QidResult<Option<ClientNotificationToken>>;
+    /// Deny a pending live grant exactly once. Any stored Ping credential is
+    /// returned to the winning denial and cleared atomically, like approval.
+    async fn deny_backchannel_authentication_grant(
+        &self,
+        auth_req_id_hash: &str,
+        user_id: &str,
+        denied_at: u64,
     ) -> QidResult<Option<ClientNotificationToken>>;
     async fn record_backchannel_authentication_poll(
         &self,

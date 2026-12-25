@@ -2,6 +2,8 @@ use super::*;
 use qid_core::models::{BackchannelAuthenticationGrant, ClientNotificationToken, User};
 use qid_core::tenant::{RealmId, TenantId};
 use qid_core::test_helpers::sample_cross_realm_client;
+use std::sync::Arc;
+use tokio::sync::Barrier;
 
 /// The create-only contract of a backchannel authentication grant: the
 /// `auth_req_id_hash` names one grant, so a second grant with the same hash
@@ -54,6 +56,7 @@ where
         user_id: None,
         expires_at: 3000,
         approved_at: None,
+        denied_at: None,
         consumed: false,
         last_poll_at: None,
         poll_interval_seconds: 5,
@@ -107,6 +110,7 @@ where
         user_id: None,
         expires_at: 4000,
         approved_at: None,
+        denied_at: None,
         consumed: false,
         last_poll_at: None,
         poll_interval_seconds: 5,
@@ -150,7 +154,7 @@ where
 /// expired or consumed grant cannot be approved at all. Approval is keyed
 /// on `approved_at`, because issuance already records the subject in
 /// `user_id`.
-pub async fn assert_backchannel_authentication_grant_approval_is_one_time_and_live<R>(repo: &R)
+pub async fn assert_backchannel_authentication_grant_decision_is_one_time_and_live<R>(repo: &R)
 where
     R: ClientRepository + RealmRepository + UserRepository + TokenRepository,
 {
@@ -200,6 +204,7 @@ where
         )),
         expires_at: 3000,
         approved_at: None,
+        denied_at: None,
         consumed: false,
         last_poll_at: None,
         poll_interval_seconds: 5,
@@ -254,9 +259,143 @@ where
         Some("backchannel-approval-first")
     );
     assert_eq!(stored.approved_at, Some(1200));
+    assert_eq!(stored.denied_at, None);
     assert!(!stored.consumed);
+    let error = repo
+        .deny_backchannel_authentication_grant(
+            &pending.auth_req_id_hash,
+            "backchannel-approval-second",
+            1300,
+        )
+        .await
+        .expect_err("denial after approval must conflict");
+    assert!(
+        matches!(error, qid_core::error::QidError::Conflict { .. }),
+        "denial after approval returned {error:?}"
+    );
 
-    // Expired at the approval instant: refused and left unapproved.
+    let denial = BackchannelAuthenticationGrant {
+        auth_req_id_hash: "auth-req-denial-contract".into(),
+        ..pending.clone()
+    };
+    repo.store_backchannel_authentication_grant(&denial)
+        .await
+        .expect("store pending backchannel denial grant");
+    let notification_token = repo
+        .deny_backchannel_authentication_grant(
+            &denial.auth_req_id_hash,
+            "backchannel-approval-first",
+            1500,
+        )
+        .await
+        .expect("first denial must succeed");
+    assert_eq!(
+        notification_token,
+        Some(ClientNotificationToken::new(
+            "ciba-notification-secret".into()
+        ))
+    );
+    let stored = repo
+        .get_backchannel_authentication_grant(&denial.auth_req_id_hash)
+        .await
+        .expect("get denied backchannel grant")
+        .expect("denied backchannel grant missing");
+    assert_eq!(
+        stored.user_id.as_deref(),
+        Some("backchannel-approval-first")
+    );
+    assert_eq!(stored.approved_at, None);
+    assert_eq!(stored.denied_at, Some(1500));
+    assert_eq!(stored.client_notification_token, None);
+    for error in [
+        repo.approve_backchannel_authentication_grant(
+            &denial.auth_req_id_hash,
+            "backchannel-approval-second",
+            1600,
+        )
+        .await
+        .expect_err("approval after denial must conflict"),
+        repo.deny_backchannel_authentication_grant(
+            &denial.auth_req_id_hash,
+            "backchannel-approval-second",
+            1700,
+        )
+        .await
+        .expect_err("second denial must conflict"),
+    ] {
+        assert!(
+            matches!(error, qid_core::error::QidError::Conflict { .. }),
+            "decision after denial returned {error:?}"
+        );
+    }
+
+    let concurrent = BackchannelAuthenticationGrant {
+        auth_req_id_hash: "auth-req-decision-race".into(),
+        ..pending.clone()
+    };
+    repo.store_backchannel_authentication_grant(&concurrent)
+        .await
+        .expect("store concurrent pending backchannel grant");
+    let barrier = Arc::new(Barrier::new(2));
+    let first_barrier = Arc::clone(&barrier);
+    let second_barrier = Arc::clone(&barrier);
+    let (approval, denial) = tokio::join!(
+        async {
+            first_barrier.wait().await;
+            repo.approve_backchannel_authentication_grant(
+                &concurrent.auth_req_id_hash,
+                "backchannel-approval-first",
+                2100,
+            )
+            .await
+        },
+        async {
+            second_barrier.wait().await;
+            repo.deny_backchannel_authentication_grant(
+                &concurrent.auth_req_id_hash,
+                "backchannel-approval-first",
+                2200,
+            )
+            .await
+        },
+    );
+    let approved = match (approval, denial) {
+        (Ok(token), Err(error)) => {
+            assert_eq!(
+                token,
+                Some(ClientNotificationToken::new(
+                    "ciba-notification-secret".into()
+                ))
+            );
+            assert!(matches!(error, qid_core::error::QidError::Conflict { .. }));
+            true
+        }
+        (Err(error), Ok(token)) => {
+            assert!(matches!(error, qid_core::error::QidError::Conflict { .. }));
+            assert_eq!(
+                token,
+                Some(ClientNotificationToken::new(
+                    "ciba-notification-secret".into()
+                ))
+            );
+            false
+        }
+        (approval, denial) => {
+            panic!(
+                "expected exactly one overlapping grant decision to win: {approval:?} vs {denial:?}"
+            )
+        }
+    };
+    let stored = repo
+        .get_backchannel_authentication_grant(&concurrent.auth_req_id_hash)
+        .await
+        .expect("get concurrently decided backchannel grant")
+        .expect("concurrently decided backchannel grant missing");
+    assert_eq!(stored.approved_at.is_some(), approved);
+    assert_eq!(stored.denied_at.is_some(), !approved);
+    assert_eq!(stored.client_notification_token, None);
+
+    // Expired at the decision instant: refused and left pending.
     let expired = BackchannelAuthenticationGrant {
         auth_req_id_hash: "auth-req-approval-expired".into(),
         expires_at: 1000,
@@ -283,8 +422,17 @@ where
         .expect("get expired backchannel grant")
         .expect("expired backchannel grant missing");
     assert_eq!(stored.approved_at, None);
+    let error = repo
+        .deny_backchannel_authentication_grant(
+            &expired.auth_req_id_hash,
+            "backchannel-approval-first",
+            1200,
+        )
+        .await
+        .expect_err("expired grant must not deny");
+    assert!(matches!(error, qid_core::error::QidError::Conflict { .. }));
 
-    // Consumed grants stay consumed and unapproved by a late approval.
+    // Consumed grants stay consumed and undecided by a late approval or denial.
     let consumable = BackchannelAuthenticationGrant {
         auth_req_id_hash: "auth-req-approval-consumed".into(),
         ..pending.clone()
@@ -307,6 +455,15 @@ where
         matches!(error, qid_core::error::QidError::Conflict { .. }),
         "consumed grant approval returned {error:?}"
     );
+    let error = repo
+        .deny_backchannel_authentication_grant(
+            &consumable.auth_req_id_hash,
+            "backchannel-approval-first",
+            1300,
+        )
+        .await
+        .expect_err("consumed grant must not deny");
+    assert!(matches!(error, qid_core::error::QidError::Conflict { .. }));
 
     // An unknown grant is still NotFound, not a conflict.
     let error = repo
@@ -361,6 +518,7 @@ where
         user_id: None,
         expires_at,
         approved_at: None,
+        denied_at: None,
         consumed: false,
         last_poll_at: None,
         poll_interval_seconds: 5,

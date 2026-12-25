@@ -32,10 +32,31 @@ async fn approve(
     session_id: &str,
     body: serde_json::Value,
 ) -> axum::response::Response {
+    decide(app, path, "approve", cookie_name, session_id, body).await
+}
+
+async fn deny(
+    app: Router,
+    path: &str,
+    cookie_name: &str,
+    session_id: &str,
+    body: serde_json::Value,
+) -> axum::response::Response {
+    decide(app, path, "deny", cookie_name, session_id, body).await
+}
+
+async fn decide(
+    app: Router,
+    path: &str,
+    decision: &str,
+    cookie_name: &str,
+    session_id: &str,
+    body: serde_json::Value,
+) -> axum::response::Response {
     app.oneshot(
         Request::builder()
             .method(Method::POST)
-            .uri(format!("{path}/approve"))
+            .uri(format!("{path}/{decision}"))
             .header("Content-Type", "application/json")
             .header("Cookie", format!("{cookie_name}={session_id}"))
             .body(Body::from(body.to_string()))

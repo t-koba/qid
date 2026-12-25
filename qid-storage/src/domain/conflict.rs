@@ -45,14 +45,24 @@ pub(crate) fn open_registration_limit(cap: usize, realm_id: &str) -> String {
     format!("open registration limit of {cap} clients reached in realm {realm_id}")
 }
 
-/// A device authorization grant that was approved before.
+/// A device authorization grant already has a user approval.
 pub(crate) fn device_grant_already_approved() -> String {
     "device authorization grant is already approved".to_string()
 }
 
-/// A backchannel authentication grant that was approved before.
+/// A device authorization grant already has a user denial.
+pub(crate) fn device_grant_already_denied() -> String {
+    "device authorization grant is already denied".to_string()
+}
+
+/// A backchannel authentication grant already has a user approval.
 pub(crate) fn backchannel_grant_already_approved() -> String {
     "backchannel authentication grant is already approved".to_string()
+}
+
+/// A backchannel authentication grant already has a user denial.
+pub(crate) fn backchannel_grant_already_denied() -> String {
+    "backchannel authentication grant is already denied".to_string()
 }
 
 /// A token family whose browser session is no longer active.

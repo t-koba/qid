@@ -89,6 +89,80 @@ impl SqlRepository {
         }
         Ok(())
     }
+
+    async fn decide_device_authorization_grant(
+        &self,
+        user_code: &str,
+        user_id: &str,
+        decided_at: u64,
+        approved: bool,
+    ) -> QidResult<()> {
+        let result = sqlx::query(
+            "UPDATE device_authorization_grants SET user_id = $1, approved_at = CASE WHEN $4 THEN $2 ELSE NULL END, denied_at = CASE WHEN $4 THEN NULL ELSE $2 END WHERE user_code = $3 AND user_id IS NULL AND approved_at IS NULL AND denied_at IS NULL AND consumed = 0 AND expires_at > $2 AND EXISTS (SELECT 1 FROM clients WHERE id <> '' AND id = device_authorization_grants.client_registration_id AND realm_id = device_authorization_grants.realm_id AND client_id = device_authorization_grants.client_id)",
+        )
+        .bind(user_id)
+        .bind(decided_at as i64)
+        .bind(user_code)
+        .bind(approved)
+        .execute(&self.pool)
+        .await
+        .map_err(storage_to_qid_error)?;
+        if result.rows_affected() == 1 {
+            return Ok(());
+        }
+        let grant = self
+            .get_device_authorization_grant_by_user_code(user_code)
+            .await?
+            .ok_or(QidError::NotFound {
+                resource: crate::domain::resource::DEVICE_AUTHORIZATION_GRANT.to_string(),
+            })?;
+        crate::domain::validate_device_grant_decision(&grant, decided_at)?;
+        Err(crate::ownership::client_registration_conflict(
+            grant.client_registration_id.as_deref(),
+            &grant.client_id,
+            &grant.realm_id,
+        ))
+    }
+
+    async fn decide_backchannel_authentication_grant(
+        &self,
+        auth_req_id_hash: &str,
+        user_id: &str,
+        decided_at: u64,
+        approved: bool,
+    ) -> QidResult<Option<ClientNotificationToken>> {
+        let mut tx = self.pool.begin().await.map_err(storage_to_qid_error)?;
+        let notification_token: Option<Option<String>> = sqlx::query_scalar(
+            "UPDATE backchannel_authentication_grants SET user_id = CASE WHEN $4 THEN $1 ELSE user_id END, approved_at = CASE WHEN $4 THEN $3 ELSE NULL END, denied_at = CASE WHEN $4 THEN NULL ELSE $3 END WHERE auth_req_id_hash = $2 AND approved_at IS NULL AND denied_at IS NULL AND consumed = 0 AND expires_at > $3 RETURNING client_notification_token",
+        )
+        .bind(user_id)
+        .bind(auth_req_id_hash)
+        .bind(decided_at as i64)
+        .bind(approved)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(storage_to_qid_error)?;
+        if let Some(notification_token) = notification_token {
+            sqlx::query(
+                "UPDATE backchannel_authentication_grants SET client_notification_token = NULL WHERE auth_req_id_hash = $1",
+            )
+            .bind(auth_req_id_hash)
+            .execute(&mut *tx)
+            .await
+            .map_err(storage_to_qid_error)?;
+            tx.commit().await.map_err(storage_to_qid_error)?;
+            return Ok(notification_token.map(ClientNotificationToken::new));
+        }
+        tx.rollback().await.map_err(storage_to_qid_error)?;
+        let grant = self
+            .get_backchannel_authentication_grant(auth_req_id_hash)
+            .await?
+            .ok_or(QidError::NotFound {
+                resource: "backchannel authentication grant".to_string(),
+            })?;
+        crate::domain::validate_backchannel_grant_decision(&grant, decided_at)?;
+        Ok(None)
+    }
 }
 
 #[async_trait]
@@ -492,7 +566,7 @@ impl TokenRepository for SqlRepository {
         grant: &DeviceAuthorizationGrant,
     ) -> QidResult<()> {
         let result = sqlx::query(
-            fenced_insert!(self, "INSERT INTO device_authorization_grants (device_code_hash, user_code, client_id, client_registration_id, realm_id, scopes, user_id, expires_at, approved_at, consumed, last_poll_at, poll_interval_seconds, created_at, resource, audience) SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15", "$4", "$5", "$3", ") ON CONFLICT DO NOTHING"),
+            fenced_insert!(self, "INSERT INTO device_authorization_grants (device_code_hash, user_code, client_id, client_registration_id, realm_id, scopes, user_id, expires_at, approved_at, denied_at, consumed, last_poll_at, poll_interval_seconds, created_at, resource, audience) SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16", "$4", "$5", "$3", ") ON CONFLICT DO NOTHING"),
         )
         .bind(&grant.device_code_hash)
         .bind(&grant.user_code)
@@ -503,6 +577,7 @@ impl TokenRepository for SqlRepository {
         .bind(&grant.user_id)
         .bind(grant.expires_at as i64)
         .bind(grant.approved_at.map(|approved_at| approved_at as i64))
+        .bind(grant.denied_at.map(|denied_at| denied_at as i64))
         .bind(grant.consumed as i64)
         .bind(grant.last_poll_at.map(|polled_at| polled_at as i64))
         .bind(grant.poll_interval_seconds as i64)
@@ -564,40 +639,18 @@ impl TokenRepository for SqlRepository {
         user_id: &str,
         approved_at: u64,
     ) -> QidResult<()> {
-        // `approved_at` is the approval instant, so it doubles as `now` for
-        // the expiry check. The correlated EXISTS keeps the grant bound to
-        // its registration; client deletion holds that row FOR UPDATE, so a
-        // concurrent sweep either commits first (EXISTS fails) or blocks on
-        // the grant row this update locks.
-        let result = sqlx::query(
-            "UPDATE device_authorization_grants SET user_id = $1, approved_at = $2 WHERE user_code = $3 AND user_id IS NULL AND approved_at IS NULL AND consumed = 0 AND expires_at > $2 AND EXISTS (SELECT 1 FROM clients WHERE id <> '' AND id = device_authorization_grants.client_registration_id AND realm_id = device_authorization_grants.realm_id AND client_id = device_authorization_grants.client_id)",
-        )
-        .bind(user_id)
-        .bind(approved_at as i64)
-        .bind(user_code)
-        .execute(&self.pool)
-        .await
-        .map_err(storage_to_qid_error)?;
-        if result.rows_affected() == 1 {
-            return Ok(());
-        }
-        // The guarded update also affects no row when the user code is gone,
-        // the grant is no longer pending and live, or its client registration
-        // is not registered. Classify with the shared approval rule so a
-        // missing grant stays NotFound and an unregistered client is not
-        // reported as an already-approved grant.
-        let grant = self
-            .get_device_authorization_grant_by_user_code(user_code)
-            .await?
-            .ok_or(QidError::NotFound {
-                resource: crate::domain::resource::DEVICE_AUTHORIZATION_GRANT.to_string(),
-            })?;
-        crate::domain::validate_device_grant_approval(&grant, approved_at)?;
-        Err(crate::ownership::client_registration_conflict(
-            grant.client_registration_id.as_deref(),
-            &grant.client_id,
-            &grant.realm_id,
-        ))
+        self.decide_device_authorization_grant(user_code, user_id, approved_at, true)
+            .await
+    }
+
+    async fn deny_device_authorization_grant(
+        &self,
+        user_code: &str,
+        user_id: &str,
+        denied_at: u64,
+    ) -> QidResult<()> {
+        self.decide_device_authorization_grant(user_code, user_id, denied_at, false)
+            .await
     }
 
     async fn record_device_authorization_poll(
@@ -644,7 +697,7 @@ impl TokenRepository for SqlRepository {
         grant: &BackchannelAuthenticationGrant,
     ) -> QidResult<()> {
         let result = sqlx::query(
-            fenced_insert!(self, "INSERT INTO backchannel_authentication_grants (auth_req_id_hash, client_id, client_registration_id, realm_id, login_hint, binding_message, scopes, user_id, expires_at, approved_at, consumed, last_poll_at, poll_interval_seconds, created_at, resource, audience, client_notification_token) SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17", "$3", "$4", "$2", ") ON CONFLICT (auth_req_id_hash) DO NOTHING"),
+            fenced_insert!(self, "INSERT INTO backchannel_authentication_grants (auth_req_id_hash, client_id, client_registration_id, realm_id, login_hint, binding_message, scopes, user_id, expires_at, approved_at, denied_at, consumed, last_poll_at, poll_interval_seconds, created_at, resource, audience, client_notification_token) SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18", "$3", "$4", "$2", ") ON CONFLICT (auth_req_id_hash) DO NOTHING"),
         )
         .bind(&grant.auth_req_id_hash)
         .bind(&grant.client_id)
@@ -656,6 +709,7 @@ impl TokenRepository for SqlRepository {
         .bind(&grant.user_id)
         .bind(grant.expires_at as i64)
         .bind(grant.approved_at.map(|approved_at| approved_at as i64))
+        .bind(grant.denied_at.map(|denied_at| denied_at as i64))
         .bind(grant.consumed as i64)
         .bind(grant.last_poll_at.map(|polled_at| polled_at as i64))
         .bind(grant.poll_interval_seconds as i64)
@@ -709,43 +763,18 @@ impl TokenRepository for SqlRepository {
         user_id: &str,
         approved_at: u64,
     ) -> QidResult<Option<ClientNotificationToken>> {
-        // Capture and clear the one-shot callback credential in the same
-        // transaction as approval; a later approver cannot obtain it.
-        let mut tx = self.pool.begin().await.map_err(storage_to_qid_error)?;
-        let notification_token: Option<Option<String>> = sqlx::query_scalar(
-            "UPDATE backchannel_authentication_grants SET user_id = $1, approved_at = $2 WHERE auth_req_id_hash = $3 AND approved_at IS NULL AND consumed = 0 AND expires_at > $2 RETURNING client_notification_token",
-        )
-        .bind(user_id)
-        .bind(approved_at as i64)
-        .bind(auth_req_id_hash)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(storage_to_qid_error)?;
-        if let Some(notification_token) = notification_token {
-            sqlx::query(
-                "UPDATE backchannel_authentication_grants SET client_notification_token = NULL WHERE auth_req_id_hash = $1",
-            )
-            .bind(auth_req_id_hash)
-            .execute(&mut *tx)
+        self.decide_backchannel_authentication_grant(auth_req_id_hash, user_id, approved_at, true)
             .await
-            .map_err(storage_to_qid_error)?;
-            tx.commit().await.map_err(storage_to_qid_error)?;
-            return Ok(notification_token.map(ClientNotificationToken::new));
-        }
-        tx.rollback().await.map_err(storage_to_qid_error)?;
-        // The guarded update also affects no row when the grant is gone or
-        // is no longer pending and live. Classify with the shared approval
-        // rule so a missing grant stays NotFound.
-        let grant = self
-            .get_backchannel_authentication_grant(auth_req_id_hash)
-            .await?
-            .ok_or(QidError::NotFound {
-                resource: "backchannel authentication grant".to_string(),
-            })?;
-        crate::domain::validate_backchannel_grant_approval(&grant, approved_at)?;
-        Err(QidError::Conflict {
-            message: crate::domain::conflict::backchannel_grant_already_approved(),
-        })
+    }
+
+    async fn deny_backchannel_authentication_grant(
+        &self,
+        auth_req_id_hash: &str,
+        user_id: &str,
+        denied_at: u64,
+    ) -> QidResult<Option<ClientNotificationToken>> {
+        self.decide_backchannel_authentication_grant(auth_req_id_hash, user_id, denied_at, false)
+            .await
     }
 
     async fn record_backchannel_authentication_poll(

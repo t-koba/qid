@@ -186,6 +186,7 @@ async fn create_backchannel_authentication_grant<R: Repository>(
         user_id: Some(user.id),
         expires_at,
         approved_at: None,
+        denied_at: None,
         consumed: false,
         last_poll_at: None,
         poll_interval_seconds: 5,
@@ -207,21 +208,37 @@ pub async fn backchannel_authentication_approve<R: Repository>(
     headers: HeaderMap,
     JsonObject(req): JsonObject<BackchannelAuthenticationApprovalRequest>,
 ) -> Response {
+    decide_backchannel_authentication(&state, &headers, &req, true).await
+}
+
+pub async fn backchannel_authentication_deny<R: Repository>(
+    State(state): State<Arc<SharedState<R>>>,
+    headers: HeaderMap,
+    JsonObject(req): JsonObject<BackchannelAuthenticationApprovalRequest>,
+) -> Response {
+    decide_backchannel_authentication(&state, &headers, &req, false).await
+}
+
+async fn decide_backchannel_authentication<R: Repository>(
+    state: &SharedState<R>,
+    headers: &HeaderMap,
+    req: &BackchannelAuthenticationApprovalRequest,
+    approved: bool,
+) -> Response {
     let auth_req_id_hash = qid_core::util::sha256_base64url(&req.auth_req_id);
-    let grant = match super::error_response_or_return!(
-        state
-            .repo
-            .get_backchannel_authentication_grant(&auth_req_id_hash)
-            .await
-    ) {
-        Some(grant) => grant,
-        None => {
+    let grant = match state
+        .repo
+        .get_backchannel_authentication_grant(&auth_req_id_hash)
+        .await
+    {
+        Ok(Some(grant)) => grant,
+        Ok(None) => {
             return qid_http::error_response(QidError::NotFound {
                 resource: "backchannel authentication grant".to_string(),
             });
         }
+        Err(error) => return qid_http::error_response(error),
     };
-    // A swept, redeemed or replaced grant refuses like an unknown one.
     super::error_response_or_return!(ensure_grant_is_live(
         grant.consumed,
         grant.expires_at,
@@ -230,7 +247,7 @@ pub async fn backchannel_authentication_approve<R: Repository>(
     ));
     super::error_response_or_return!(
         ensure_registration_is_current(
-            &state,
+            state,
             &grant.realm_id,
             &grant.client_id,
             grant.client_registration_id.as_deref(),
@@ -243,21 +260,50 @@ pub async fn backchannel_authentication_approve<R: Repository>(
             message: "approval subject does not match login_hint".to_string(),
         });
     }
-    if let Err(error) = authorize_ciba_browser_session(&state, &headers, &grant, &req.user_id).await
-    {
+    if let Err(error) = authorize_ciba_browser_session(state, headers, &grant, &req.user_id).await {
         return qid_http::error_response(error);
     }
-    let client_notification_token = super::error_response_or_return!(
-        state
-            .repo
-            .approve_backchannel_authentication_grant(
-                &auth_req_id_hash,
-                &req.user_id,
-                qid_core::util::now_seconds(),
-            )
-            .await
+    let notification_token = if approved {
+        super::error_response_or_return!(
+            state
+                .repo
+                .approve_backchannel_authentication_grant(
+                    &auth_req_id_hash,
+                    &req.user_id,
+                    qid_core::util::now_seconds(),
+                )
+                .await
+        )
+    } else {
+        super::error_response_or_return!(
+            state
+                .repo
+                .deny_backchannel_authentication_grant(
+                    &auth_req_id_hash,
+                    &req.user_id,
+                    qid_core::util::now_seconds(),
+                )
+                .await
+        )
+    };
+    tracing::info!(
+        target: "audit",
+        event = "ciba.decision",
+        realm_id = %grant.realm_id,
+        client_id = %grant.client_id,
+        subject = %req.user_id,
+        decision = if approved { "approved" } else { "denied" },
     );
-    // In Ping mode, notify the client's backchannel notification endpoint asynchronously.
+    notify_ciba_client(state, &grant, &req.auth_req_id, notification_token).await;
+    Json(BackchannelAuthenticationApprovalResponse { approved }).into_response()
+}
+
+async fn notify_ciba_client<R: Repository>(
+    state: &SharedState<R>,
+    grant: &BackchannelAuthenticationGrant,
+    auth_req_id: &str,
+    notification_token: Option<ClientNotificationToken>,
+) {
     let realm = state
         .config
         .realms
@@ -266,7 +312,7 @@ pub async fn backchannel_authentication_approve<R: Repository>(
     if realm
         .as_ref()
         .is_some_and(|realm| realm.protocols.oauth.ciba.mode == CibaMode::Ping)
-        && client_notification_token.is_none()
+        && notification_token.is_none()
     {
         tracing::warn!(realm_id = %grant.realm_id, client_id = %grant.client_id,
             purpose = "ciba_notification", reason = "missing_notification_token",
@@ -279,14 +325,14 @@ pub async fn backchannel_authentication_approve<R: Repository>(
             .get_client_by_client_id(&RealmId::from(grant.realm_id.clone()), &grant.client_id)
             .await
         && let Some(endpoint) = client.backchannel_client_notification_endpoint
-        && let Some(notification_token) = client_notification_token.as_ref()
+        && let Some(notification_token) = notification_token.as_ref()
     {
         if client.realm_id != grant.realm_id {
             tracing::warn!(realm_id = %grant.realm_id, client_id = %grant.client_id,
                 purpose = "ciba_notification", reason = "realm_mismatch", "callback delivery skipped");
         } else {
             let policy = realm.client_callback_destinations.ciba_notification.clone();
-            let auth_req_id = req.auth_req_id.clone();
+            let auth_req_id = auth_req_id.to_string();
             let notification_token = notification_token.clone();
             let realm_id = grant.realm_id.clone();
             let client_id = grant.client_id.clone();
@@ -328,7 +374,6 @@ pub async fn backchannel_authentication_approve<R: Repository>(
             });
         }
     }
-    Json(BackchannelAuthenticationApprovalResponse { approved: true }).into_response()
 }
 
 fn parse_client_notification_token(value: Option<String>) -> QidResult<ClientNotificationToken> {
@@ -362,18 +407,18 @@ async fn authorize_ciba_browser_session<R: Repository>(
     state: &SharedState<R>,
     headers: &HeaderMap,
     grant: &BackchannelAuthenticationGrant,
-    approval_user_id: &str,
+    decision_user_id: &str,
 ) -> QidResult<()> {
     let user = state
         .repo
-        .get_user_by_id(approval_user_id)
+        .get_user_by_id(decision_user_id)
         .await?
         .ok_or_else(|| QidError::NotFound {
             resource: "user".to_string(),
         })?;
     if user.realm_id != grant.realm_id {
         return Err(QidError::Unauthorized {
-            message: "approval user realm does not match CIBA grant".to_string(),
+            message: "decision user realm does not match CIBA grant".to_string(),
         });
     }
     // Require a live browser session whose user and realm match the grant.
@@ -384,9 +429,9 @@ async fn authorize_ciba_browser_session<R: Repository>(
         });
     };
     let session = require_browser_session(state, headers, realm_cfg).await?;
-    if session.user_id != approval_user_id {
+    if session.user_id != decision_user_id {
         return Err(QidError::Unauthorized {
-            message: "session user does not match approval user".to_string(),
+            message: "session user does not match decision user".to_string(),
         });
     }
     if session.realm_id != grant.realm_id {
@@ -397,8 +442,8 @@ async fn authorize_ciba_browser_session<R: Repository>(
     Ok(())
 }
 
-/// Read-only approval context for the CIBA approval path. It returns the
-/// immutable stored target before approval and never mutates the grant.
+/// Read-only decision context for the CIBA authorization path. It returns the
+/// immutable stored target before approval or denial and never mutates the grant.
 pub async fn backchannel_authentication_context<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     headers: HeaderMap,
@@ -613,6 +658,11 @@ async fn load_ciba_grant<R: Repository>(
     if req.client_id.as_deref() != Some(grant.client_id.as_str()) {
         return Err(QidError::Unauthorized {
             message: "client_id does not match auth_req_id".to_string(),
+        });
+    }
+    if grant.denied_at.is_some() {
+        return Err(QidError::AccessDenied {
+            message: "CIBA authorization request was denied".to_string(),
         });
     }
     if grant.approved_at.is_none() {

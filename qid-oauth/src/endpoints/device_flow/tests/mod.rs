@@ -37,10 +37,10 @@ fn page_submission(html: &str) -> (String, String) {
     let handler = &script[json.byte_offset()..];
     assert!(handler.starts_with(";const approve="));
     assert!(handler.contains(
-        "fetch(request.path,{method:\"POST\",headers:{\"Content-Type\":\"application/json\"},body:JSON.stringify(request.body),credentials:\"same-origin\"})"
+        "fetch(path,{method:\"POST\",headers:{\"Content-Type\":\"application/json\"},body:JSON.stringify(request.body),credentials:\"same-origin\"})"
     ));
     (
-        request["path"].as_str().unwrap().to_string(),
+        request["approve_path"].as_str().unwrap().to_string(),
         serde_json::to_string(&request["body"]).unwrap(),
     )
 }

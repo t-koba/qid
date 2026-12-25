@@ -98,19 +98,56 @@ git worktree remove /tmp/qid-file-store-converter
 The converter leaves its input unchanged and creates a separate current-format
 file after validation. It rejects duplicate keys, unknown fields, and invalid or
 ambiguous records; it normalizes recognized record keys and legacy DCR counters.
-Recognized legacy AAuth enrollments are preserved but remain unusable for
-authentication; they can be listed or revoked through the existing admin paths.
-Do not discard identity records or bypass validation when conversion fails: keep
-the original backup and resolve only the documented prerequisite or data issue
-before retrying with a new output path.
+It preserves AAuth agent enrollment records unchanged and does not repair or
+normalize them. If a preserved enrollment fails current validation, the current
+daemon refuses to open the converted store.
 
-Configure `storage.primary.url` to the converted path and back up that
-current-format file before its first write. If conversion or startup fails before
+### Offline AAuth enrollment recovery
+
+Run this recovery only on a separate copy of a current-version store when
+`qidd` refuses to open it because stored AAuth agent enrollments fail current
+validation. The current-version tool retires only those AAuth enrollment records.
+It leaves its input unchanged, keeps valid enrollments and all other records
+unchanged, and rejects duplicate keys, unknown fields, noncanonical data, or any
+other legacy normalization. It validates the complete result with the current
+runtime parser before cutover, reports only the number of retired records, and
+creates a new output path that must not already exist.
+
+From the current qid checkout, stop all writers and recover onto a new path:
+
+```sh
+cargo run --locked --manifest-path qid-migrate/Cargo.toml \
+  --bin qid-file-store-retire-aauth -- \
+  --input /path/to/qid-current.json --output /path/to/qid-recovered.json
+```
+
+The tool creates a new output file only after full validation, and leaves its
+input unchanged. A partial write failure attempts to remove the new output file.
+On Unix, converter and recovery store files are requested
+with owner-only mode (`0600`); a restrictive umask may narrow it further. Run
+conversion, recovery and `qidd` as the dedicated service identity that must
+access the store. Other platforms use the filesystem's inherited access controls.
+
+Retired enrollments cannot be listed, revoked, or used for authentication, and
+the tool does not create revocation records. After cutover, re-enroll affected
+agents through the normal AAuth enrollment flow before they authenticate. The
+tool reports only a count, never identities or key material; determine which
+agents are affected from the pre-upgrade backup and normal enrollment records.
+Do not manually delete records, discard identity data, or bypass validation when
+conversion or recovery fails: keep the original backup and resolve only the
+documented prerequisite or data issue before retrying with a new output path.
+
+Configure `storage.primary.url` to the recovered path (or to
+`/path/to/qid-current.json` when no enrollment recovery is needed), and back up
+that current-format file before its first write. Keep the original pre-upgrade
+backup, the converted input, and a current-format backup before cutover until
+the new deployment is verified. If conversion, recovery, or startup fails before
 cutover, restore the old binary and configuration with the untouched original
-store; the current daemon intentionally cannot open that backup. After current
-qid has accepted writes, recover from a current-format backup instead of trying
-to reopen newer data with an older binary. Keep the original backup until the
-new deployment is verified and the normal backup policy covers the new file.
+store; the current daemon intentionally cannot open that unversioned backup.
+After current qid has accepted writes, recover from a current-format backup
+instead of trying to reopen newer data with an older binary. Keep the original
+backup until the new deployment is verified and the normal backup policy covers
+the new file.
 
 `qidd` runs SQL migrations during repository connect. For explicit migration planning:
 

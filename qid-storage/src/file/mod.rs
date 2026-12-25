@@ -585,6 +585,94 @@ fn ssf_set_replay_key(realm_id: &str, issuer: &str, stream_id: &str, jti: &str) 
     format!("{realm_id}\u{1f}{issuer}\u{1f}{stream_id}\u{1f}{jti}")
 }
 
+fn write_new_store_file(path: &std::path::Path, bytes: &[u8]) -> QidResult<()> {
+    use std::io::Write;
+
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent).map_err(|e| QidError::Internal {
+            message: format!("failed to create output directory: {e}"),
+        })?;
+    }
+    let mut file = staging::create_private_store_file(path).map_err(|e| {
+        if e.kind() == ErrorKind::AlreadyExists {
+            QidError::Config {
+                message: "output store path already exists".into(),
+            }
+        } else {
+            QidError::Internal {
+                message: format!("failed to create output store file: {e}"),
+            }
+        }
+    })?;
+    let write_result = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(error) = write_result {
+        let _ = std::fs::remove_file(path);
+        return Err(QidError::Internal {
+            message: format!("failed to write output store file: {error}"),
+        });
+    }
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        && let Ok(dir) = std::fs::File::open(parent)
+    {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
+/// Retire only AAuth agent enrollments failing current validation from a
+/// current-version file store, writing the validated result to a new path.
+///
+/// The input is read without modification. Output must not already exist.
+/// Other records must already be canonical current data; no other legacy
+/// normalization is performed. Returns the number of retired enrollments.
+pub fn retire_invalid_aauth_enrollments(
+    input: &std::path::Path,
+    output: &std::path::Path,
+) -> QidResult<u64> {
+    validate_store_path_not_in_stage_namespace(input)?;
+    validate_store_path_not_in_stage_namespace(output)?;
+    if input == output {
+        return Err(QidError::Config {
+            message: "input and output paths must be distinct".into(),
+        });
+    }
+    match std::fs::symlink_metadata(output) {
+        Ok(_) => {
+            return Err(QidError::Config {
+                message: "output store path already exists".into(),
+            });
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(QidError::Internal {
+                message: format!("failed to inspect output store path: {e}"),
+            });
+        }
+    }
+    let input_metadata = std::fs::metadata(input).map_err(|e| QidError::Internal {
+        message: format!("failed to inspect input store path: {e}"),
+    })?;
+    if !input_metadata.is_file() {
+        return Err(QidError::Config {
+            message: "input store path must be a regular file".into(),
+        });
+    }
+    // Prevent a concurrent writer from changing the source during recovery.
+    let _source_lock = acquire_process_lock(input)?;
+    let content = std::fs::read_to_string(input).map_err(|e| QidError::Internal {
+        message: format!("failed to read input store file: {e}"),
+    })?;
+    let (output_content, retired) = store_format::retire_invalid_aauth_enrollments(&content)?;
+    write_new_store_file(output, output_content.as_bytes())?;
+    Ok(retired)
+}
+
 mod index;
 mod process_lock;
 mod store_format;

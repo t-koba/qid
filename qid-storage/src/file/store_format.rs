@@ -69,7 +69,7 @@ pub(super) fn decode_current_store_bytes(bytes: &[u8]) -> Store {
     serde_json::from_value(document["store"].clone()).unwrap()
 }
 
-pub(super) fn parse_current_store(content: &str) -> QidResult<Store> {
+fn parse_current_store_value(content: &str) -> QidResult<serde_json::Value> {
     let root = parse_store_json(content)?;
     let serde_json::Value::Object(mut fields) = root else {
         return Err(QidError::Internal {
@@ -102,10 +102,18 @@ pub(super) fn parse_current_store(content: &str) -> QidResult<Store> {
             message: "failed to parse store file: unknown top-level field".into(),
         });
     }
-    let mut store: Store =
-        serde_json::from_value(store_value.clone()).map_err(|e| QidError::Internal {
-            message: format!("failed to parse store file: {e}"),
-        })?;
+    Ok(store_value)
+}
+
+fn deserialize_current_store(store_value: &serde_json::Value) -> QidResult<Store> {
+    serde_json::from_value(store_value.clone()).map_err(|e| QidError::Internal {
+        message: format!("failed to parse store file: {e}"),
+    })
+}
+
+pub(super) fn parse_current_store(content: &str) -> QidResult<Store> {
+    let store_value = parse_current_store_value(content)?;
+    let mut store = deserialize_current_store(&store_value)?;
     if index_loaded_store(&mut store)? {
         return Err(QidError::Config {
             message:
@@ -123,4 +131,42 @@ pub(super) fn parse_current_store(content: &str) -> QidResult<Store> {
         });
     }
     Ok(store)
+}
+
+/// Retire only AAuth enrollments failing current validation, reject any other
+/// difference from canonical current data, and validate the resulting document
+/// with the same parser used at runtime.
+pub(super) fn retire_invalid_aauth_enrollments(content: &str) -> QidResult<(String, u64)> {
+    let mut store_value = parse_current_store_value(content)?;
+    let mut store = deserialize_current_store(&store_value)?;
+    let invalid_keys: Vec<String> = store
+        .aauth_agent_enrollments
+        .iter()
+        .filter(|(_, enrollment)| enrollment.validate().is_err())
+        .map(|(key, _)| key.clone())
+        .collect();
+    for key in &invalid_keys {
+        store.aauth_agent_enrollments.remove(key);
+    }
+    let canonical = serde_json::to_value(&store).map_err(|e| QidError::Internal {
+        message: format!("failed to serialize store: {e}"),
+    })?;
+    if let Some(enrollments) = store_value
+        .get_mut("aauth_agent_enrollments")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        for key in &invalid_keys {
+            enrollments.remove(key);
+        }
+    }
+    if canonical != store_value {
+        return Err(QidError::Internal {
+            message:
+                "store file contains unknown fields, normalization, or noncanonical data outside retired AAuth enrollments"
+                    .into(),
+        });
+    }
+    let output = encode_store_document(&store)?;
+    parse_current_store(&output)?;
+    Ok((output, invalid_keys.len() as u64))
 }

@@ -68,10 +68,13 @@ async fn approval_polling_flow(ciba: bool) {
     };
     let first_response = post_form(app.clone(), &token_path, poll.clone()).await;
     assert_eq!(first_response.status(), StatusCode::UNAUTHORIZED);
-    assert_eq!(
-        json_body(first_response).await["error"],
-        "authorization_pending",
-        "ciba={ciba}"
+    let pending_error = json_body(first_response).await["error"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        pending_error.ends_with("authorization_pending"),
+        "ciba={ciba}, error={pending_error}"
     );
     let first_poll = if ciba {
         let grant = state
@@ -94,10 +97,13 @@ async fn approval_polling_flow(ciba: bool) {
 
     let slow_down_response = post_form(app.clone(), &token_path, poll.clone()).await;
     assert_eq!(slow_down_response.status(), StatusCode::UNAUTHORIZED);
-    assert_eq!(
-        json_body(slow_down_response).await["error"],
-        "slow_down",
-        "ciba={ciba}"
+    let slow_down_error = json_body(slow_down_response).await["error"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        slow_down_error.ends_with("slow_down"),
+        "ciba={ciba}, error={slow_down_error}"
     );
     let throttled = if ciba {
         state

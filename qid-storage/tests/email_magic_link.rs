@@ -379,7 +379,7 @@ async fn contract(repo: &impl Repository) {
         assert!(redeem(repo, &base, &base.code_hash, 150, 3).await.is_none());
         assert_eq!(row(repo, &base.id).await, base);
     }
-    change(Some(base.address.clone()), true).await.unwrap();
+    let (_, owner) = change(Some(base.address.clone()), true).await.unwrap();
     // Wrong/missing/malformed binding proofs never spend attempts, even beyond the cap.
     for _ in 0..4 {
         for candidate in [

@@ -61,6 +61,17 @@ macro_rules! fenced_insert {
     };
 }
 
+// Keep validated parent rows stable until the dependent write commits.
+// SQLite's BEGIN IMMEDIATE already excludes other writers.
+macro_rules! for_share {
+    ($repo:expr, $select:literal) => {
+        match $repo.database_kind {
+            SqlDatabaseKind::Sqlite => $select,
+            SqlDatabaseKind::Postgres => concat!($select, " FOR SHARE"),
+        }
+    };
+}
+
 mod admin;
 mod audit;
 mod ciam;

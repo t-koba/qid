@@ -82,14 +82,10 @@ impl WorkloadRepository for SqlRepository {
         let mut tx = self
             .begin_write("BEGIN ISOLATION LEVEL READ COMMITTED")
             .await?;
-        let workload: Option<(String, String)> = sqlx::query_as(match self.database_kind {
-            SqlDatabaseKind::Sqlite => {
-                "SELECT realm_id, spiffe_id FROM workload_identities WHERE id = $1"
-            }
-            SqlDatabaseKind::Postgres => {
-                "SELECT realm_id, spiffe_id FROM workload_identities WHERE id = $1 FOR SHARE"
-            }
-        })
+        let workload: Option<(String, String)> = sqlx::query_as(for_share!(
+            self,
+            "SELECT realm_id, spiffe_id FROM workload_identities WHERE id = $1"
+        ))
         .bind(&certificate.workload_id)
         .fetch_optional(&mut *tx)
         .await

@@ -567,7 +567,11 @@ tuple, which is the SQL primary key
 Model types: `CustomDomain`, `CiamBrand`, `AppCatalogEntry`,
 `MarketplaceConnector`, `UsageBillingEvent`, `ComplianceEvidencePack`,
 `DelegatedTenantAdmin`. The owner is the tenant (`tenant_id`); several writes
-also require the referenced realm to belong to that tenant.
+also require the referenced realm to belong to that tenant. The realm checks
+for domains, brands, catalog entries and delegated administrators, and the
+catalog's client and connector checks, hold through the write. File uses the
+store write lock, SQLite an immediate transaction and PostgreSQL shared row
+locks on the referenced records.
 
 | write | owner key | identity key | mutable fields | same-owner collision | enforcement (file) |
 |---|---|---|---|---|---|

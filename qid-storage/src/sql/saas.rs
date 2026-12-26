@@ -2,6 +2,25 @@ use async_trait::async_trait;
 
 use super::*;
 
+impl SqlRepository {
+    // Realm deletion locks the parent before removing its children. Keep
+    // the tenant we validate stable until this write has committed.
+    async fn lock_realm_tenant(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+        realm: &str,
+    ) -> QidResult<Option<String>> {
+        sqlx::query_scalar(for_share!(
+            self,
+            "SELECT tenant_id FROM realms WHERE id = $1"
+        ))
+        .bind(realm)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(storage_to_qid_error)
+    }
+}
+
 #[async_trait]
 impl SaasRepository for SqlRepository {
     async fn list_saas_tenant_ids(&self) -> QidResult<Vec<String>> {
@@ -29,14 +48,12 @@ impl SaasRepository for SqlRepository {
 
     async fn store_custom_domain(&self, domain: &CustomDomain) -> QidResult<()> {
         domain.validate()?;
-        let realm_tenant: Option<(String,)> =
-            sqlx::query_as("SELECT tenant_id FROM realms WHERE id = $1")
-                .bind(&domain.realm_id)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(storage_to_qid_error)?;
+        let mut tx = self
+            .begin_write("BEGIN ISOLATION LEVEL READ COMMITTED")
+            .await?;
+        let realm_tenant = self.lock_realm_tenant(&mut tx, &domain.realm_id).await?;
         crate::domain::validate_realm_placement(
-            realm_tenant.as_ref().map(|(tenant,)| tenant.as_str()),
+            realm_tenant.as_deref(),
             &domain.tenant_id,
             crate::domain::resource::CUSTOM_DOMAIN,
         )?;
@@ -57,13 +74,14 @@ impl SaasRepository for SqlRepository {
         .bind(domain.certificate_expires_at.map(|value| value as i64))
         .bind(domain.certificate_renew_after.map(|value| value as i64))
         .bind(domain.last_verified_at.map(|value| value as i64))
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(storage_to_qid_error)?;
         crate::ownership::ensure_upsert_applied(
             result.rows_affected(),
             crate::domain::conflict::custom_domain_other_tenant,
-        )
+        )?;
+        tx.commit().await.map_err(storage_to_qid_error)
     }
 
     async fn list_custom_domains(&self, tenant_id: &str) -> QidResult<Vec<CustomDomain>> {
@@ -88,14 +106,12 @@ impl SaasRepository for SqlRepository {
 
     async fn store_ciam_brand(&self, brand: &CiamBrand) -> QidResult<()> {
         brand.validate()?;
-        let realm_tenant: Option<(String,)> =
-            sqlx::query_as("SELECT tenant_id FROM realms WHERE id = $1")
-                .bind(&brand.realm_id)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(storage_to_qid_error)?;
+        let mut tx = self
+            .begin_write("BEGIN ISOLATION LEVEL READ COMMITTED")
+            .await?;
+        let realm_tenant = self.lock_realm_tenant(&mut tx, &brand.realm_id).await?;
         crate::domain::validate_realm_placement(
-            realm_tenant.as_ref().map(|(tenant,)| tenant.as_str()),
+            realm_tenant.as_deref(),
             &brand.tenant_id,
             crate::domain::resource::CIAM_BRAND,
         )?;
@@ -114,13 +130,14 @@ impl SaasRepository for SqlRepository {
         .bind(&brand.support_uri)
         .bind(&brand.terms_version)
         .bind(brand.active as i64)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(storage_to_qid_error)?;
         crate::ownership::ensure_upsert_applied(
             result.rows_affected(),
             crate::domain::conflict::ciam_brand_other_tenant,
-        )
+        )?;
+        tx.commit().await.map_err(storage_to_qid_error)
     }
 
     async fn list_ciam_brands(&self, tenant_id: &str) -> QidResult<Vec<CiamBrand>> {
@@ -144,19 +161,18 @@ impl SaasRepository for SqlRepository {
     }
 
     async fn store_app_catalog_entry(&self, entry: &AppCatalogEntry) -> QidResult<()> {
-        let realm_tenant: Option<(String,)> =
-            sqlx::query_as("SELECT tenant_id FROM realms WHERE id = $1")
-                .bind(&entry.realm_id)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(storage_to_qid_error)?;
+        let mut tx = self
+            .begin_write("BEGIN ISOLATION LEVEL READ COMMITTED")
+            .await?;
+        let realm_tenant = self.lock_realm_tenant(&mut tx, &entry.realm_id).await?;
         let oidc_client_exists = if let Some(oidc_client_id) = &entry.oidc_client_id {
-            sqlx::query_as::<_, (String,)>(
-                "SELECT id FROM clients WHERE realm_id = $1 AND client_id = $2",
-            )
+            sqlx::query_as::<_, (String,)>(for_share!(
+                self,
+                "SELECT id FROM clients WHERE realm_id = $1 AND client_id = $2"
+            ))
             .bind(&entry.realm_id)
             .bind(oidc_client_id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *tx)
             .await
             .map_err(storage_to_qid_error)?
             .is_some()
@@ -167,10 +183,9 @@ impl SaasRepository for SqlRepository {
             &entry.marketplace_connector_id
         {
             sqlx::query_as(
-                    "SELECT tenant_id, connector_type, config_json FROM marketplace_connectors WHERE id = $1",
-                )
+                    for_share!(self, "SELECT tenant_id, connector_type, config_json FROM marketplace_connectors WHERE id = $1"))
                 .bind(connector_id)
-                .fetch_optional(&self.pool)
+                .fetch_optional(&mut *tx)
                 .await
                 .map_err(storage_to_qid_error)?
         } else {
@@ -191,7 +206,7 @@ impl SaasRepository for SqlRepository {
         crate::domain::validate_app_catalog_entry(
             entry,
             crate::domain::AppCatalogFacts {
-                realm_tenant: realm_tenant.as_ref().map(|(tenant,)| tenant.as_str()),
+                realm_tenant: realm_tenant.as_deref(),
                 oidc_client_exists,
                 connector: connector_row
                     .as_ref()
@@ -218,14 +233,14 @@ impl SaasRepository for SqlRepository {
         .bind(&entry.saml_entity_id)
         .bind(entry.scim_enabled as i64)
         .bind(&entry.marketplace_connector_id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(|error| {
             unique_violation_to_qid_error(error, || QidError::Conflict {
                 message: crate::domain::conflict::app_catalog_entry(),
             })
         })?;
-        Ok(())
+        tx.commit().await.map_err(storage_to_qid_error)
     }
 
     async fn list_app_catalog_entries(&self, tenant_id: &str) -> QidResult<Vec<AppCatalogEntry>> {
@@ -376,16 +391,13 @@ impl SaasRepository for SqlRepository {
 
     async fn store_delegated_tenant_admin(&self, admin: &DelegatedTenantAdmin) -> QidResult<()> {
         admin.validate()?;
+        let mut tx = self
+            .begin_write("BEGIN ISOLATION LEVEL READ COMMITTED")
+            .await?;
         let mut realm_tenants: Vec<Option<String>> =
             Vec::with_capacity(admin.allowed_realm_ids.len());
         for realm_id in &admin.allowed_realm_ids {
-            realm_tenants.push(
-                sqlx::query_scalar("SELECT tenant_id FROM realms WHERE id = $1")
-                    .bind(realm_id)
-                    .fetch_optional(&self.pool)
-                    .await
-                    .map_err(storage_to_qid_error)?,
-            );
+            realm_tenants.push(self.lock_realm_tenant(&mut tx, realm_id).await?);
         }
         crate::domain::validate_delegated_admin_realms(
             &admin.tenant_id,
@@ -405,13 +417,14 @@ impl SaasRepository for SqlRepository {
         .bind(admin.granted_at as i64)
         .bind(admin.expires_at.map(|value| value as i64))
         .bind(admin.revoked as i64)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(storage_to_qid_error)?;
         crate::ownership::ensure_upsert_applied(
             result.rows_affected(),
             crate::domain::conflict::delegated_admin_foreign_or_revoked,
-        )
+        )?;
+        tx.commit().await.map_err(storage_to_qid_error)
     }
 
     async fn list_delegated_tenant_admins(

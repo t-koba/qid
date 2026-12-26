@@ -61,21 +61,21 @@ async fn postgres_oauth_target_migration_retires_legacy_null_bindings() {
     assert_eq!(removed, 1, "OAuth target migration must be pending");
     repo.migrate().await.unwrap();
 
-    let code: (i64, String, Option<String>, Option<String>) = sqlx::query_as(
+    let code: (i32, String, Option<String>, Option<String>) = sqlx::query_as(
         "SELECT used, resource, id_token_verified_claims, userinfo_verified_claims FROM authorization_codes WHERE code_hash = 'code'",
     )
     .fetch_one(&pool)
     .await
     .unwrap();
     assert_eq!(code, (1, "[]".into(), None, None));
-    let family: (i64, String, String, Option<String>) = sqlx::query_as(
+    let family: (i32, String, String, Option<String>) = sqlx::query_as(
         "SELECT revoked, audience, resource, userinfo_verified_claims FROM token_families WHERE id = 'family'",
     )
     .fetch_one(&pool)
     .await
     .unwrap();
     assert_eq!(family, (1, "[]".into(), "[]".into(), None));
-    let token: (i64, String, String) =
+    let token: (i32, String, String) =
         sqlx::query_as("SELECT revoked, audience, resource FROM access_tokens WHERE jti = 'token'")
             .fetch_one(&pool)
             .await

@@ -602,6 +602,7 @@ unversioned store, see [file-store upgrade](operations.md#one-time-file-store-up
 
 - `immediate`: default; every mutation is flushed durably before returning.
 - `interval_ms(N)`: mutations mark the store dirty and a background task flushes at the interval; `qidd` also flushes during graceful shutdown.
+  Session revocation and OIDC logout delivery changes always commit before returning, even in interval mode.
 
 An explicit `url` takes precedence over `url_env`, which is ignored when `url`
 is configured. A configured `url` must not be blank, even when `url_env` is also set. A configured `url_env` is required: the

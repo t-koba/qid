@@ -43,24 +43,10 @@ impl SessionRepository for FileRepository {
     }
 
     async fn revoke_session(&self, id: &str, realm_scope: Option<&str>) -> QidResult<bool> {
-        let mut store = self.store.write().await;
-        let Some(session) = store
-            .sessions
-            .get_mut(id)
-            .filter(|s| realm_scope.is_none_or(|realm| s.realm_id == realm))
-        else {
-            return Ok(false);
-        };
-        if session.revoked {
-            return Ok(false);
-        }
-        session.revoked = true;
-        let realm_id = session.realm_id.clone();
-        let user_id = session.user_id.clone();
-        drop(store);
-        self.save().await?;
-        crate::traits::publish_session_revoked(realm_id, user_id, id);
-        Ok(true)
+        Ok(self
+            .commit_revocation(id, realm_scope, None, &[], 0)
+            .await?
+            .is_revoked())
     }
 
     async fn list_sessions(

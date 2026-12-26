@@ -332,6 +332,11 @@ impl FileRepository {
         content: &str,
         cancelled: impl FnOnce() -> bool,
     ) -> QidResult<()> {
+        if self.read_only {
+            return Err(QidError::Internal {
+                message: "read-only file repository cannot persist".into(),
+            });
+        }
         // Only clean up a file we created. Keep ownership with blocking I/O so
         // dropping the future cannot strand a stage or race an in-flight rename.
         struct Stage {

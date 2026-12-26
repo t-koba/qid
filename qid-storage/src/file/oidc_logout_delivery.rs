@@ -10,7 +10,12 @@ impl FileRepository {
     /// Commit a store candidate before publishing it to readers. This operation
     /// forces a durable write even for interval-flush repositories; dropping
     /// the caller cannot cancel the transaction or expose an uncommitted queue.
-    async fn mutate_logout_store<T, D, F>(&self, detect: D, mutate: F) -> QidResult<Option<T>>
+    async fn mutate_logout_store<T, D, F>(
+        &self,
+        detect: D,
+        mutate: F,
+        committed: fn(&T),
+    ) -> QidResult<Option<T>>
     where
         T: Send + 'static,
         D: FnOnce(&Store) -> bool + Send + 'static,
@@ -26,60 +31,67 @@ impl FileRepository {
             let mut candidate = store.clone();
             let result = mutate(&mut candidate)?;
             let content = encode_store_document(&candidate)?;
-            if let Err(error) = repo.write_store_content_locked(&save, &content).await {
-                // A write failure before rename leaves the old state. If a
-                // failure is reported after rename, keep the live view aligned
-                // with the durable file but return the uncertain outcome.
-                if tokio::fs::read(&repo.path).await.ok().as_deref() == Some(content.as_bytes()) {
-                    *store = candidate;
-                    repo.dirty.store(false, Ordering::Release);
-                }
-                return Err(error);
+            let write = repo.write_store_content_locked(&save, &content).await;
+            // Only publish after rename. A reported post-rename failure still
+            // needs to reach readers and subscribers, but remains an error.
+            if write.is_ok()
+                || tokio::fs::read(&repo.path).await.ok().as_deref() == Some(content.as_bytes())
+            {
+                *store = candidate;
+                repo.dirty.store(false, Ordering::Release);
+                drop(store);
+                drop(save);
+                committed(&result);
             }
-            *store = candidate;
-            repo.dirty.store(false, Ordering::Release);
+            write?;
             Ok(Some(result))
         })
         .await
         .map_err(|error| QidError::Internal {
-            message: format!("OIDC logout delivery storage task failed: {error}"),
+            message: format!("logout storage task failed: {error}"),
         })?
     }
-}
 
-#[async_trait]
-impl OidcLogoutDeliveryRepository for FileRepository {
-    async fn revoke_session_and_enqueue_oidc_logout_deliveries(
+    /// Plain revocation is the same transaction without recipients.
+    pub(super) async fn commit_revocation(
         &self,
         session_id: &str,
-        realm_id: &str,
+        realm_scope: Option<&str>,
         expected_family_ids: Option<&[String]>,
         deliveries: &[OidcLogoutDeliveryRecord],
         max_pending_deliveries: usize,
     ) -> QidResult<OidcLogoutRevocationResult> {
-        crate::traits::validate_oidc_logout_delivery_batch(session_id, realm_id, deliveries)?;
-        let (detect_id, detect_realm) = (session_id.to_owned(), realm_id.to_owned());
-        let event_session_id = session_id.to_owned();
-        let event_realm_id = realm_id.to_owned();
+        let detect_id = session_id.to_owned();
+        let realm_scope = realm_scope.map(str::to_owned);
         let session_id = session_id.to_owned();
-        let realm_id = realm_id.to_owned();
         let deliveries = deliveries.to_vec();
         let expected_family_ids = expected_family_ids.map(<[String]>::to_vec);
         let result = self
             .mutate_logout_store(
                 move |store| {
-                    store
-                        .sessions
-                        .get(&detect_id)
-                        .is_some_and(|session| session.realm_id == detect_realm && !session.revoked)
+                    store.sessions.get(&detect_id).is_some_and(|session| {
+                        !session.revoked
+                            && realm_scope
+                                .as_ref()
+                                .is_none_or(|id| &session.realm_id == id)
+                    })
                 },
                 move |store| {
+                    let session =
+                        store
+                            .sessions
+                            .get_mut(&session_id)
+                            .ok_or_else(|| QidError::Internal {
+                                message: "session changed during atomic OIDC logout admission"
+                                    .into(),
+                            })?;
+                    let realm_id = &session.realm_id;
                     if let Some(mut expected_family_ids) = expected_family_ids {
                         let mut current_family_ids: Vec<_> = store
                             .token_families
                             .values()
                             .filter(|family| {
-                                family.realm_id == realm_id
+                                &family.realm_id == realm_id
                                     && family.session_id.as_deref() == Some(session_id.as_str())
                             })
                             .map(|family| family.id.clone())
@@ -94,7 +106,7 @@ impl OidcLogoutDeliveryRepository for FileRepository {
                         && store
                             .oidc_logout_deliveries
                             .values()
-                            .filter(|delivery| delivery.realm_id == realm_id)
+                            .filter(|delivery| &delivery.realm_id == realm_id)
                             .count()
                             .saturating_add(deliveries.len())
                             > max_pending_deliveries;
@@ -107,13 +119,6 @@ impl OidcLogoutDeliveryRepository for FileRepository {
                             message: "OIDC logout delivery ID already exists".into(),
                         });
                     }
-                    let session = store
-                        .sessions
-                        .get_mut(&session_id)
-                        .filter(|session| session.realm_id == realm_id && !session.revoked)
-                        .ok_or_else(|| QidError::Internal {
-                            message: "session changed during atomic OIDC logout admission".into(),
-                        })?;
                     session.revoked = true;
                     let revoked = session.clone();
                     if over_capacity {
@@ -134,36 +139,42 @@ impl OidcLogoutDeliveryRepository for FileRepository {
                     }
                     Ok(OidcLogoutRevocationResult::Revoked(Box::new(revoked)))
                 },
+                |result| {
+                    if let OidcLogoutRevocationResult::Revoked(session)
+                    | OidcLogoutRevocationResult::RevokedDeliveriesNotAdmitted(session) = result
+                    {
+                        crate::traits::publish_session_revoked(
+                            session.realm_id.clone(),
+                            session.user_id.clone(),
+                            &session.id,
+                        );
+                    }
+                },
             )
-            .await;
-        let result = match result {
-            Ok(result) => result,
-            Err(error) => {
-                let store = self.store.read().await;
-                if let Some(session) = store.sessions.get(&event_session_id)
-                    && session.realm_id == event_realm_id
-                    && session.revoked
-                {
-                    crate::traits::publish_session_revoked(
-                        session.realm_id.clone(),
-                        session.user_id.clone(),
-                        &session.id,
-                    );
-                }
-                return Err(error);
-            }
-        };
-        let result = result.unwrap_or(OidcLogoutRevocationResult::SessionUnavailable);
-        if let OidcLogoutRevocationResult::Revoked(session)
-        | OidcLogoutRevocationResult::RevokedDeliveriesNotAdmitted(session) = &result
-        {
-            crate::traits::publish_session_revoked(
-                session.realm_id.clone(),
-                session.user_id.clone(),
-                &session.id,
-            );
-        }
-        Ok(result)
+            .await?;
+        Ok(result.unwrap_or(OidcLogoutRevocationResult::SessionUnavailable))
+    }
+}
+
+#[async_trait]
+impl OidcLogoutDeliveryRepository for FileRepository {
+    async fn revoke_session_and_enqueue_oidc_logout_deliveries(
+        &self,
+        session_id: &str,
+        realm_id: &str,
+        expected_family_ids: Option<&[String]>,
+        deliveries: &[OidcLogoutDeliveryRecord],
+        max_pending_deliveries: usize,
+    ) -> QidResult<OidcLogoutRevocationResult> {
+        crate::traits::validate_oidc_logout_delivery_batch(session_id, realm_id, deliveries)?;
+        self.commit_revocation(
+            session_id,
+            Some(realm_id),
+            expected_family_ids,
+            deliveries,
+            max_pending_deliveries,
+        )
+        .await
     }
 
     async fn claim_oidc_logout_deliveries(
@@ -239,6 +250,7 @@ impl OidcLogoutDeliveryRepository for FileRepository {
                 }
                 Ok(claimed)
             },
+            |_| {},
         )
         .await
         .map(|result| result.unwrap_or_default())
@@ -290,6 +302,7 @@ impl OidcLogoutDeliveryRepository for FileRepository {
                 store.oidc_logout_delivery_due.insert((available_at, id));
                 Ok(())
             },
+            |_| {},
         )
         .await
         .map(|result| result.is_some())
@@ -321,6 +334,7 @@ impl OidcLogoutDeliveryRepository for FileRepository {
                     .remove(&(delivery.expires_at, id));
                 Ok(())
             },
+            |_| {},
         )
         .await
         .map(|result| result.is_some())
@@ -365,6 +379,7 @@ impl OidcLogoutDeliveryRepository for FileRepository {
                 }
                 Ok(expired.len() as u64)
             },
+            |_| {},
         )
         .await
         .map(|result| result.unwrap_or_default())

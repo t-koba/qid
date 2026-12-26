@@ -48,6 +48,45 @@ async fn realm_capacity_commits_local_revocation_without_admitting_batch_and_rec
 }
 
 #[tokio::test]
+async fn plain_revocation_retries_after_failed_write_and_survives_reopen() {
+    let (file, repo) = TestFile::new().await;
+    let original = session("retry", "realm");
+    repo.create_session(&original).await.unwrap();
+    let (entered, resume) = pause_next_write(&repo, true);
+    let (failed, ()) = tokio::join!(
+        repo.revoke_session(&original.id, Some(&original.realm_id)),
+        async {
+            entered.await.unwrap();
+            resume.send(()).unwrap();
+        }
+    );
+    assert!(failed.is_err());
+    assert!(
+        !repo
+            .get_session(&original.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .revoked
+    );
+    assert!(
+        repo.revoke_session(&original.id, Some(&original.realm_id))
+            .await
+            .unwrap()
+    );
+    repo.close().await.unwrap();
+    let reopened = file.reopen().await;
+    assert!(
+        reopened
+            .get_session(&original.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .revoked
+    );
+}
+
+#[tokio::test]
 async fn failed_outbox_persistence_does_not_revoke_the_session() {
     let (file, repo) = TestFile::new().await;
     repo.create_session(&session("session-1", "realm-1"))

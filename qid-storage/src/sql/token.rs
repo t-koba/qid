@@ -184,6 +184,71 @@ impl SqlRepository {
 
 #[async_trait]
 impl TokenRepository for SqlRepository {
+    async fn cleanup_expired_sessions(&self, now: u64, limit: u32) -> QidResult<u64> {
+        self.cleanup_expired_rows(
+            now,
+            limit,
+            "DELETE FROM sessions WHERE id IN (SELECT id FROM sessions
+             WHERE absolute_expires_at >= 0 AND absolute_expires_at < $1
+             ORDER BY absolute_expires_at, id LIMIT $2)",
+        )
+        .await
+    }
+
+    async fn cleanup_expired_token_families(&self, now: u64, limit: u32) -> QidResult<u64> {
+        macro_rules! candidates {
+            () => {
+                "SELECT f.id FROM token_families f
+                WHERE f.refresh_expires_at BETWEEN 0 AND $1
+                AND NOT EXISTS (SELECT 1 FROM sessions WHERE id = f.session_id)
+                AND NOT EXISTS (SELECT 1 FROM access_tokens WHERE family_id = f.id)
+                ORDER BY f.refresh_expires_at, f.id LIMIT $2"
+            };
+        }
+        if matches!(self.database_kind, SqlDatabaseKind::Sqlite) {
+            return self
+                .cleanup_expired_rows(
+                    now,
+                    limit,
+                    concat!(
+                        "DELETE FROM token_families WHERE id IN (",
+                        candidates!(),
+                        ")"
+                    ),
+                )
+                .await;
+        }
+        if !crate::domain::validate_cleanup_bound(now, limit)? {
+            return Ok(0);
+        }
+        // Exclude new FK references and recheck in a fresh statement snapshot:
+        // a concurrent token insert may have committed while acquiring the locks.
+        let mut tx = self.pool.begin().await.map_err(storage_to_qid_error)?;
+        let ids = sqlx::query_scalar::<_, String>(concat!(candidates!(), " FOR UPDATE"))
+            .bind(now as i64)
+            .bind(i64::from(limit))
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(storage_to_qid_error)?;
+        let count = if ids.is_empty() {
+            0
+        } else {
+            sqlx::query(
+                "DELETE FROM token_families f
+              WHERE f.id IN (SELECT jsonb_array_elements_text($1::text::jsonb))
+              AND NOT EXISTS (SELECT 1 FROM access_tokens WHERE family_id = f.id)
+              AND NOT EXISTS (SELECT 1 FROM sessions WHERE id = f.session_id)",
+            )
+            .bind(serde_json::Value::from(ids).to_string())
+            .execute(&mut *tx)
+            .await
+            .map_err(storage_to_qid_error)?
+            .rows_affected()
+        };
+        tx.commit().await.map_err(storage_to_qid_error)?;
+        Ok(count)
+    }
+
     async fn cleanup_expired_authorization_codes(&self, now: u64, limit: u32) -> QidResult<u64> {
         self.cleanup_expired_rows(
             now,

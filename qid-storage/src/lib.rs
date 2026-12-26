@@ -250,6 +250,8 @@ delegate!(SessionRepository {
 });
 
 delegate!(TokenRepository {
+    cleanup_expired_sessions(&self, now: u64, limit: u32) -> QidResult<u64>;
+    cleanup_expired_token_families(&self, now: u64, limit: u32) -> QidResult<u64>;
     cleanup_expired_authorization_codes(&self, now:u64, limit:u32) -> QidResult<u64>;
     cleanup_expired_verified_claims_selectors(&self, now:u64, limit:u32) -> QidResult<u64>;
     cleanup_expired_device_authorization_grants(&self, now:u64, limit:u32) -> QidResult<u64>;

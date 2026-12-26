@@ -142,6 +142,22 @@ async fn concurrent_family_admission_and_logout_share_the_session_lock() {
             revoked: false,
             userinfo_verified_claims: None,
         };
+        let mut detached = family.clone();
+        detached.id = "detached".into();
+        detached.session_id = None;
+        repo.create_token_family(&detached).await.unwrap();
+        assert_eq!(
+            repo.cleanup_expired_token_families(now + 3599, 1)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            repo.cleanup_expired_token_families(now + 3600, 1)
+                .await
+                .unwrap(),
+            1
+        );
         let barrier = Arc::new(tokio::sync::Barrier::new(3));
         let issue_repo = repo.clone();
         let issue_barrier = barrier.clone();

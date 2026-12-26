@@ -288,6 +288,19 @@ async fn cleanup_file_protocol_state(
         repo.cleanup_expired_access_tokens(now, batch_limit).await,
     );
     report(
+        "sessions",
+        repo.cleanup_expired_sessions(now, batch_limit).await,
+    );
+    report(
+        "refresh families",
+        repo.cleanup_expired_token_families(now, batch_limit).await,
+    );
+    report(
+        "refresh selectors",
+        repo.cleanup_expired_verified_claims_selectors(now, batch_limit)
+            .await,
+    );
+    report(
         "device grants",
         repo.cleanup_expired_device_authorization_grants(now, batch_limit)
             .await,

@@ -55,6 +55,24 @@ impl FileRepository {
         rows: fn(&mut Store) -> &mut HashMap<String, T>,
         expiry: fn(&String, &T) -> QidResult<u64>,
     ) -> QidResult<u64> {
+        self.remove_batch(
+            now,
+            limit,
+            rows,
+            move |store| bounded_expired_keys(rows(store).iter(), now, limit, expiry),
+            |_, _| {},
+        )
+        .await
+    }
+
+    async fn remove_batch<T: Send + 'static>(
+        &self,
+        now: u64,
+        limit: u32,
+        rows: fn(&mut Store) -> &mut HashMap<String, T>,
+        select: impl FnOnce(&mut Store) -> QidResult<Vec<String>> + Send + 'static,
+        committed: fn(&mut Store, T),
+    ) -> QidResult<u64> {
         if !crate::domain::validate_cleanup_bound(now, limit)? {
             return Ok(0);
         }
@@ -62,8 +80,8 @@ impl FileRepository {
         tokio::spawn(async move {
             let save_guard = repo.save_lock.lock().await;
             let mut store = repo.store.write().await;
+            let expired = select(&mut store)?;
             let map = rows(&mut store);
-            let expired = bounded_expired_keys(map.iter(), now, limit, expiry)?;
             if expired.is_empty() {
                 return Ok(0);
             }
@@ -80,7 +98,11 @@ impl FileRepository {
                 rows(&mut store).extend(removed);
                 return Err(error);
             }
-            Ok(removed.len() as u64)
+            let count = removed.len() as u64;
+            for (_, row) in removed {
+                committed(&mut store, row);
+            }
+            Ok(count)
         })
         .await
         .map_err(|_| QidError::Internal {
@@ -99,7 +121,12 @@ impl Store {
             }
             crate::domain::validate_authorization_code(code)?;
         }
-        for family in self.token_families.values() {
+        for (id, family) in &self.token_families {
+            if id != &family.id {
+                return Err(QidError::Config {
+                    message: "invalid stored token family binding".into(),
+                });
+            }
             crate::domain::validate_token_family(family)?;
             self.selectors.add_family(family);
         }
@@ -229,6 +256,43 @@ impl FileRepository {
 
 #[async_trait]
 impl TokenRepository for FileRepository {
+    async fn cleanup_expired_sessions(&self, now: u64, limit: u32) -> QidResult<u64> {
+        self.cleanup_expired_rows(
+            now,
+            limit,
+            |s| &mut s.sessions,
+            |_, session| Ok(session.absolute_expires_at.saturating_add(1)),
+        )
+        .await
+    }
+
+    async fn cleanup_expired_token_families(&self, now: u64, limit: u32) -> QidResult<u64> {
+        self.remove_batch(
+            now,
+            limit,
+            |s| &mut s.token_families,
+            move |store| {
+                let linked: std::collections::HashSet<_> = store
+                    .access_tokens
+                    .values()
+                    .filter_map(|token| token.family_id.as_ref())
+                    .collect();
+                let candidates = store.token_families.iter().filter(|(id, family)| {
+                    !linked.contains(*id)
+                        && !family
+                            .session_id
+                            .as_ref()
+                            .is_some_and(|sid| store.sessions.contains_key(sid))
+                });
+                bounded_expired_keys(candidates, now, limit, |_, family| {
+                    Ok(family.refresh_expires_at)
+                })
+            },
+            |store, mut family| store.selectors.clear_family(&mut family),
+        )
+        .await
+    }
+
     async fn cleanup_expired_authorization_codes(&self, now: u64, limit: u32) -> QidResult<u64> {
         self.cleanup_expired_rows(
             now,
@@ -472,6 +536,15 @@ impl TokenRepository for FileRepository {
             &token.realm_id,
             &token.client_id,
         )?;
+        if token
+            .family_id
+            .as_ref()
+            .is_some_and(|id| !store.token_families.contains_key(id))
+        {
+            return Err(QidError::Storage {
+                message: "access token family not found".into(),
+            });
+        }
         if store.access_tokens.contains_key(&token.jti) {
             return Err(QidError::Storage {
                 message: format!("duplicate token {}", token.jti),

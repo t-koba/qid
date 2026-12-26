@@ -1,6 +1,8 @@
 #![cfg(test)]
 
 mod support;
+#[path = "support/token.rs"]
+mod token;
 
 use qid_core::{
     error::QidError,
@@ -162,13 +164,34 @@ async fn assert_scope(repo: &impl Repository) {
     repo.revoke_token_family(&expected.id, "a").await.unwrap();
     assert_row(repo, &expected).await;
     assert_concurrent_rotation(repo, &expected).await;
+
+    let mut access = token::access_token();
+    access.family_id = Some(expected.id.clone());
+    access.client_registration_id = expected.client_registration_id.clone();
+    access.expires_at = 2000;
+    repo.create_access_token(&access).await.unwrap();
+    assert_eq!(repo.cleanup_expired_sessions(1000, 1).await.unwrap(), 0);
+    assert_eq!(
+        repo.cleanup_expired_token_families(1000, 1).await.unwrap(),
+        0
+    );
+    assert_eq!(repo.cleanup_expired_sessions(1001, 1).await.unwrap(), 1);
+    // Only the two expired-* rows go first; keep family-b for its access token.
+    for count in [1, 1, 0] {
+        assert_eq!(
+            repo.cleanup_expired_token_families(1001, 1).await.unwrap(),
+            count
+        );
+    }
+    assert_row(repo, &expected).await;
+    assert!(repo.get_access_token(&access.jti).await.unwrap().is_some());
 }
 
 async fn assert_concurrent_rotation(repo: &impl Repository, template: &TokenFamily) {
     let mut racing = template.clone();
     racing.id = "family-race".into();
     racing.current_refresh_hash = "initial-race-hash".into();
-    racing.refresh_expires_at = 300;
+    racing.refresh_expires_at = 1500;
     racing.revoked = false;
     repo.create_token_family(&racing).await.unwrap();
 

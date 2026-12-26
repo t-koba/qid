@@ -597,19 +597,26 @@ never authoritative and must never be promoted as a backup.
 `qid-worker push-cleanup` is a one-shot, bounded cleanup operation. Configure an
 external scheduler to invoke it repeatedly with the current QID configuration;
 QID does not schedule the command. Each invocation deletes up to `--limit`
-expired records independently for push, authorization codes, access tokens, OIDC authorization continuations,
+expired records independently for push, authorization codes, access tokens, sessions, refresh families, OIDC authorization continuations,
 device authorization grants, CIBA grants, CIAM attestations, AAuth agent
 enrollments, AAuth person-token interactions and grants, admin elevations, and
 DCR initial access token usage
 (default `100`, range `1..=1000`). With file storage, the worker can open the
 store only when the server or another process does not hold its exclusive lock.
-While qidd owns the file store, it removes expired push records, authorization codes, access tokens,
+While qidd owns the file store, it removes expired push records, authorization codes, access tokens, sessions, refresh families,
 OIDC continuations, device authorization grants and CIBA grants every
 `ops.cleanup.file_protocol_state_interval_seconds`, up to
 `ops.cleanup.file_protocol_state_batch_limit` records of each type per pass.
 Schedule the worker for SQL stores and for other categories while qidd is
 stopped on file stores. The live file store also reclaims up to 100 expired
 DCR counters per successful metered registration.
+
+Browser sessions are removed strictly after absolute expiry, not at the
+idle deadline. Refresh families are removed at or after `refresh_expires_at`
+only once their session and all linked access tokens are gone. This keeps
+logout recipients available for stored sessions and prevents cascading token
+deletion. Audit history and queued logout deliveries are independent. The
+worker includes `sessions_deleted` and `token_families_deleted` in `deleted`.
 
 Access tokens (JWT and opaque, revoked or not) become eligible at `expires_at`.
 The worker includes `access_tokens_deleted` in `deleted`. Cleanup leaves refresh
@@ -619,7 +626,7 @@ with issuance, including refreshes.
 Authorization codes, spent or not, are deleted at or after `expires_at`
 (`authorization_codes_deleted` in the worker total). Spending a code clears
 its selectors immediately but retains the row for reuse detection until expiry.
-The worker separately clears UserInfo selectors on up to `--limit` expired
+Both maintenance paths separately clear UserInfo selectors on a bounded batch of expired
 refresh families (`selector_rows_cleared`); revocation clears them immediately.
 
 Removing expired CIBA grants also deletes unconsumed Ping notification credentials.

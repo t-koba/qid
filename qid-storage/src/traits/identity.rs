@@ -100,6 +100,8 @@ pub trait SessionRepository: Send + Sync + 'static {
 
 #[async_trait]
 pub trait TokenRepository: Send + Sync + 'static {
+    async fn cleanup_expired_sessions(&self, now: u64, limit: u32) -> QidResult<u64>;
+    async fn cleanup_expired_token_families(&self, now: u64, limit: u32) -> QidResult<u64>;
     /// Delete up to `limit` expired codes, spent or not, ordered by expiry and hash.
     async fn cleanup_expired_authorization_codes(&self, now: u64, limit: u32) -> QidResult<u64>;
     /// Clear selectors on up to limit expired token families; return rows cleared.

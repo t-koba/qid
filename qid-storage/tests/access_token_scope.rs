@@ -1,10 +1,12 @@
 #![cfg(test)]
 
 mod support;
+#[path = "support/token.rs"]
+mod token;
 
 use qid_core::{
     error::QidError,
-    models::{AccessToken, TokenFormat, User},
+    models::{AccessToken, User},
 };
 use qid_storage::prelude::*;
 
@@ -31,29 +33,7 @@ async fn assert_scope(repo: &impl Repository) {
     })
     .await
     .unwrap();
-    let mut expected = AccessToken {
-        jti: "token-b".into(),
-        family_id: None,
-        user_id: "user-b".into(),
-        client_id: "client-b".into(),
-        client_registration_id: None,
-        realm_id: "b".into(),
-        scopes: vec!["read".into()],
-        audience: vec!["api".into()],
-        resource: vec!["https://api.example.com".into()],
-        authorization_details: Some(serde_json::json!([{"type": "example"}])),
-        cnf: Some(serde_json::json!({"jkt": "thumbprint"})),
-        auth_time: Some(100),
-        acr: Some("password".into()),
-        amr: vec!["pwd".into()],
-        nonce: Some("nonce".into()),
-        sender_constraint: Some(serde_json::json!({"jkt": "thumbprint"})),
-        pairwise_subject: Some("pairwise-user-a".into()),
-        token_format: TokenFormat::Jwt,
-        expires_at: 200,
-        revoked: false,
-        issued_at: 100,
-    };
+    let mut expected = token::access_token();
     for expires_at in [expected.issued_at, u64::MAX] {
         let invalid = AccessToken {
             expires_at,

@@ -118,6 +118,7 @@ fn seeded_store(deleted: bool) -> Store {
             store.access_tokens.insert(id.into(), token);
         }
     }
+    index_loaded_store(&mut store).unwrap();
     store
 }
 

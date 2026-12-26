@@ -34,20 +34,7 @@ pub(super) async fn setup_with_config(
         argon2id.time_cost = 1;
         argon2id.parallelism = 1;
     }
-    let url = db_url();
-    let path = std::path::Path::new(url.strip_prefix("sqlite:").unwrap());
-    // Migrations are run once here and covered on fresh databases by qid-storage;
-    // copying keeps every OIDC case isolated without repeating the migration set.
-    let schema = schema_template().await;
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .unwrap()
-        .write_all(schema)
-        .unwrap();
-    let repo = Arc::new(SqlRepository::connect(&url).await.unwrap());
-    DATABASES.with(|databases| databases.borrow_mut().repositories.push((*repo).clone()));
+    let repo = sql_repo().await;
     repo.create_realm(
         &"tenant-1".into(),
         &"test".into(),

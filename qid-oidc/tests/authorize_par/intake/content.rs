@@ -24,13 +24,13 @@ async fn par_stores_the_same_parameters_for_json_and_form() {
         (
             r#"Application/example+JSON; profile="par;v=1"; charset=UTF-8"#,
             format!(
-                r#"{{"client_id":"par-client","response_type":"code","state":"a=b","authorization_details":{details}}}"#
+                r#"{{"client_id":"par-client","response_type":"code","code_challenge":"E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM","code_challenge_method":"S256","redirect_uri":"https://app.example.com/callback","state":"a=b","authorization_details":{details}}}"#
             ),
         ),
         (
             r#"Application/X-Www-Form-Urlencoded; Charset="UTF-8""#,
             format!(
-                "client_id=par-client&response_type=code&state=a=b&authorization_details={}",
+                "client_id=par-client&response_type=code&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256&redirect_uri=https%3A%2F%2Fapp.example.com%2Fcallback&state=a=b&authorization_details={}",
                 urlencoding::encode(details)
             ),
         ),
@@ -65,30 +65,6 @@ async fn par_stores_the_same_parameters_for_json_and_form() {
 }
 
 #[tokio::test]
-async fn par_rejects_invalid_authorization_details() {
-    let (app, _) = setup().await;
-    let request = Request::builder()
-        .method(Method::POST)
-        .uri("/oauth2/par")
-        .header("Content-Type", "application/json")
-        .body(Body::from(
-            r#"{
-                "client_id":"par-client",
-                "response_type":"code",
-                "redirect_uri":"https://app.example.com/callback",
-                "authorization_details":[
-                    {
-                        "actions":["initiate"]
-                    }
-                ]
-            }"#,
-        ))
-        .unwrap();
-    let response = app.oneshot(request).await.unwrap();
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-}
-
-#[tokio::test]
 async fn par_rejects_invalid_json_fields() {
     let (app, _) = setup().await;
     let authorization = format!(
@@ -96,10 +72,12 @@ async fn par_rejects_invalid_json_fields() {
         base64::engine::general_purpose::STANDARD.encode("par-client:secret")
     );
     for body in [
+        r#"{"client_id":"par-client","response_type":"code","code_challenge":"E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM","code_challenge_method":"S256","redirect_uri":"https://wrong.example/callback"}"#,
+        r#"{"client_id":"par-client","response_type":"code","code_challenge":"E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM","code_challenge_method":"S256","redirect_uri":"https://app.example.com/callback","authorization_details":[{"actions":["initiate"]}]}"#,
         // Without strict parsing the first client_id is silently dropped.
-        r#"{"client_id":"other-client","client_id":"par-client","response_type":"code","redirect_uri":"https://app.example.com/callback"}"#,
+        r#"{"client_id":"other-client","client_id":"par-client","response_type":"code","code_challenge":"E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM","code_challenge_method":"S256","redirect_uri":"https://app.example.com/callback"}"#,
         // Without strict parsing the first redirect_uri is silently dropped.
-        r#"{"client_id":"par-client","response_type":"code","redirect_uri":"https://attacker.example/callback","redirect_uri":"https://app.example.com/callback"}"#,
+        r#"{"client_id":"par-client","response_type":"code","code_challenge":"E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM","code_challenge_method":"S256","redirect_uri":"https://attacker.example/callback","redirect_uri":"https://app.example.com/callback"}"#,
         r#"{"client_id":"par-client","nonce":"one","nonce":"two"}"#,
         r#"{"client_id":"par-client","unknown":"value"}"#,
         r#"{"client_id":"par-client","request_uri":"urn:ietf:params:oauth:request_uri:nested"}"#,

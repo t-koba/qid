@@ -191,6 +191,8 @@ mod tests;
 mod authorize;
 mod client;
 mod code;
+mod par;
+pub use par::par_routes;
 mod request;
 mod response;
 pub use authorize::{authorize_get, authorize_post};

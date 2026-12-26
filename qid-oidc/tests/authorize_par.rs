@@ -98,6 +98,8 @@ thread_local! {
 mod authorize;
 #[path = "authorize_par/discovery/mod.rs"]
 mod discovery;
+#[path = "authorize_par/intake/mod.rs"]
+mod intake;
 #[path = "authorize_par/logout/mod.rs"]
 mod logout;
 #[path = "authorize_par/par/mod.rs"]

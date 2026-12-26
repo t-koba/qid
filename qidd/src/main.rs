@@ -448,7 +448,7 @@ fn merge_optional_protocol_routes(
         app = app.merge(qid_federation::federation_routes::<AnyRepository>());
     }
     if surfaces.par {
-        app = app.merge(qid_resource::par_routes::<AnyRepository>(paths));
+        app = app.merge(qid_oidc::provider::par_routes::<AnyRepository>(paths));
     }
     if surfaces.ssf {
         app = app.merge(qid_oidc::shared_signals::ssf_routes::<AnyRepository>());

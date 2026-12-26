@@ -1,4 +1,7 @@
-//! qid-resource par module.
+//! Pushed authorization requests (RFC 9126).
+
+use axum::{Router, routing::post};
+use qid_core::config::ServerPaths;
 
 use axum::{
     Json,
@@ -27,9 +30,12 @@ use std::sync::Arc;
 
 use qid_core::models::{ClientType, ParRequest};
 
-//
-// PAR (Pushed Authorization Request)
-//
+pub fn par_routes<R>(paths: &ServerPaths) -> Router<Arc<SharedState<R>>>
+where
+    R: Repository,
+{
+    Router::new().route(&paths.par, post(push_authorization_request::<R>))
+}
 
 #[derive(Deserialize)]
 struct ParRequestParams {
@@ -105,6 +111,24 @@ fn parse_par_request(headers: &HeaderMap, body: &[u8]) -> Result<ParRequestParam
     if value.get("request_uri").is_some() {
         return Err(invalid_par_body("request_uri cannot be pushed to PAR"));
     }
+    // RFC 9126 §3: only authentication accompanies a Request Object.
+    if let Some(body) = value.as_object()
+        && body.contains_key("request")
+        && body.keys().any(|key| {
+            !matches!(
+                key.as_str(),
+                "request"
+                    | "client_id"
+                    | "client_secret"
+                    | "client_assertion"
+                    | "client_assertion_type"
+            )
+        })
+    {
+        return Err(invalid_par_body(
+            "put authorization parameters in the request object",
+        ));
+    }
     if value.get("max_age").is_some_and(Value::is_null) {
         return Err(invalid_par_body("max_age must be an unsigned integer"));
     }
@@ -162,7 +186,7 @@ fn parse_par_form(body: &[u8]) -> Result<Value, QidError> {
     Ok(Value::Object(params))
 }
 
-pub async fn push_authorization_request<R: Repository>(
+async fn push_authorization_request<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     headers: HeaderMap,
     body: Bytes,
@@ -174,11 +198,6 @@ pub async fn push_authorization_request<R: Repository>(
     let Some(request_client_id) = req.authorization.client_id.as_deref() else {
         return qid_http::error_response(invalid_par_body("PAR requires client_id"));
     };
-    if let Some(details) = &req.authorization.authorization_details
-        && let Err(e) = qid_core::oauth::validate_authorization_details(details)
-    {
-        return qid_http::error_response(e);
-    }
     let client = match authenticate_par_client(&state, &headers, request_client_id, &req).await {
         Ok(client) => client,
         Err(e) => return qid_http::error_response(e),
@@ -201,55 +220,29 @@ pub async fn push_authorization_request<R: Repository>(
             message: "PAR is disabled for client realm".to_string(),
         });
     }
-    if realm_config
-        .protocols
-        .oidc
-        .authorization_code
-        .require_signed_request_object
-        && req
-            .authorization
-            .request
-            .as_deref()
-            .unwrap_or("")
-            .trim()
-            .is_empty()
-    {
-        return qid_http::error_response(QidError::BadRequest {
-            message: "signed request object is required for PAR".to_string(),
-        });
-    }
-    // With JAR, authorization parameters belong in the signed object
-    // (RFC 9126 §3). A separate DPoP proof header remains possible.
-    if req.authorization.request.is_some() && req.authorization.dpop_jkt.is_some() {
-        return qid_http::error_response(invalid_par_body("put dpop_jkt in the request object"));
-    }
-    if req
-        .authorization
-        .dpop_jkt
-        .as_deref()
-        .is_some_and(|jkt| qid_oauth::dpop::validate_dpop_jkt(jkt).is_err())
-    {
-        return qid_http::error_response(invalid_par_body("invalid dpop_jkt"));
-    }
-    let par_dpop_jkt = match resolve_par_dpop_jkt(
-        &state,
-        &headers,
-        realm_config,
-        req.authorization.dpop_jkt.as_deref(),
-    ) {
-        Ok(jkt) => jkt,
-        Err(e) => {
-            let nonce = if realm_config.protocols.oauth.dpop.nonce && headers.contains_key("dpop") {
-                state
-                    .dpop_state
-                    .issue_nonce(qid_core::util::now_seconds())
-                    .ok()
-            } else {
-                None
-            };
-            return qid_http::dpop_nonce_error_response(e, nonce.as_deref());
+    let params = match validate_push(&state, &req.authorization, &client).await {
+        Ok(params) => params,
+        Err(QidError::Unauthorized { .. }) => {
+            return qid_http::error_response(invalid_par_body("invalid authorization request"));
         }
+        Err(e) => return qid_http::error_response(e),
     };
+    let par_dpop_jkt =
+        match resolve_par_dpop_jkt(&state, &headers, realm_config, params.dpop_jkt.as_deref()) {
+            Ok(jkt) => jkt,
+            Err(e) => {
+                let nonce =
+                    if realm_config.protocols.oauth.dpop.nonce && headers.contains_key("dpop") {
+                        state
+                            .dpop_state
+                            .issue_nonce(qid_core::util::now_seconds())
+                            .ok()
+                    } else {
+                        None
+                    };
+                return qid_http::dpop_nonce_error_response(e, nonce.as_deref());
+            }
+        };
     let mut params_json = match serde_json::to_value(&req.authorization) {
         Ok(params) => params,
         Err(_) => {
@@ -265,10 +258,10 @@ pub async fn push_authorization_request<R: Repository>(
     }
     let request_uri = format!("urn:ietf:params:oauth:request_uri:{}", ulid::Ulid::new());
     let now = qid_core::util::now_seconds();
-    let ttl_seconds = state
-        .realm(&client.realm_id)
-        .map(|realm| realm.token_ttl.par_request_ttl_seconds)
-        .unwrap_or_else(|| qid_core::config::TokenTtlConfig::default().par_request_ttl_seconds);
+    let Some(realm) = state.realm(&client.realm_id) else {
+        return qid_http::error_response(crate::internal_error("missing PAR realm plan"));
+    };
+    let ttl_seconds = realm.token_ttl.par_request_ttl_seconds;
     // Stored expiries are `i64` epoch seconds: fail closed before storage
     // when `now + ttl_seconds` leaves the signed range.
     let Some(expires_at) = now
@@ -300,6 +293,28 @@ pub async fn push_authorization_request<R: Repository>(
             .into_response(),
         Err(e) => qid_http::error_response(e),
     }
+}
+
+async fn validate_push<R: Repository>(
+    state: &SharedState<R>,
+    source: &AuthorizeRequest,
+    client: &qid_core::models::Client,
+) -> Result<super::AuthorizeParameters, QidError> {
+    if source.request.is_none() && super::realm_requires_signed_request_object(state, Some(client))
+    {
+        return Err(invalid_par_body(
+            "signed request object is required for PAR",
+        ));
+    }
+    let (params, signer) = super::request::authorization_parameters(state, source, None).await?;
+    if params.client_id != client.client_id
+        || signer.is_some_and(|s| s.id != client.id || s.realm_id != client.realm_id)
+    {
+        return Err(invalid_par_body("request object client mismatch"));
+    }
+    super::require_authorize_fields(&params)?;
+    super::validate_authorize_request(&state.config, &params, client)?;
+    Ok(params)
 }
 
 /// Map a DPoP validation failure to a generic PAR body error without
@@ -364,12 +379,7 @@ fn resolve_par_dpop_jkt<R: Repository>(
             }
             Ok(Some(header))
         }
-        (Some(param), None) => {
-            if !realm_config.protocols.oauth.dpop.enabled {
-                return Err(invalid_par_body("DPoP is disabled for client realm"));
-            }
-            Ok(Some(param.to_string()))
-        }
+        (Some(param), None) => Ok(Some(param.to_string())),
         (None, Some(header)) => Ok(Some(header)),
         (None, None) => Ok(None),
     }

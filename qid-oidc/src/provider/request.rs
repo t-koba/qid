@@ -77,7 +77,7 @@ pub(super) async fn resolve_authorize_request<R: Repository>(
     Ok((merged, client))
 }
 
-async fn authorization_parameters<R: Repository>(
+pub(super) async fn authorization_parameters<R: Repository>(
     state: &SharedState<R>,
     source: &AuthorizeRequest,
     browser: Option<&AuthorizeRequest>,

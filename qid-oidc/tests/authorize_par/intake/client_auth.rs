@@ -120,6 +120,8 @@ async fn par_private_key_jwt_requires_only_the_client_realm_issuer() {
             "client_assertion": assertion,
             "client_assertion_type": "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
             "response_type": "code",
+            "code_challenge": qid_core::util::sha256_base64url(crate::PKCE_VERIFIER),
+            "code_challenge_method": "S256",
             "redirect_uri": "https://app.example.com/callback",
         });
         let request = Request::builder()
@@ -191,6 +193,8 @@ async fn par_rejects_duplicate_members_in_the_client_assertion_jwt() {
             "client_id": "par-client",
             "client_assertion": assertion,
             "response_type": "code",
+            "code_challenge": qid_core::util::sha256_base64url(crate::PKCE_VERIFIER),
+            "code_challenge_method": "S256",
             "redirect_uri": "https://app.example.com/callback",
         });
         let request = Request::builder()
@@ -259,7 +263,7 @@ async fn par_basic_credentials_require_encoded_form_separators() {
             .header("Content-Type", "application/json")
             .header("Authorization", format!("bAsIc {credentials}"))
             .body(Body::from(
-                r#"{"client_id":"encoded+client&=id","response_type":"code","redirect_uri":"https://app.example.com/callback"}"#,
+                r#"{"client_id":"encoded+client&=id","response_type":"code","code_challenge":"E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM","code_challenge_method":"S256","redirect_uri":"https://app.example.com/callback"}"#,
             ))
             .unwrap();
         let response = app.clone().oneshot(request).await.unwrap();
@@ -300,7 +304,7 @@ async fn par_rejects_duplicate_authorization_headers() {
         .header("Authorization", valid)
         .header("Authorization", other)
         .body(Body::from(
-            r#"{"client_id":"par-client","response_type":"code","redirect_uri":"https://app.example.com/callback"}"#,
+            r#"{"client_id":"par-client","response_type":"code","code_challenge":"E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM","code_challenge_method":"S256","redirect_uri":"https://app.example.com/callback"}"#,
         ))
         .unwrap();
     let response = app.oneshot(request).await.unwrap();

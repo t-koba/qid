@@ -98,3 +98,21 @@ pub(super) fn db_url() -> String {
         format!("sqlite:{}", path.display())
     })
 }
+
+pub(super) async fn sql_repo() -> Arc<SqlRepository> {
+    let url = db_url();
+    let path = std::path::Path::new(url.strip_prefix("sqlite:").unwrap());
+    // Migrations are run once here and covered on fresh databases by qid-storage;
+    // copying keeps every OIDC case isolated without repeating the migration set.
+    let schema = schema_template().await;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .unwrap()
+        .write_all(schema)
+        .unwrap();
+    let repo = Arc::new(SqlRepository::connect(&url).await.unwrap());
+    DATABASES.with(|databases| databases.borrow_mut().repositories.push((*repo).clone()));
+    repo
+}

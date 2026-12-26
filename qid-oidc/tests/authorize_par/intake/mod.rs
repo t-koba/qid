@@ -1,12 +1,8 @@
-#![cfg(test)]
-
 mod client_auth;
-#[path = "../common/mod.rs"]
-mod common;
 mod content;
 mod dpop;
 
-use common::sql_repo;
+use super::sql_repo;
 use qid_core::{
     models::{Client, ClientType},
     state::SharedState,
@@ -17,13 +13,21 @@ use qid_storage::{SqlRepository, prelude::*};
 use std::sync::Arc;
 
 async fn setup() -> (axum::Router, Arc<SharedState<SqlRepository>>) {
+    setup_with_dpop_nonce(false).await
+}
+
+async fn setup_with_dpop_nonce(
+    require_nonce: bool,
+) -> (axum::Router, Arc<SharedState<SqlRepository>>) {
     let mut config = test_helpers::test_config();
+    config.realms[0].protocols.oauth.dpop.enabled = true;
+    config.realms[0].protocols.oauth.dpop.nonce = require_nonce;
     config.realms[0].protocols.oauth.par.enabled = true;
     let mut other = config.realms[0].clone();
     other.id = "other".into();
     other.issuer = "https://other.example.com/realm/".into();
     config.realms.push(other);
-    let repo = Arc::new(sql_repo("qid_test_resource_par").await);
+    let repo = sql_repo().await;
     repo.create_realm(
         &"tenant-1".into(),
         &"test".into(),
@@ -61,6 +65,6 @@ async fn setup() -> (axum::Router, Arc<SharedState<SqlRepository>>) {
     .unwrap();
     let signer = Arc::new(LocalSigner::from_secret("test", b"test-secret-for-tests"));
     let state = Arc::new(SharedState::new(config, repo, signer, serde_json::json!({})).unwrap());
-    let app = qid_resource::resource_routes(&state.paths).with_state(state.clone());
+    let app = qid_oidc::provider::par_routes(&state.paths).with_state(state.clone());
     (app, state)
 }

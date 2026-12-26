@@ -22,7 +22,6 @@ where
 {
     Router::new()
         .merge(device_routes::<R>())
-        .merge(par_routes::<R>(paths))
         .merge(fedcm_routes::<R>())
         .merge(ciam_routes::<R>())
         .merge(spiffe_routes::<R>(paths))
@@ -58,13 +57,6 @@ where
             "/.well-known/spiffe-bundle",
             get(spiffe::spiffe_bundle_endpoint),
         )
-}
-
-pub fn par_routes<R>(paths: &ServerPaths) -> Router<Arc<SharedState<R>>>
-where
-    R: Repository,
-{
-    Router::new().route(&paths.par, post(push_authorization_request::<R>))
 }
 
 pub fn fedcm_routes<R>() -> Router<Arc<SharedState<R>>>
@@ -335,7 +327,6 @@ mod device;
 pub mod eat;
 mod est;
 mod fedcm;
-mod par;
 mod spiffe;
 mod workload;
 mod workload_auth;
@@ -349,5 +340,4 @@ pub use qid_core::spiffe::validate_spiffe_id;
 pub use ciam::*;
 pub(crate) use device::*;
 pub(crate) use fedcm::*;
-pub(crate) use par::*;
 pub(crate) use workload::*;

@@ -27,7 +27,6 @@ der.workspace = true
 ulid.workspace = true
 sha2.workspace = true
 url.workspace = true
-mime.workspace = true
 rand.workspace = true
 tokio.workspace = true
 rcgen.workspace = true
@@ -48,10 +47,6 @@ tower = { workspace = true }
 urlencoding = { workspace = true }
 
 qid-dev-deps = { workspace = true }
-
-[[test]]
-name = "par"
-path = "tests/par/mod.rs"
 
 [lints]
 workspace = true

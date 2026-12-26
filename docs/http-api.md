@@ -284,6 +284,11 @@ unsigned decimal digits in form data and as an unsigned JSON integer in JSON
 bodies. In both formats `claims` is a string containing a JSON document;
 JSON parameters must not use `null` (omit optional parameters instead).
 
+Before issuing a `request_uri`, qid checks the signed object (if present),
+registered redirect URI, response type, PKCE and client policy. It repeats
+these checks at authorization. With `request`, send only `client_id` and
+client authentication alongside the object in the body.
+
 PAR preserves the supported authorization parameters for the authorization
 endpoint and rejects unsupported names. Use the returned `request_uri` at the
 authorization endpoint; do not include it in a push. Send the matching `client_id`

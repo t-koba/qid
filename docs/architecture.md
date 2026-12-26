@@ -69,7 +69,7 @@ flowchart LR
 | `qid-http` | Security headers, CORS, CSRF, HTTP Message Signatures, rate limiting. |
 | `qid-observability` | Logging, metrics, audit helpers, OpenMetrics/syslog helpers. |
 | `qid-diagnostics` | Config, profile, storage, ops, and network readiness checks. |
-| `qid-oidc` | OIDC discovery, authorization, userinfo, logout, WebFinger, Shared Signals Framework. |
+| `qid-oidc` | OIDC discovery, authorization (including PAR), userinfo, logout, WebFinger, Shared Signals Framework. |
 | `qid-oauth` | Token, introspection, revocation, device flow, CIBA, DCR, DPoP, mTLS, private_key_jwt, token-exchange helpers (GNAP parse/serialize helpers only, not wired). |
 | `qid-session` | Password auth, browser sessions, refresh, WebAuthn/passkeys, TOTP, push enrollment and password-plus-push completion. |
 | `qid-mfa` | MFA factor primitives. |
@@ -77,7 +77,7 @@ flowchart LR
 | `qid-scim` | SCIM 2.0 server surface and outbound reconcile helpers. |
 | `qid-directory` | LDAP/AD connectors, directory routes, sync logic, filter handling. |
 | `qid-federation` | Inbound OIDC/SAML/social broker, OpenID Federation discovery and trust-chain validation. |
-| `qid-resource` | Device registry, PAR resource endpoint, FedCM, CIAM, SPIFFE/workload identity routes. |
+| `qid-resource` | Device registry, FedCM, CIAM, SPIFFE/workload identity routes. |
 | `qid-proxy` | Generic PEP decision/AuthZEN, PEP assertion, captive portal bridge. |
 | `qid-policy` | Native policy engine and policy models. |
 | `qid-risk` | Risk scoring and `/risk/v1/evaluate`. |

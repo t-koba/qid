@@ -263,29 +263,17 @@ async fn decide_backchannel_authentication<R: Repository>(
     if let Err(error) = authorize_ciba_browser_session(state, headers, &grant, &req.user_id).await {
         return qid_http::error_response(error);
     }
-    let notification_token = if approved {
-        super::error_response_or_return!(
-            state
-                .repo
-                .approve_backchannel_authentication_grant(
-                    &auth_req_id_hash,
-                    &req.user_id,
-                    qid_core::util::now_seconds(),
-                )
-                .await
-        )
-    } else {
-        super::error_response_or_return!(
-            state
-                .repo
-                .deny_backchannel_authentication_grant(
-                    &auth_req_id_hash,
-                    &req.user_id,
-                    qid_core::util::now_seconds(),
-                )
-                .await
-        )
-    };
+    let notification_token = super::error_response_or_return!(
+        state
+            .repo
+            .decide_backchannel_authentication_grant(
+                &auth_req_id_hash,
+                &req.user_id,
+                qid_core::util::now_seconds(),
+                approved
+            )
+            .await
+    );
     tracing::info!(
         target: "audit",
         event = "ciba.decision",

@@ -433,6 +433,26 @@ impl crate::GrantKey {
     }
 }
 
+pub(crate) fn decide_backchannel(
+    current: Option<&mut BackchannelAuthenticationGrant>,
+    user: &str,
+    now: u64,
+    approved: bool,
+) -> QidResult<Option<qid_core::models::ClientNotificationToken>> {
+    let grant = current.ok_or_else(|| QidError::NotFound {
+        resource: "backchannel authentication grant".into(),
+    })?;
+    GrantState::from(&*grant).require_pending(now)?;
+    if user.is_empty() || grant.user_id.as_deref() != Some(user) {
+        return Err(QidError::Unauthorized {
+            message: "approval subject does not match login_hint".into(),
+        });
+    }
+    grant.approved_at = approved.then_some(now);
+    grant.denied_at = (!approved).then_some(now);
+    Ok(grant.client_notification_token.take())
+}
+
 /// RFC 8628 §3.5: each slow_down adds five seconds for all future polls.
 /// A delayed writer must not move the reference point backwards.
 pub(crate) fn next_poll(

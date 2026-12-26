@@ -220,33 +220,6 @@ impl FileRepository {
         drop(store);
         self.save().await
     }
-
-    async fn decide_backchannel_authentication_grant(
-        &self,
-        auth_req_id_hash: &str,
-        user_id: &str,
-        decided_at: u64,
-        approved: bool,
-    ) -> QidResult<Option<ClientNotificationToken>> {
-        let mut store = self.store.write().await;
-        let grant = store
-            .backchannel_authentication_grants
-            .get_mut(auth_req_id_hash)
-            .ok_or_else(|| QidError::NotFound {
-                resource: "backchannel authentication grant".to_string(),
-            })?;
-        crate::domain::GrantState::from(&*grant).require_pending(decided_at)?;
-        if approved {
-            grant.user_id = Some(user_id.to_string());
-            grant.approved_at = Some(decided_at);
-        } else {
-            grant.denied_at = Some(decided_at);
-        }
-        let notification_token = grant.client_notification_token.take();
-        drop(store);
-        self.save().await?;
-        Ok(notification_token)
-    }
 }
 
 #[async_trait]
@@ -778,24 +751,42 @@ impl TokenRepository for FileRepository {
             .await)
     }
 
-    async fn approve_backchannel_authentication_grant(
+    async fn decide_backchannel_authentication_grant(
         &self,
         auth_req_id_hash: &str,
         user_id: &str,
-        approved_at: u64,
+        decided_at: u64,
+        approved: bool,
     ) -> QidResult<Option<ClientNotificationToken>> {
-        self.decide_backchannel_authentication_grant(auth_req_id_hash, user_id, approved_at, true)
-            .await
-    }
-
-    async fn deny_backchannel_authentication_grant(
-        &self,
-        auth_req_id_hash: &str,
-        user_id: &str,
-        denied_at: u64,
-    ) -> QidResult<Option<ClientNotificationToken>> {
-        self.decide_backchannel_authentication_grant(auth_req_id_hash, user_id, denied_at, false)
-            .await
+        let repo = self.clone();
+        let hash = auth_req_id_hash.to_owned();
+        let user = user_id.to_owned();
+        tokio::spawn(async move {
+            let guard = match repo.flush_mode {
+                FileFlushMode::Immediate => Some(repo.save_lock.lock().await),
+                FileFlushMode::Interval(_) => None,
+            };
+            let mut store = repo.store.write().await;
+            let token = crate::domain::decide_backchannel(
+                store.backchannel_authentication_grants.get_mut(&hash),
+                &user,
+                decided_at,
+                approved,
+            )?;
+            if let Err(error) = repo.persist_account_store(guard.as_ref(), &store).await {
+                if let Some(grant) = store.backchannel_authentication_grants.get_mut(&hash) {
+                    grant.approved_at = None;
+                    grant.denied_at = None;
+                    grant.client_notification_token = token;
+                }
+                return Err(error);
+            }
+            Ok(token)
+        })
+        .await
+        .map_err(|error| QidError::Internal {
+            message: format!("CIBA decision persistence failed: {error}"),
+        })?
     }
 
     async fn cleanup_expired_backchannel_authentication_grants(

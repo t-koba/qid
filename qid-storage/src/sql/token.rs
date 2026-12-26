@@ -141,44 +141,25 @@ impl SqlRepository {
         ))
     }
 
-    async fn decide_backchannel_authentication_grant(
+    async fn lock_backchannel(
         &self,
-        auth_req_id_hash: &str,
-        user_id: &str,
-        decided_at: u64,
-        approved: bool,
-    ) -> QidResult<Option<ClientNotificationToken>> {
-        let mut tx = self.pool.begin().await.map_err(storage_to_qid_error)?;
-        let notification_token: Option<Option<String>> = sqlx::query_scalar(
-            "UPDATE backchannel_authentication_grants SET user_id = CASE WHEN $4 THEN $1 ELSE user_id END, approved_at = CASE WHEN $4 THEN $3 ELSE NULL END, denied_at = CASE WHEN $4 THEN NULL ELSE $3 END WHERE auth_req_id_hash = $2 AND approved_at IS NULL AND denied_at IS NULL AND consumed = 0 AND created_at <= $3 AND expires_at > $3 RETURNING client_notification_token",
-        )
-        .bind(user_id)
-        .bind(auth_req_id_hash)
-        .bind(i64::try_from(decided_at).map_err(|_| QidError::Conflict { message: "grant decision time out of range".into() })?)
-        .bind(approved)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(storage_to_qid_error)?;
-        if let Some(notification_token) = notification_token {
-            sqlx::query(
-                "UPDATE backchannel_authentication_grants SET client_notification_token = NULL WHERE auth_req_id_hash = $1",
-            )
-            .bind(auth_req_id_hash)
-            .execute(&mut *tx)
+        connection: &mut sqlx::AnyConnection,
+        hash: &str,
+    ) -> QidResult<Option<BackchannelAuthenticationGrant>> {
+        let select = match self.database_kind {
+            SqlDatabaseKind::Sqlite => {
+                "SELECT * FROM backchannel_authentication_grants WHERE auth_req_id_hash = $1"
+            }
+            SqlDatabaseKind::Postgres => {
+                "SELECT * FROM backchannel_authentication_grants WHERE auth_req_id_hash = $1 FOR UPDATE"
+            }
+        };
+        let row: Option<BackchannelAuthenticationGrantRow> = sqlx::query_as(select)
+            .bind(hash)
+            .fetch_optional(connection)
             .await
             .map_err(storage_to_qid_error)?;
-            tx.commit().await.map_err(storage_to_qid_error)?;
-            return Ok(notification_token.map(ClientNotificationToken::new));
-        }
-        tx.rollback().await.map_err(storage_to_qid_error)?;
-        let grant = self
-            .get_backchannel_authentication_grant(auth_req_id_hash)
-            .await?
-            .ok_or(QidError::NotFound {
-                resource: "backchannel authentication grant".to_string(),
-            })?;
-        crate::domain::GrantState::from(&grant).require_pending(decided_at)?;
-        Ok(None)
+        row.map(TryInto::try_into).transpose()
     }
 }
 
@@ -820,17 +801,7 @@ impl TokenRepository for SqlRepository {
                 )
             }
             crate::GrantKey::Backchannel(hash) => {
-                let select = AssertSqlSafe(format!(
-                    "SELECT * FROM backchannel_authentication_grants WHERE auth_req_id_hash = $1{lock}"
-                ));
-                let row: Option<BackchannelAuthenticationGrantRow> = sqlx::query_as(select)
-                    .bind(hash)
-                    .fetch_optional(&mut *tx)
-                    .await
-                    .map_err(storage_to_qid_error)?;
-                let grant = row
-                    .map(BackchannelAuthenticationGrant::try_from)
-                    .transpose()?;
+                let grant = self.lock_backchannel(&mut tx, hash).await?;
                 target.check_redemption(grant.as_ref().map(Into::into), user, now)?;
                 (
                     "UPDATE backchannel_authentication_grants SET consumed = 1, client_notification_token = NULL WHERE auth_req_id_hash = $1",
@@ -917,24 +888,37 @@ impl TokenRepository for SqlRepository {
         row.map(TryInto::try_into).transpose()
     }
 
-    async fn approve_backchannel_authentication_grant(
+    async fn decide_backchannel_authentication_grant(
         &self,
         auth_req_id_hash: &str,
         user_id: &str,
-        approved_at: u64,
+        decided_at: u64,
+        approved: bool,
     ) -> QidResult<Option<ClientNotificationToken>> {
-        self.decide_backchannel_authentication_grant(auth_req_id_hash, user_id, approved_at, true)
-            .await
-    }
-
-    async fn deny_backchannel_authentication_grant(
-        &self,
-        auth_req_id_hash: &str,
-        user_id: &str,
-        denied_at: u64,
-    ) -> QidResult<Option<ClientNotificationToken>> {
-        self.decide_backchannel_authentication_grant(auth_req_id_hash, user_id, denied_at, false)
-            .await
+        let mut tx = self
+            .begin_write("BEGIN ISOLATION LEVEL READ COMMITTED")
+            .await?;
+        let mut grant = self.lock_backchannel(&mut tx, auth_req_id_hash).await?;
+        let token =
+            crate::domain::decide_backchannel(grant.as_mut(), user_id, decided_at, approved)?;
+        // The decision time precedes the decoded, signed-storage expiry.
+        let result = sqlx::query(
+            "UPDATE backchannel_authentication_grants SET approved_at=$1, denied_at=$2,
+             client_notification_token=NULL WHERE auth_req_id_hash=$3",
+        )
+        .bind(grant.as_ref().and_then(|g| g.approved_at).map(|v| v as i64))
+        .bind(grant.as_ref().and_then(|g| g.denied_at).map(|v| v as i64))
+        .bind(auth_req_id_hash)
+        .execute(&mut *tx)
+        .await
+        .map_err(storage_to_qid_error)?;
+        if result.rows_affected() != 1 {
+            return Err(QidError::Internal {
+                message: "locked CIBA grant not updated".into(),
+            });
+        }
+        tx.commit().await.map_err(storage_to_qid_error)?;
+        Ok(token)
     }
 
     async fn cleanup_expired_backchannel_authentication_grants(

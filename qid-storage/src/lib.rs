@@ -282,8 +282,7 @@ delegate!(TokenRepository {
     consume_approved_grant(&self, target: GrantKey, user: &str, now: u64) -> QidResult<()>;
     store_backchannel_authentication_grant(&self, grant: &qid_core::models::BackchannelAuthenticationGrant) -> QidResult<()>;
     get_backchannel_authentication_grant(&self, auth_req_id_hash: &str) -> QidResult<Option<qid_core::models::BackchannelAuthenticationGrant>>;
-    approve_backchannel_authentication_grant(&self, auth_req_id_hash: &str, user_id: &str, approved_at: u64) -> QidResult<Option<qid_core::models::ClientNotificationToken>>;
-    deny_backchannel_authentication_grant(&self, auth_req_id_hash: &str, user_id: &str, denied_at: u64) -> QidResult<Option<qid_core::models::ClientNotificationToken>>;
+    decide_backchannel_authentication_grant(&self, auth_req_id_hash: &str, user_id: &str, decided_at: u64, approved: bool) -> QidResult<Option<qid_core::models::ClientNotificationToken>>;
 });
 
 delegate!(CredentialRepository {

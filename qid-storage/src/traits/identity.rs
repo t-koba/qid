@@ -270,26 +270,14 @@ pub trait TokenRepository: Send + Sync + 'static {
         &self,
         auth_req_id_hash: &str,
     ) -> QidResult<Option<BackchannelAuthenticationGrant>>;
-    /// Approve a pending grant exactly once: the first caller becomes its
-    /// approver. A grant already approved, consumed, or expired at
-    /// `approved_at` is refused with `Conflict` and left unchanged; an
-    /// unknown `auth_req_id_hash` is `NotFound`. The check and write form
-    /// one atomic transition, so a later approver cannot replace the first
-    /// one before the client redeems the grant. A stored Ping notification
-    /// token is returned to the winning approver and cleared from storage.
-    async fn approve_backchannel_authentication_grant(
+    /// Only the bound user may decide a live pending request. The winner
+    /// atomically takes the Ping notification credential, if present.
+    async fn decide_backchannel_authentication_grant(
         &self,
         auth_req_id_hash: &str,
         user_id: &str,
-        approved_at: u64,
-    ) -> QidResult<Option<ClientNotificationToken>>;
-    /// Deny a pending live grant exactly once. Any stored Ping credential is
-    /// returned to the winning denial and cleared atomically, like approval.
-    async fn deny_backchannel_authentication_grant(
-        &self,
-        auth_req_id_hash: &str,
-        user_id: &str,
-        denied_at: u64,
+        decided_at: u64,
+        approved: bool,
     ) -> QidResult<Option<ClientNotificationToken>>;
 }
 

@@ -79,7 +79,7 @@ async fn test_backchannel_authentication_grant_crud() {
         login_hint: "user@example.com".to_string(),
         binding_message: Some("login-123".to_string()),
         scopes: vec!["openid".to_string()],
-        user_id: None,
+        user_id: Some("user-ciba".into()),
         expires_at: 2000,
         approved_at: None,
         denied_at: None,
@@ -104,7 +104,7 @@ async fn test_backchannel_authentication_grant_crud() {
     assert!(fetched.approved_at.is_none());
     assert_eq!(fetched.poll_interval_seconds, 5);
 
-    repo.approve_backchannel_authentication_grant("auth-req-hash", "user-ciba", 1500)
+    repo.decide_backchannel_authentication_grant("auth-req-hash", "user-ciba", 1500, true)
         .await
         .unwrap();
     let approved = repo

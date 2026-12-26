@@ -53,7 +53,7 @@ where
         login_hint: "user@example.com".into(),
         binding_message: Some("bind-one".into()),
         scopes: vec!["openid".to_string()],
-        user_id: None,
+        user_id: Some("user-backchannel-contract".into()),
         expires_at: 3000,
         approved_at: None,
         denied_at: None,
@@ -68,10 +68,11 @@ where
         .expect("store initial backchannel grant");
     let target = qid_storage::GrantKey::Backchannel(incumbent.auth_req_id_hash.clone());
     assert_poll_pacing(repo, target.clone()).await;
-    repo.approve_backchannel_authentication_grant(
+    repo.decide_backchannel_authentication_grant(
         &incumbent.auth_req_id_hash,
         "user-backchannel-contract",
         1200,
+        true,
     )
     .await
     .expect("approve initial backchannel grant");
@@ -214,11 +215,24 @@ where
     repo.store_backchannel_authentication_grant(&pending)
         .await
         .expect("store pending backchannel grant");
+    for approved in [true, false] {
+        assert!(matches!(
+            repo.decide_backchannel_authentication_grant(
+                &pending.auth_req_id_hash,
+                "backchannel-approval-second",
+                1100,
+                approved
+            )
+            .await,
+            Err(qid_core::QidError::Unauthorized { .. })
+        ));
+    }
     let notification_token = repo
-        .approve_backchannel_authentication_grant(
+        .decide_backchannel_authentication_grant(
             &pending.auth_req_id_hash,
             "backchannel-approval-first",
             1200,
+            true,
         )
         .await
         .expect("first approval must succeed");
@@ -239,10 +253,11 @@ where
         .unwrap();
     assert_eq!(stored.client_notification_token, None);
     let error = repo
-        .approve_backchannel_authentication_grant(
+        .decide_backchannel_authentication_grant(
             &pending.auth_req_id_hash,
             "backchannel-approval-second",
             1300,
+            true,
         )
         .await
         .expect_err("second approval must conflict");
@@ -263,10 +278,11 @@ where
     assert_eq!(stored.denied_at, None);
     assert!(!stored.consumed);
     let error = repo
-        .deny_backchannel_authentication_grant(
+        .decide_backchannel_authentication_grant(
             &pending.auth_req_id_hash,
             "backchannel-approval-second",
             1300,
+            false,
         )
         .await
         .expect_err("denial after approval must conflict");
@@ -283,10 +299,11 @@ where
         .await
         .expect("store pending backchannel denial grant");
     let notification_token = repo
-        .deny_backchannel_authentication_grant(
+        .decide_backchannel_authentication_grant(
             &denial.auth_req_id_hash,
             "backchannel-approval-first",
             1500,
+            false,
         )
         .await
         .expect("first denial must succeed");
@@ -309,17 +326,19 @@ where
     assert_eq!(stored.denied_at, Some(1500));
     assert_eq!(stored.client_notification_token, None);
     for error in [
-        repo.approve_backchannel_authentication_grant(
+        repo.decide_backchannel_authentication_grant(
             &denial.auth_req_id_hash,
             "backchannel-approval-second",
             1600,
+            true,
         )
         .await
         .expect_err("approval after denial must conflict"),
-        repo.deny_backchannel_authentication_grant(
+        repo.decide_backchannel_authentication_grant(
             &denial.auth_req_id_hash,
             "backchannel-approval-second",
             1700,
+            false,
         )
         .await
         .expect_err("second denial must conflict"),
@@ -343,19 +362,21 @@ where
     let (approval, denial) = tokio::join!(
         async {
             first_barrier.wait().await;
-            repo.approve_backchannel_authentication_grant(
+            repo.decide_backchannel_authentication_grant(
                 &concurrent.auth_req_id_hash,
                 "backchannel-approval-first",
                 2100,
+                true,
             )
             .await
         },
         async {
             second_barrier.wait().await;
-            repo.deny_backchannel_authentication_grant(
+            repo.decide_backchannel_authentication_grant(
                 &concurrent.auth_req_id_hash,
                 "backchannel-approval-first",
                 2200,
+                false,
             )
             .await
         },
@@ -406,10 +427,11 @@ where
         .await
         .expect("store expired backchannel grant");
     let error = repo
-        .approve_backchannel_authentication_grant(
+        .decide_backchannel_authentication_grant(
             &expired.auth_req_id_hash,
             "backchannel-approval-first",
             1200,
+            true,
         )
         .await
         .expect_err("expired grant must not approve");
@@ -424,10 +446,11 @@ where
         .expect("expired backchannel grant missing");
     assert_eq!(stored.approved_at, None);
     let error = repo
-        .deny_backchannel_authentication_grant(
+        .decide_backchannel_authentication_grant(
             &expired.auth_req_id_hash,
             "backchannel-approval-first",
             1200,
+            false,
         )
         .await
         .expect_err("expired grant must not deny");
@@ -447,10 +470,11 @@ where
             .await,
         Err(qid_core::QidError::Unauthorized { .. })
     ));
-    repo.approve_backchannel_authentication_grant(
+    repo.decide_backchannel_authentication_grant(
         &consumable.auth_req_id_hash,
         "backchannel-approval-first",
         1100,
+        true,
     )
     .await
     .unwrap();
@@ -458,10 +482,11 @@ where
         .await
         .unwrap();
     let error = repo
-        .approve_backchannel_authentication_grant(
+        .decide_backchannel_authentication_grant(
             &consumable.auth_req_id_hash,
             "backchannel-approval-first",
             1200,
+            true,
         )
         .await
         .expect_err("consumed grant must not approve");
@@ -470,10 +495,11 @@ where
         "consumed grant approval returned {error:?}"
     );
     let error = repo
-        .deny_backchannel_authentication_grant(
+        .decide_backchannel_authentication_grant(
             &consumable.auth_req_id_hash,
             "backchannel-approval-first",
             1300,
+            false,
         )
         .await
         .expect_err("consumed grant must not deny");
@@ -481,10 +507,11 @@ where
 
     // An unknown grant is still NotFound, not a conflict.
     let error = repo
-        .approve_backchannel_authentication_grant(
+        .decide_backchannel_authentication_grant(
             "auth-req-approval-unknown",
             "backchannel-approval-first",
             1200,
+            true,
         )
         .await
         .expect_err("unknown grant must not approve");

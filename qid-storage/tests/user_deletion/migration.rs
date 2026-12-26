@@ -192,7 +192,7 @@ async fn sql_authentication_ownership_migration_drops_orphans_and_preserves_live
             .is_err()
     );
     assert!(
-        repo.approve_backchannel_authentication_grant("pending", "missing", 200)
+        repo.decide_backchannel_authentication_grant("pending", "missing", 200, true)
             .await
             .is_err()
     );

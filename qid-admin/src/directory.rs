@@ -280,53 +280,26 @@ pub(crate) async fn update_user<R: Repository>(
     JsonObject(req): JsonObject<UpdateUserRequest>,
 ) -> impl IntoResponse {
     let (_admin, _elevation) = admin_mutation!(state, &headers, Perm::DirectoryAdmin, Some(&realm));
-    let existing = match state.repo.get_user_by_id(&user_id).await {
-        Ok(Some(u)) => u,
-        Ok(None) => {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(serde_json::json!({ "error": "user not found" })),
-            )
-                .into_response();
-        }
-        Err(e) => return qid_http::error_response(e),
+    let patch = qid_storage::UserPatch {
+        email: req.email.map(Some),
+        display_name: req.display_name,
+        email_verified: req.email_verified,
     };
-    if existing.realm_id != realm {
-        return qid_http::error_response(QidError::NotFound {
-            resource: format!("user {user_id}"),
-        });
-    }
-
-    let email_changed = req.email.is_some();
-    let display_name_changed = req.display_name.is_some();
-    let email_verified_changed = req.email_verified.is_some();
-    let updated = User {
-        id: user_id.clone(),
-        realm_id: existing.realm_id.clone(),
-        email: req.email.or(existing.email),
-        email_verified: req.email_verified.unwrap_or(existing.email_verified),
-        display_name: req.display_name.or(existing.display_name),
-        failed_login_attempts: existing.failed_login_attempts,
-        locked_until: existing.locked_until,
-        org: existing.org,
-    };
-    let target_realm = realm.clone();
-
-    match state.repo.update_user(&updated, Some(&realm)).await {
-        Ok(()) => {
+    match state.repo.update_user(&realm, &user_id, patch).await {
+        Ok((before, updated)) => {
             if let Err(e) = append_admin_audit(
                 &state,
                 &headers,
                 &_admin,
                 &_elevation,
-                Some(target_realm),
+                Some(realm),
                 "user.update",
                 "user",
                 &user_id,
                 serde_json::json!({
-                    "email_changed": email_changed,
-                    "display_name_changed": display_name_changed,
-                    "email_verified_changed": email_verified_changed,
+                    "email_changed": before.email != updated.email,
+                    "display_name_changed": before.display_name != updated.display_name,
+                    "email_verified_changed": before.email_verified != updated.email_verified,
                 }),
             )
             .await

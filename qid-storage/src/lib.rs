@@ -224,7 +224,7 @@ delegate!(UserRepository {
     list_user_emails_after(&self, realm_id: &qid_core::tenant::RealmId, after_id: Option<&str>, limit: usize) -> QidResult<Vec<String>>;
     list_users_page(&self, realm_id: &qid_core::tenant::RealmId, offset: usize, limit: usize) -> QidResult<Vec<qid_core::models::User>>;
     delete_user(&self, id: &str, realm: Option<&str>) -> QidResult<()>;
-    update_user(&self, user: &qid_core::models::User, realm: Option<&str>) -> QidResult<()>;
+    update_user(&self, realm: &str, id: &str, patch: UserPatch) -> QidResult<(qid_core::models::User, qid_core::models::User)>;
     store_password_credential(&self, cred: &qid_core::models::PasswordCredential) -> QidResult<()>;
     finish_password_login(&self, attempt: PasswordAttempt) -> QidResult<Option<qid_core::models::User>>;
     get_password_credential(&self, user_id: &str) -> QidResult<Option<qid_core::models::PasswordCredential>>;

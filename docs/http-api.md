@@ -529,7 +529,7 @@ require their configured reason and, when enabled, a valid
 | `GET, POST` | `/admin/api/v1/realms` | List/create realms. |
 | `GET, DELETE` | `/admin/api/v1/realms/:realm` | Get/delete realm. |
 | `GET, POST` | `/admin/api/v1/:realm/users` | List/create users. A user id the deployment already holds is refused, and so is an email the realm already holds for another user. |
-| `GET, PUT, DELETE` | `/admin/api/v1/:realm/users/:user_id` | Get/update/delete user. An update that gives the user an email another user of the realm already holds is refused. |
+| `GET, PUT, DELETE` | `/admin/api/v1/:realm/users/:user_id` | Get/update/delete user. PUT updates only supplied `email`, `display_name` and `email_verified` values. Changing the exact address clears verification unless explicitly set. To attest `email_verified: true`, include the nonblank address in the same request. An address already held by another user in the realm is refused. |
 | `PUT, DELETE` | `/admin/api/v1/:realm/users/:user_id/attestation` | Replace or revoke a CIAM proofing snapshot. |
 | `GET` | `/admin/api/v1/:realm/sessions` | List sessions. |
 | `POST` | `/admin/api/v1/:realm/sessions/:session_id/revoke` | Revoke session. |

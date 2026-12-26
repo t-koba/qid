@@ -146,10 +146,12 @@ where
         ..user.clone()
     };
     repo.create_user(&bob).await.expect("create user failed");
-    let mut renamed = bob.clone();
-    renamed.email = Some("alice@example.com".to_string());
     let err = repo
-        .update_user(&renamed, None)
+        .update_user(
+            &realm.0,
+            &bob.id,
+            qid_storage::UserPatch::mailbox(user.email.clone(), None),
+        )
         .await
         .expect_err("an update that takes another user's email must fail");
     assert!(
@@ -173,32 +175,18 @@ where
         "the refusal changed the incumbent"
     );
 
-    // A user may keep its own email.
-    let mut unchanged = user.clone();
-    unchanged.display_name = Some("Alice (renamed)".to_string());
-    repo.update_user(&unchanged, None)
+    let (_, stored) = repo
+        .update_user(
+            &realm.0,
+            &user.id,
+            qid_storage::UserPatch {
+                display_name: Some("Alice (renamed)".into()),
+                ..qid_storage::UserPatch::mailbox(user.email.clone(), None)
+            },
+        )
         .await
-        .expect("a user keeping its own email must be allowed");
-    let stored = repo
-        .get_user_by_id(&user.id)
-        .await
-        .expect("get user by id failed")
-        .expect("the user must still exist");
+        .unwrap();
     assert_eq!(stored.email, user.email);
-    assert_eq!(stored.display_name, unchanged.display_name);
-
-    // The owner (realm) of a user does not change on update: an input that
-    // names another realm is ignored, and the stored realm is unchanged.
-    let mut moved = user.clone();
-    moved.realm_id = other_realm.0.clone();
-    moved.display_name = Some("moved".to_string());
-    repo.update_user(&moved, None)
-        .await
-        .expect("an update may not change the owner, but must still apply");
-    let stored = repo
-        .get_user_by_id(&user.id)
-        .await
-        .expect("get user by id failed")
-        .expect("the user must still exist");
-    assert_eq!(stored.realm_id, user.realm_id, "update changed the owner");
+    assert!(stored.email_verified);
+    assert_eq!(stored.display_name.as_deref(), Some("Alice (renamed)"));
 }

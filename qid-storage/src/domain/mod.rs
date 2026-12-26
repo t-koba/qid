@@ -12,6 +12,39 @@ use qid_core::{
     },
 };
 
+impl crate::UserPatch {
+    pub(crate) fn apply(self, current: Option<User>) -> QidResult<(User, User)> {
+        let before = current.ok_or_else(|| QidError::NotFound {
+            resource: "user".into(),
+        })?;
+        if self.email_verified == Some(true)
+            && self
+                .email
+                .as_ref()
+                .and_then(Option::as_deref)
+                .is_none_or(|email| email.trim().is_empty())
+        {
+            return Err(QidError::BadRequest {
+                message: "verifying an email requires the address in the same update".into(),
+            });
+        }
+        let mut after = before.clone();
+        if let Some(email) = self.email {
+            if email != before.email {
+                after.email_verified = false;
+            }
+            after.email = email;
+        }
+        if let Some(verified) = self.email_verified {
+            after.email_verified = verified;
+        }
+        if let Some(name) = self.display_name {
+            after.display_name = Some(name);
+        }
+        Ok((before, after))
+    }
+}
+
 pub(crate) struct LoginUpdate {
     pub user: User,
     pub counters_changed: bool,

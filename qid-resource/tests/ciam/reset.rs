@@ -139,14 +139,15 @@ async fn ciam_password_reset_issue_is_generic_for_unknown_ineligible_and_unconfi
     assert_eq!(unknown.status(), StatusCode::ACCEPTED);
     let unknown_body = json(unknown).await;
 
-    let mut user = state
+    state
         .repo
-        .get_user_by_id_in_realm(&RealmId::from("test"), "user-ciam")
+        .update_user(
+            "test",
+            "user-ciam",
+            qid_storage::UserPatch::mailbox(None, None),
+        )
         .await
-        .unwrap()
         .unwrap();
-    user.email = None;
-    state.repo.update_user(&user, None).await.unwrap();
     let ineligible = post_password_reset_issue(&app, "test", "user-ciam").await;
     assert_eq!(ineligible.status(), StatusCode::ACCEPTED);
     assert_eq!(json(ineligible).await, unknown_body);

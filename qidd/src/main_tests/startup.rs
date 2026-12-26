@@ -255,7 +255,7 @@ const RADIUS_TEST_CONTEXT: RadiusAccessRequestContext =
 #[tokio::test]
 async fn network_aaa_legacy_authorizer_gates_assertions() {
     let (_state_dir, repo) = test_repo("network-aaa-authorizer").await;
-    let mut user = User {
+    let user = User {
         id: "user-alice".to_string(),
         realm_id: "corp".to_string(),
         email: Some("alice@example.com".to_string()),
@@ -309,8 +309,13 @@ async fn network_aaa_legacy_authorizer_gates_assertions() {
     };
     assert!(accepted("alice@example.com").await);
     assert!(!accepted("Alice@example.com").await);
-    user.email = Some("renamed@example.com".into());
-    repo.update_user(&user, Some("corp")).await.unwrap();
+    repo.update_user(
+        "corp",
+        &user.id,
+        qid_storage::UserPatch::mailbox(Some("renamed@example.com".into()), Some(true)),
+    )
+    .await
+    .unwrap();
     assert!(!accepted("alice@example.com").await);
     assert!(accepted("renamed@example.com").await);
 

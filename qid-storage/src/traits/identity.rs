@@ -27,6 +27,25 @@ pub trait RealmRepository: Send + Sync + 'static {
     async fn delete_realm(&self, id: &RealmId, expected_tenant: &TenantId) -> QidResult<()>;
 }
 
+/// An omitted field stays unchanged. Some(None) removes the address.
+#[derive(Default)]
+pub struct UserPatch {
+    pub email: Option<Option<String>>,
+    pub display_name: Option<String>,
+    pub email_verified: Option<bool>,
+}
+
+impl UserPatch {
+    /// Replace or remove the address, optionally attesting its verification state.
+    pub fn mailbox(email: Option<String>, email_verified: Option<bool>) -> Self {
+        Self {
+            email: Some(email),
+            email_verified,
+            ..Self::default()
+        }
+    }
+}
+
 /// The password check runs outside storage locks. Commit only against the
 /// account, login address and credential that were actually checked.
 pub struct PasswordAttempt {
@@ -87,7 +106,13 @@ pub trait UserRepository: Send + Sync + 'static {
     /// None permits unrestricted, idempotent cleanup, including orphaned state.
     async fn delete_user(&self, id: &str, realm: Option<&str>) -> QidResult<()>;
     /// Update profile fields only. The incumbent realm and password lockout are preserved.
-    async fn update_user(&self, user: &User, realm: Option<&str>) -> QidResult<()>;
+    /// Return the before and after images for audit from the same transaction.
+    async fn update_user(
+        &self,
+        realm: &str,
+        id: &str,
+        patch: crate::UserPatch,
+    ) -> QidResult<(User, User)>;
     async fn store_password_credential(&self, cred: &PasswordCredential) -> QidResult<()>;
     /// Serialize account lockout and optional rehash. A failed check commits
     /// its counter and returns None. Only a current, unlocked success returns a user.

@@ -126,9 +126,14 @@ async fn reset_regressions(repo: &impl Repository) {
     let realm: RealmId = "realm".into();
     // A delayed issue or a valid proof delivered before a contact change
     // must not authorize the new mailbox's account.
-    let mut owner = repo.get_user_by_id("owner").await.unwrap().unwrap();
-    let original = owner.email.replace("replacement@example.com".into());
-    repo.update_user(&owner, None).await.unwrap();
+    let (owner, _) = repo
+        .update_user(
+            "realm",
+            "owner",
+            qid_storage::UserPatch::mailbox(Some("replacement@example.com".into()), None),
+        )
+        .await
+        .unwrap();
     assert!(
         !repo
             .try_issue_password_reset_token(&issuance_token("stale", "realm", "owner", 150), 5, 200)
@@ -148,8 +153,13 @@ async fn reset_regressions(repo: &impl Repository) {
         .is_err()
     );
     assert_state(repo, "previous", None, false).await;
-    owner.email = original;
-    repo.update_user(&owner, None).await.unwrap();
+    repo.update_user(
+        "realm",
+        "owner",
+        qid_storage::UserPatch::mailbox(owner.email, None),
+    )
+    .await
+    .unwrap();
     // Every rejection leaves both owners' credentials and the unused token intact.
     for (id, realm, hash, device, user, now, expected) in [
         (

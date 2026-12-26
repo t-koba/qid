@@ -6,9 +6,18 @@ async fn send_is_generic_with_stable_binding_across_all_suppressions() {
     let (cookie, _, expected) = f.issue(None).await;
     let (same_cookie, _, _) = f.issue(Some(&cookie)).await;
     assert_eq!(same_cookie, cookie);
-    let mut unverified = user();
-    unverified.email_verified = false;
-    f.state.repo.update_user(&unverified, None).await.unwrap();
+    f.state
+        .repo
+        .update_user(
+            "test",
+            "alice",
+            qid_storage::UserPatch {
+                email_verified: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
     for (realm, email) in [
         ("test", "Stored.Address@example.com"),
         ("test", "unknown@example.com"),
@@ -25,9 +34,11 @@ async fn send_is_generic_with_stable_binding_across_all_suppressions() {
         assert_eq!(cookie_value(&response), cookie);
         assert_eq!(body(response).await, expected);
     }
-    unverified.email_verified = true;
-    unverified.email = None;
-    f.state.repo.update_user(&unverified, None).await.unwrap();
+    f.state
+        .repo
+        .update_user("test", "alice", qid_storage::UserPatch::mailbox(None, None))
+        .await
+        .unwrap();
     let response = post(
         &f.app,
         "/api/v1/test/auth/email-magic-link/send",

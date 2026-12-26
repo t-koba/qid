@@ -58,9 +58,16 @@ async fn postgres_delivery_challenge_contract() {
             .unwrap()
     );
 
-    let mut unverified = user.clone();
-    unverified.email_verified = false;
-    repo.update_user(&unverified, None).await.unwrap();
+    repo.update_user(
+        &user.realm_id,
+        &user.id,
+        qid_storage::UserPatch {
+            email_verified: Some(false),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     let refused = challenge(format!("unverified-{suffix}"));
     assert!(
         !repo

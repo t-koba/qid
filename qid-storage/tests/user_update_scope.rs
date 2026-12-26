@@ -30,60 +30,56 @@ async fn assert_scope(repo: &impl Repository) {
         .unwrap();
     }
     let original = user("shared", "a");
+    use qid_storage::UserPatch;
+    let patch = || UserPatch::mailbox(Some("A@example.com".into()), None);
     assert!(matches!(
-        repo.update_user(&original, Some("a")).await,
+        repo.update_user("a", "shared", patch()).await,
         Err(QidError::NotFound { .. })
     ));
-    assert!(repo.get_user_by_id("shared").await.unwrap().is_none());
     repo.create_user(&original).await.unwrap();
-    let mut changed = original.clone();
-    changed.display_name = Some("updated".into());
-    changed.email_verified = false;
-    changed.failed_login_attempts = 2;
-    changed.locked_until = None;
-    changed.org = Some("old org".into());
-    repo.update_user(&changed, Some("a")).await.unwrap();
-    // Stale profile edits cannot unlock the account.
-    changed.failed_login_attempts = original.failed_login_attempts;
-    changed.locked_until = original.locked_until;
-    assert_eq!(
-        serde_json::to_value(repo.get_user_by_id("shared").await.unwrap().unwrap()).unwrap(),
-        serde_json::to_value(&changed).unwrap()
+    let (address, name) = tokio::join!(
+        repo.update_user("a", "shared", patch()),
+        repo.update_user(
+            "a",
+            "shared",
+            UserPatch {
+                display_name: Some("updated".into()),
+                ..Default::default()
+            }
+        )
     );
-    let mut neighbor = user("neighbor", "a");
-    neighbor.email = Some("neighbor@example.com".into());
-    repo.create_user(&neighbor).await.unwrap();
-    let mut conflict = changed.clone();
-    conflict.email = neighbor.email.clone();
+    let (before, after) = address.unwrap();
+    assert!(before.email_verified && !after.email_verified);
+    name.unwrap();
+    let stored = repo.get_user_by_id("shared").await.unwrap().unwrap();
+    assert_eq!(stored.email.as_deref(), Some("A@example.com"));
+    assert!(!stored.email_verified);
+    assert_eq!(stored.display_name.as_deref(), Some("updated"));
+    assert_eq!(stored.org, original.org);
+    assert_eq!(stored.failed_login_attempts, original.failed_login_attempts);
+    assert_eq!(stored.locked_until, original.locked_until);
     assert!(matches!(
-        repo.update_user(&conflict, Some("a")).await,
-        Err(QidError::Conflict { .. })
+        repo.update_user(
+            "a",
+            "shared",
+            UserPatch {
+                email_verified: Some(true),
+                ..Default::default()
+            }
+        )
+        .await,
+        Err(QidError::BadRequest { .. })
     ));
-    assert_eq!(
-        serde_json::to_value(repo.get_user_by_id("shared").await.unwrap().unwrap()).unwrap(),
-        serde_json::to_value(&changed).unwrap()
-    );
-    assert!(matches!(
-        repo.update_user(&changed, Some("b")).await,
-        Err(QidError::NotFound { .. })
-    ));
-    assert_eq!(
-        serde_json::to_value(repo.get_user_by_id("shared").await.unwrap().unwrap()).unwrap(),
-        serde_json::to_value(&changed).unwrap()
-    );
-    // Simulate the admin pre-read, then delete and reuse the caller-supplied ID.
-    let stale = repo.get_user_by_id("shared").await.unwrap().unwrap();
     repo.delete_user("shared", Some("a")).await.unwrap();
     let replacement = user("shared", "b");
     repo.create_user(&replacement).await.unwrap();
     assert!(matches!(
-        repo.update_user(&stale, Some("a")).await,
+        repo.update_user("a", "shared", patch()).await,
         Err(QidError::NotFound { .. })
     ));
-    assert_eq!(
-        serde_json::to_value(repo.get_user_by_id("shared").await.unwrap().unwrap()).unwrap(),
-        serde_json::to_value(&replacement).unwrap()
-    );
+    let stored = repo.get_user_by_id("shared").await.unwrap().unwrap();
+    assert_eq!(stored.email, replacement.email);
+    assert!(stored.email_verified);
 }
 
 #[tokio::test]
@@ -92,24 +88,6 @@ async fn scoped_update_contract_file_and_sql() {
     assert_scope(&sql).await;
     let file = support::file_repo("user-update-scope").await;
     assert_scope(&file).await;
-}
-
-#[tokio::test]
-async fn unscoped_missing_update_is_not_found_in_file_and_sql() {
-    let missing = user("missing", "a");
-    let file = support::file_repo("user-update-missing").await;
-    assert!(matches!(
-        file.update_user(&missing, None).await,
-        Err(QidError::NotFound { .. })
-    ));
-    assert!(file.get_user_by_id("missing").await.unwrap().is_none());
-
-    let sql = support::sql_repo().await;
-    assert!(matches!(
-        sql.update_user(&missing, None).await,
-        Err(QidError::NotFound { .. })
-    ));
-    assert!(sql.get_user_by_id("missing").await.unwrap().is_none());
 }
 
 #[tokio::test]

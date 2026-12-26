@@ -57,14 +57,18 @@ async fn issuance_contract(repo: &impl Repository) {
     assert!(missing(repo, &stale.id).await);
     let foreign = issuance("other", "owner", "owner@example.com", "foreign-realm", 100);
     assert!(!issue(repo, &foreign, 1, 10).await);
-    let mut verified = repo.get_user_by_id("owner").await.unwrap().unwrap();
-    verified.email_verified = true;
-    repo.update_user(&verified, None).await.unwrap();
+    let change = |address: &str, verified| {
+        repo.update_user(
+            "test",
+            "owner",
+            qid_storage::UserPatch::mailbox(Some(address.into()), verified),
+        )
+    };
+    change("owner@example.com", Some(true)).await.unwrap();
     let ineligible = issuance("test", "owner", "owner@example.com", "verified-owner", 100);
     assert!(!issue(repo, &ineligible, 1, 10).await);
     assert!(missing(repo, &ineligible.id).await);
-    verified.email_verified = false;
-    repo.update_user(&verified, None).await.unwrap();
+    change("owner@example.com", Some(false)).await.unwrap();
     // Stored records of another purpose, owner or realm do not spend this
     // account's email-verification budget.
     repo.create_realm(
@@ -161,9 +165,7 @@ async fn issuance_contract(repo: &impl Repository) {
         row(repo, &old.id).await.consumed_at_epoch_seconds,
         Some(101)
     );
-    verified.email_verified = false;
-    verified.email = Some("replacement@example.com".into());
-    repo.update_user(&verified, None).await.unwrap();
+    change("replacement@example.com", None).await.unwrap();
     let changed_address = issuance(
         "test",
         "owner",
@@ -172,8 +174,7 @@ async fn issuance_contract(repo: &impl Repository) {
         109,
     );
     assert!(!issue(repo, &changed_address, 1, 10).await);
-    verified.email = Some("owner@example.com".into());
-    repo.update_user(&verified, None).await.unwrap();
+    change("owner@example.com", None).await.unwrap();
     // Window [100,109]: the old record still counts at equality.
     let next = issuance("test", "owner", "owner@example.com", "not-delivered", 109);
     assert!(!issue(repo, &next, 1, 10).await);

@@ -14,17 +14,17 @@ async fn real_webauthn_login_can_obtain_elevation_but_weaker_login_cannot() {
             .argon2id
             .parallelism = 1;
         let f = Fixture::new(sqlite, config, Some("tenant")).await;
-        let mut user = f
+        let email = "operator@example.com".to_string();
+        let (_, user) = f
             .state
             .repo
-            .get_user_by_id("operator")
+            .update_user(
+                "test",
+                "operator",
+                qid_storage::UserPatch::mailbox(Some(email.clone()), Some(true)),
+            )
             .await
-            .unwrap()
             .unwrap();
-        let email = "operator@example.com".to_string();
-        user.email = Some(email.clone());
-        user.email_verified = true;
-        f.state.repo.update_user(&user, None).await.unwrap();
         f.state
             .repo
             .store_password_credential(&PasswordCredential {

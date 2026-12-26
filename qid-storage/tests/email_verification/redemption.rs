@@ -59,10 +59,14 @@ async fn contract(repo: &impl Repository) {
     repo.store_ciam_verification_challenge(&stale)
         .await
         .unwrap();
-    let mut user = repo.get_user_by_id("owner").await.unwrap().unwrap();
-    user.email_verified = false;
-    user.email = Some("OWNER@example.com".into()); // exact, not case-folded equality
-    repo.update_user(&user, None).await.unwrap();
+    let change = |email| {
+        repo.update_user(
+            "test",
+            "owner",
+            qid_storage::UserPatch::mailbox(email, None),
+        )
+    };
+    change(Some("OWNER@example.com".into())).await.unwrap();
     assert!(!confirm(repo, "test", &stale.id, "owner", &stale.code_hash, 150, 5).await);
     assert_eq!(row(repo, &stale.id).await, stale);
     assert!(
@@ -73,11 +77,9 @@ async fn contract(repo: &impl Repository) {
             .unwrap()
             .email_verified
     );
-    user.email = None;
-    repo.update_user(&user, None).await.unwrap();
+    change(None).await.unwrap();
     assert!(!confirm(repo, "test", &stale.id, "owner", &stale.code_hash, 150, 5).await);
-    user.email = Some(stale.address.clone());
-    repo.update_user(&user, None).await.unwrap();
+    change(Some(stale.address.clone())).await.unwrap();
     // Competing valid requests: exactly one consumes and verifies.
     let (a, b) = tokio::join!(
         confirm(repo, "test", &stale.id, "owner", &stale.code_hash, 150, 5),
@@ -114,16 +116,23 @@ async fn contract(repo: &impl Repository) {
     let mut race = challenge;
     race.id = "contact-race".into();
     repo.store_ciam_verification_challenge(&race).await.unwrap();
-    user.email_verified = false;
-    repo.update_user(&user, None).await.unwrap();
-    user.email = Some("replacement@example.com".into());
+    repo.update_user(
+        "test",
+        "owner",
+        qid_storage::UserPatch {
+            email_verified: Some(false),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     let (verified, updated) = tokio::join!(
         confirm(repo, "test", &race.id, "owner", &race.code_hash, 150, 5),
-        repo.update_user(&user, None),
+        change(Some("replacement@example.com".into())),
     );
     updated.unwrap();
     let final_user = repo.get_user_by_id("owner").await.unwrap().unwrap();
-    assert_eq!(final_user.email, user.email);
+    assert_eq!(final_user.email.as_deref(), Some("replacement@example.com"));
     assert!(!final_user.email_verified);
     let final_row = row(repo, &race.id).await;
     assert_eq!(final_row.consumed_at_epoch_seconds.is_some(), verified);

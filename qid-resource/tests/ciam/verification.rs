@@ -376,14 +376,15 @@ async fn email_verification_bounds_attempts_rejects_stale_email_and_expiry() {
     assert_eq!(row.attempt_count, 2);
     assert!(row.consumed_at_epoch_seconds.is_none());
     let (stale, code) = delivered(&app, &cookie, &delivery).await;
-    let mut user = state
+    state
         .repo
-        .get_user_by_id("user-ciam")
+        .update_user(
+            "test",
+            "user-ciam",
+            qid_storage::UserPatch::mailbox(Some("new@example.com".into()), None),
+        )
         .await
-        .unwrap()
         .unwrap();
-    user.email = Some("new@example.com".into());
-    state.repo.update_user(&user, None).await.unwrap();
     assert_eq!(
         verification_post(
             &app,

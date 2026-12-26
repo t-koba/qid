@@ -85,7 +85,16 @@ async fn assert_scope(repo: &impl Repository) {
     };
     let mut profile = user.clone();
     profile.display_name = Some("changed".into());
-    repo.update_user(&profile, Some("a")).await.unwrap();
+    repo.update_user(
+        "a",
+        &profile.id,
+        qid_storage::UserPatch {
+            display_name: profile.display_name.clone(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     let (a, b) = tokio::join!(
         repo.finish_password_login(failed(90)),
         repo.finish_password_login(failed(90))
@@ -119,7 +128,13 @@ async fn assert_scope(repo: &impl Repository) {
     assert_eq!(success.failed_login_attempts, 0);
     assert_eq!(success.display_name, profile.display_name);
     profile.email = Some("changed@example.com".into());
-    repo.update_user(&profile, Some("a")).await.unwrap();
+    repo.update_user(
+        &profile.realm_id,
+        &profile.id,
+        qid_storage::UserPatch::mailbox(profile.email.clone(), Some(profile.email_verified)),
+    )
+    .await
+    .unwrap();
     assert!(repo.finish_password_login(failed(101)).await.is_err());
     assert!(
         repo.finish_password_login(upgrade(&user, &verified))

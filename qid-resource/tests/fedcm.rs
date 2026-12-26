@@ -154,15 +154,15 @@ async fn add_session_in_realm(
 async fn fedcm_token_is_signed_for_approved_client() {
     let (app, state) = setup().await;
     let cookie = add_session(&state, "acct-1").await;
-    let mut account = state
+    state
         .repo
-        .get_user_by_id_in_realm(&RealmId("test".to_string()), "acct-1")
+        .update_user(
+            "test",
+            "acct-1",
+            qid_storage::UserPatch::mailbox(Some("alice@example.com".into()), Some(true)),
+        )
         .await
-        .unwrap()
         .unwrap();
-    account.email = Some("alice@example.com".to_string());
-    account.email_verified = true;
-    state.repo.update_user(&account, None).await.unwrap();
 
     let create_request = with_cookie(
         Request::builder()
@@ -225,15 +225,15 @@ async fn fedcm_token_omits_unverified_or_absent_account_email() {
         ("acct-no-email", None),
     ] {
         let cookie = add_session(&state, account_id).await;
-        let mut account = state
+        state
             .repo
-            .get_user_by_id_in_realm(&RealmId("test".to_string()), account_id)
+            .update_user(
+                "test",
+                account_id,
+                qid_storage::UserPatch::mailbox(email.map(str::to_string), Some(false)),
+            )
             .await
-            .unwrap()
             .unwrap();
-        account.email = email.map(str::to_string);
-        account.email_verified = false;
-        state.repo.update_user(&account, None).await.unwrap();
 
         let create_request = with_cookie(
             Request::builder()

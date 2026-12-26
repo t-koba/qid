@@ -254,22 +254,29 @@ async fn email_verification_issue_requires_current_unverified_owner() {
         setup_with_transport(verification_config(), &[], Some(delivery.clone())).await;
     let cookie = add_session(&state, "user-ciam").await;
     // An already-verified owner is ineligible: rejected before any delivery.
-    let mut user = state
+    state
         .repo
-        .get_user_by_id("user-ciam")
+        .update_user(
+            "test",
+            "user-ciam",
+            qid_storage::UserPatch::mailbox(Some("ciam@example.com".into()), Some(true)),
+        )
         .await
-        .unwrap()
         .unwrap();
-    user.email_verified = true;
-    state.repo.update_user(&user, None).await.unwrap();
     let response =
         verification_post(&app, "test", "issue", Some(&cookie), serde_json::json!({})).await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     assert!(delivery.requests.lock().unwrap().is_empty());
     // A changed stored address is the only destination, still unverified.
-    user.email_verified = false;
-    user.email = Some("new-address@example.com".into());
-    state.repo.update_user(&user, None).await.unwrap();
+    state
+        .repo
+        .update_user(
+            "test",
+            "user-ciam",
+            qid_storage::UserPatch::mailbox(Some("new-address@example.com".into()), None),
+        )
+        .await
+        .unwrap();
     let response =
         verification_post(&app, "test", "issue", Some(&cookie), serde_json::json!({})).await;
     assert_eq!(response.status(), StatusCode::OK);

@@ -155,7 +155,12 @@ impl UserRepository for FakeReadRepo {
     async fn delete_user(&self, _: &str, _: Option<&str>) -> QidResult<()> {
         unreachable!()
     }
-    async fn update_user(&self, _: &User, _: Option<&str>) -> QidResult<()> {
+    async fn update_user(
+        &self,
+        _: &str,
+        _: &str,
+        _: qid_storage::UserPatch,
+    ) -> QidResult<(User, User)> {
         unreachable!()
     }
     async fn store_password_credential(&self, _: &PasswordCredential) -> QidResult<()> {

@@ -104,7 +104,7 @@ async fn directory_mutations_are_bound_to_the_path_realm() {
             "update in a foreign realm",
             Method::PUT,
             "directory-user",
-            Some(serde_json::json!({"error":"user directory-user not found"})),
+            Some(serde_json::json!({"error":"user not found"})),
         ),
         (
             "update a missing user",
@@ -178,6 +178,18 @@ async fn directory_mutations_are_bound_to_the_path_realm() {
     ] {
         assert_eq!(event.metadata_json["operation"][changed], true, "{changed}");
     }
+
+    let mut edit = request(Method::PUT, "realm-other", "directory-user");
+    *edit.body_mut() = Body::from(r#"{"email":"changed@example.com"}"#);
+    let response = app.clone().oneshot(edit).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response_json(response).await;
+    assert_eq!(body["email_verified"], false);
+    assert_eq!(body["display_name"], "Updated");
+    let audit = state.repo.list_audit_events(None, 100).await.unwrap();
+    assert!(audit.iter().any(|e| e.action == "user.update"
+        && e.metadata_json["operation"]["display_name_changed"] == false
+        && e.metadata_json["operation"]["email_verified_changed"] == true));
 
     assert_eq!(
         app.clone()

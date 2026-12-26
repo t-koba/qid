@@ -98,13 +98,19 @@ async fn stale_unverified_expired_and_foreign_purpose_credentials_fail() {
         let f = Fixture::new(|_| {}, true).await;
         let (cookie, mut credential, _) = f.issue(None).await;
         if matches!(case, "stale" | "unverified") {
-            let mut user = user();
-            if case == "stale" {
-                user.email = Some("changed@example.com".into());
+            let patch = if case == "stale" {
+                qid_storage::UserPatch::mailbox(Some("changed@example.com".into()), Some(true))
             } else {
-                user.email_verified = false;
-            }
-            f.state.repo.update_user(&user, None).await.unwrap();
+                qid_storage::UserPatch {
+                    email_verified: Some(false),
+                    ..Default::default()
+                }
+            };
+            f.state
+                .repo
+                .update_user("test", "alice", patch)
+                .await
+                .unwrap();
         } else {
             let mut record = row(&*f.state.repo, &credential).await;
             record.id = random_secret();

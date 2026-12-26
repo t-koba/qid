@@ -103,30 +103,42 @@ impl UserRepository for FileRepository {
         }
     }
 
-    async fn update_user(&self, user: &User, realm: Option<&str>) -> QidResult<()> {
-        let mut store = self.store.write().await;
-        let incumbent = store
-            .users
-            .get(&user.id)
-            .ok_or_else(|| QidError::NotFound {
-                resource: format!("user {}", user.id),
-            })?;
-        if realm.is_some_and(|realm| incumbent.realm_id != realm) {
-            return Err(QidError::NotFound {
-                resource: format!("user {}", user.id),
-            });
-        }
-        // Preserve the incumbent realm, as SQL does.
-        let mut user = user.clone();
-        user.realm_id.clone_from(&incumbent.realm_id);
-        user.failed_login_attempts = incumbent.failed_login_attempts;
-        user.locked_until = incumbent.locked_until;
-        if let Some(email) = email_held_by_another(&store, &user) {
-            return Err(crate::ownership::user_email_conflict(email, &user.realm_id));
-        }
-        store.put_user(user);
-        drop(store);
-        self.save().await
+    async fn update_user(
+        &self,
+        realm: &str,
+        id: &str,
+        patch: crate::UserPatch,
+    ) -> QidResult<(User, User)> {
+        let repo = self.clone();
+        let realm = realm.to_owned();
+        let id = id.to_owned();
+        tokio::spawn(async move {
+            let guard = match repo.flush_mode {
+                FileFlushMode::Immediate => Some(repo.save_lock.lock().await),
+                FileFlushMode::Interval(_) => None,
+            };
+            let mut store = repo.store.write().await;
+            let (before, user) = patch.apply(
+                store
+                    .users
+                    .get(&id)
+                    .filter(|u| u.realm_id == realm)
+                    .cloned(),
+            )?;
+            if let Some(email) = email_held_by_another(&store, &user) {
+                return Err(crate::ownership::user_email_conflict(email, &realm));
+            }
+            store.put_user(user.clone());
+            if let Err(e) = repo.persist_account_store(guard.as_ref(), &store).await {
+                store.put_user(before);
+                return Err(e);
+            }
+            Ok((before, user))
+        })
+        .await
+        .map_err(|e| QidError::Internal {
+            message: format!("profile persistence task failed: {e}"),
+        })?
     }
 
     async fn store_password_credential(&self, cred: &PasswordCredential) -> QidResult<()> {
@@ -160,7 +172,7 @@ impl UserRepository for FileRepository {
                 let old_credential = update
                     .replacement
                     .and_then(|c| store.credentials_password.insert(user.id.clone(), c));
-                if let Err(error) = repo.persist_password_store(guard.as_ref(), &store).await {
+                if let Err(error) = repo.persist_account_store(guard.as_ref(), &store).await {
                     if let Some(old) = old_user {
                         store.users.insert(user.id.clone(), old);
                     }

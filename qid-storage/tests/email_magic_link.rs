@@ -98,9 +98,14 @@ async fn contract(repo: &impl Repository) {
                 .is_none()
         );
     }
-    let mut unverified = repo.get_user_by_id("owner").await.unwrap().unwrap();
-    unverified.email_verified = false;
-    repo.update_user(&unverified, None).await.unwrap();
+    let change = |email, verified| {
+        repo.update_user(
+            "test",
+            "owner",
+            qid_storage::UserPatch::mailbox(email, Some(verified)),
+        )
+    };
+    change(Some(base.address.clone()), false).await.unwrap();
     let mut ineligible = base.clone();
     ineligible.id = "unverified-owner".into();
     assert!(
@@ -115,8 +120,7 @@ async fn contract(repo: &impl Repository) {
             .unwrap()
             .is_none()
     );
-    unverified.email_verified = true;
-    repo.update_user(&unverified, None).await.unwrap();
+    change(Some(base.address.clone()), true).await.unwrap();
     // Unrelated purposes, owners and realms do not spend this account's budget.
     for kind in ["purpose", "user", "realm"] {
         let mut c = base.clone();
@@ -366,20 +370,16 @@ async fn contract(repo: &impl Repository) {
             .attempt_count,
         0
     );
-    let mut owner = repo.get_user_by_id("owner").await.unwrap().unwrap();
-    for email in [
-        Some("OWNER@example.com".into()),
-        None,
-        Some(base.address.clone()),
+    for (email, verified) in [
+        (Some("OWNER@example.com".into()), true),
+        (None, false),
+        (Some(base.address.clone()), false),
     ] {
-        owner.email = email;
-        owner.email_verified = owner.email.as_deref() != Some(base.address.as_str());
-        repo.update_user(&owner, None).await.unwrap();
+        change(email, verified).await.unwrap();
         assert!(redeem(repo, &base, &base.code_hash, 150, 3).await.is_none());
         assert_eq!(row(repo, &base.id).await, base);
     }
-    owner.email_verified = true;
-    repo.update_user(&owner, None).await.unwrap();
+    change(Some(base.address.clone()), true).await.unwrap();
     // Wrong/missing/malformed binding proofs never spend attempts, even beyond the cap.
     for _ in 0..4 {
         for candidate in [

@@ -62,14 +62,12 @@ async fn check_pages(repo: &impl Repository) -> qid_core::error::QidResult<()> {
             .await?,
         ["client-b"]
     );
-    let mut user =
-        repo.get_user_by_id("b")
-            .await?
-            .ok_or_else(|| qid_core::error::QidError::NotFound {
-                resource: "user b".into(),
-            })?;
-    user.email = Some(" \t\u{2003}".into());
-    repo.update_user(&user, Some("a")).await?;
+    repo.update_user(
+        "a",
+        "b",
+        qid_storage::UserPatch::mailbox(Some(" \t\u{2003}".into()), None),
+    )
+    .await?;
     repo.delete_user("z", Some("a")).await?;
     repo.delete_service_account(Some("a"), "b").await?;
     assert_eq!(

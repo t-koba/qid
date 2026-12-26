@@ -204,22 +204,30 @@ impl UserRepository for SqlRepository {
         Ok(())
     }
 
-    async fn update_user(&self, user: &User, realm: Option<&str>) -> QidResult<()> {
+    async fn update_user(
+        &self,
+        realm: &str,
+        id: &str,
+        patch: crate::UserPatch,
+    ) -> QidResult<(User, User)> {
+        let mut tx = self
+            .begin_write("BEGIN ISOLATION LEVEL READ COMMITTED")
+            .await?;
+        let (before, user) = patch.apply(self.lock_user(&mut tx, realm, id).await?)?;
         let updated_at = match self.database_kind {
             SqlDatabaseKind::Postgres => POSTGRES_EPOCH_DEFAULT,
             SqlDatabaseKind::Sqlite => "strftime('%s', 'now')",
         };
         let query = AssertSqlSafe(format!(
-            "UPDATE users SET email = $1, email_verified = $2, display_name = $3, org = $4, updated_at = {updated_at} WHERE id = $5 AND realm_id = COALESCE($6, realm_id)"
+            "UPDATE users SET email = $1, email_verified = $2, display_name = $3, updated_at = {updated_at} WHERE id = $4 AND realm_id = $5"
         ));
         let result = sqlx::query(query)
             .bind(&user.email)
             .bind(user.email_verified as i64)
             .bind(&user.display_name)
-            .bind(&user.org)
             .bind(&user.id)
             .bind(realm)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(|error| {
                 unique_violation_to_qid_error(error, || {
@@ -232,7 +240,8 @@ impl UserRepository for SqlRepository {
         crate::ownership::ensure_row_present(result.rows_affected(), || {
             format!("user {}", user.id)
         })?;
-        Ok(())
+        tx.commit().await.map_err(storage_to_qid_error)?;
+        Ok((before, user))
     }
 }
 

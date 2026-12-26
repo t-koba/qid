@@ -16,18 +16,23 @@ pub(in crate::sql) struct UserRow {
     org: Option<String>,
 }
 
-impl From<UserRow> for User {
-    fn from(row: UserRow) -> Self {
-        Self {
+impl TryFrom<UserRow> for User {
+    type Error = QidError;
+    fn try_from(row: UserRow) -> QidResult<Self> {
+        Ok(Self {
             id: row.id,
             realm_id: row.realm_id,
             email: row.email,
-            email_verified: row.email_verified != 0,
+            email_verified: super::stored_flag(row.email_verified)?,
             display_name: row.display_name,
-            failed_login_attempts: row.failed_login_attempts as u32,
-            locked_until: row.locked_until.map(|v| v as u64),
+            failed_login_attempts: row.failed_login_attempts.try_into().map_err(|_| {
+                QidError::Internal {
+                    message: "invalid stored login failure count".into(),
+                }
+            })?,
+            locked_until: row.locked_until.map(super::stored_time).transpose()?,
             org: row.org,
-        }
+        })
     }
 }
 

@@ -6,7 +6,7 @@ use super::*;
 impl UserRepository for FileRepository {
     async fn create_user(&self, user: &User) -> QidResult<()> {
         let mut store = self.store.write().await;
-        insert::validate_new_record(&store.users, user)?;
+        store.validate_new_user(user)?;
         store.put_user(user.clone());
         drop(store);
         self.save().await
@@ -29,8 +29,7 @@ impl UserRepository for FileRepository {
 
     async fn get_user_by_email(&self, realm_id: &RealmId, email: &str) -> QidResult<Option<User>> {
         let store = self.store.read().await;
-        let matches = store.user_index.owners(realm_id.as_str(), email);
-        let owner = unique_match(matches, "ambiguous user realm/email identity")?;
+        let owner = store.user_index.owner(realm_id.as_str(), email);
         Ok(owner.and_then(|key| store.users.get(key)).cloned())
     }
 
@@ -125,9 +124,7 @@ impl UserRepository for FileRepository {
                     .filter(|u| u.realm_id == realm)
                     .cloned(),
             )?;
-            if let Some(email) = email_held_by_another(&store, &user) {
-                return Err(crate::ownership::user_email_conflict(email, &realm));
-            }
+            store.check_user_email(&user)?;
             store.put_user(user.clone());
             if let Err(e) = repo.persist_account_store(guard.as_ref(), &store).await {
                 store.put_user(before);
@@ -318,17 +315,24 @@ impl Store {
     }
 }
 
-/// The email another user of the realm already holds, if any.
-fn email_held_by_another<'a>(store: &Store, user: &'a User) -> Option<&'a str> {
-    let email = user.email.as_deref()?;
-    store
-        .user_index
-        .owners(&user.realm_id, email)
-        .any(|key| {
-            store
-                .users
-                .get(key)
-                .is_some_and(|stored| stored.id != user.id)
-        })
-        .then_some(email)
+impl Store {
+    pub(super) fn validate_new_user(&self, user: &User) -> QidResult<()> {
+        crate::domain::validate_lockout(user)?;
+        reject_duplicate_id(self.users.contains_key(&user.id), || {
+            format!("user record ID {} already exists", user.id)
+        })?;
+        self.check_user_email(user)
+    }
+
+    fn check_user_email(&self, user: &User) -> QidResult<()> {
+        if let Some(email) = &user.email
+            && self
+                .user_index
+                .owner(&user.realm_id, email)
+                .is_some_and(|key| key != &user.id)
+        {
+            return Err(crate::ownership::user_email_conflict(email, &user.realm_id));
+        }
+        Ok(())
+    }
 }

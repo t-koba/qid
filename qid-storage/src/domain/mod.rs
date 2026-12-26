@@ -198,6 +198,18 @@ pub(crate) fn validate_aauth_person_token_consent_audit(
     )
 }
 
+pub(crate) fn validate_lockout(user: &User) -> QidResult<()> {
+    if user
+        .locked_until
+        .is_some_and(|until| !timestamp_fits_signed(until))
+    {
+        return Err(QidError::BadRequest {
+            message: "lockout deadline out of range".into(),
+        });
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_session_time(value: u64) -> QidResult<()> {
     if !timestamp_fits_signed(value) {
         return Err(QidError::BadRequest {

@@ -6,12 +6,12 @@ use super::*;
 impl ServiceAccountRepository for FileRepository {
     async fn create_service_account(&self, sa: &ServiceAccount) -> QidResult<()> {
         let mut store = self.store.write().await;
-        let accounts = &mut store.service_accounts;
         reject_duplicate_id(
-            accounts.contains_key(&sa.id)
-                || accounts
-                    .values()
-                    .any(|a| a.realm_id == sa.realm_id && a.client_id == sa.client_id),
+            store.service_accounts.contains_key(&sa.id)
+                || store
+                    .service_account_index
+                    .owner(&sa.realm_id, &sa.client_id)
+                    .is_some(),
             crate::domain::conflict::service_account,
         )?;
         store.put_service_account(sa.clone());
@@ -25,15 +25,11 @@ impl ServiceAccountRepository for FileRepository {
         client_id: &str,
     ) -> QidResult<Option<ServiceAccount>> {
         let store = self.store.read().await;
-        let matches = store
-            .service_accounts
-            .values()
-            .filter(|sa| sa.realm_id == realm_id && sa.client_id == client_id);
-        Ok(unique_match(
-            matches,
-            "ambiguous service account realm/client identity; repair externally",
-        )?
-        .cloned())
+        Ok(store
+            .service_account_index
+            .owner(realm_id, client_id)
+            .and_then(|id| store.service_accounts.get(id))
+            .cloned())
     }
 
     async fn list_service_account_ids_after(

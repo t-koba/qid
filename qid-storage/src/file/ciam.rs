@@ -11,7 +11,7 @@ use super::aauth::{
     enrollment_key, enrollment_thumbprint, person_token_code_key, person_token_grant_key,
     person_token_interaction_key, replay_signature_key,
 };
-use super::{audit::push_audit_event, insert::validate_new_record, *};
+use super::{audit::push_audit_event, *};
 
 // Only mutate on admission. Return extracted entries for persistence rollback.
 fn admit_issuance<T>(
@@ -377,7 +377,7 @@ impl CiamRepository for FileRepository {
         tokio::spawn(async move {
             let save_guard = repo.save_lock.lock().await;
             let mut store = repo.store.write().await;
-            validate_new_record(&store.users, &user)?;
+            store.validate_new_user(&user)?;
             validate_identity_link(&store, &link, Some(&user.realm_id))?;
             let audit_len = store.audit_events.len();
             push_audit_event(&mut store.audit_events, &account_audit)?;

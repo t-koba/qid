@@ -51,7 +51,18 @@ async fn assert_scope(repo: &impl Repository) {
     let (before, after) = address.unwrap();
     assert!(before.email_verified && !after.email_verified);
     name.unwrap();
-    let stored = repo.get_user_by_id("shared").await.unwrap().unwrap();
+    assert!(
+        repo.get_user_by_email(&"a".into(), "a@example.com")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let stored = repo
+        .get_user_by_email(&"a".into(), "A@example.com")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.id, original.id);
     assert_eq!(stored.email.as_deref(), Some("A@example.com"));
     assert!(!stored.email_verified);
     assert_eq!(stored.display_name.as_deref(), Some("updated"));
@@ -91,85 +102,42 @@ async fn scoped_update_contract_file_and_sql() {
 }
 
 #[tokio::test]
-async fn legacy_file_email_ambiguity_fails_closed_without_changes() {
-    let dir = std::env::temp_dir().join(format!("qid-user-email-legacy-{}", ulid::Ulid::new()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let seed_path = dir.join("seed.json");
-    let repo = FileRepository::new(seed_path.to_str().unwrap())
-        .await
-        .unwrap();
-    let first = user("first", "a");
-    let mut peer = user("peer", "b");
-    peer.email.clone_from(&first.email);
-    let mut unique = user("unique", "a");
-    unique.email = Some("unique@example.com".into());
-    for record in [&first, &peer, &unique] {
-        repo.create_user(record).await.unwrap();
-    }
-    assert_eq!(
-        repo.get_user_by_email(&"a".into(), "a@example.com")
-            .await
-            .unwrap()
-            .unwrap()
-            .id,
-        first.id
-    );
+async fn invalid_file_account_bindings_fail_opening_without_rewriting() {
+    use serde_json::json;
+    let path = std::env::temp_dir().join(format!("qid-identity-{}.json", ulid::Ulid::new()));
+    let name = path.to_str().unwrap();
+    let repo = FileRepository::new(name).await.unwrap();
+    repo.create_user(&user("first", "a")).await.unwrap();
     drop(repo);
-    // Simulate legacy data that predates realm/email uniqueness on writes.
-    let mut fixture: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&seed_path).unwrap()).unwrap();
-    let second = user("second", "a");
-    fixture["store"]["users"][&second.id] = serde_json::to_value(&second).unwrap();
-    let before = serde_json::to_vec_pretty(&fixture).unwrap();
-    let path = dir.join("store.json");
-    std::fs::write(&path, &before).unwrap();
-    let repo = FileRepository::new(path.to_str().unwrap()).await.unwrap();
-    assert!(matches!(
-        repo.get_user_by_email(&"a".into(), "a@example.com").await,
-        Err(QidError::Conflict { .. })
-    ));
-    for record in [&unique, &peer] {
-        assert_eq!(
-            serde_json::to_value(
-                repo.get_user_by_email(
-                    &record.realm_id.clone().into(),
-                    record.email.as_ref().unwrap()
-                )
-                .await
-                .unwrap()
-                .unwrap()
-            )
-            .unwrap(),
-            serde_json::to_value(record).unwrap()
-        );
+    let seed: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    for case in [
+        "duplicate email",
+        "wrong user",
+        "deadline",
+        "credential",
+        "duplicate client",
+    ] {
+        let mut fixture = seed.clone();
+        let store = &mut fixture["store"];
+        match case {
+            "duplicate email" => store["users"]["second"] = json!(user("second", "a")),
+            "wrong user" => store["users"]["first"]["id"] = json!("second"),
+            "deadline" => store["users"]["first"]["locked_until"] = json!(u64::MAX),
+            "credential" => {
+                store["credentials_password"]["first"] =
+                    json!({"user_id":"second","hash":"fixture","algorithm":"argon2id"})
+            }
+            _ => {
+                for id in ["one", "two"] {
+                    store["service_accounts"][id] =
+                        json!({"id":id,"realm_id":"a","client_id":"client","created_at":1});
+                }
+            }
+        }
+        let before = serde_json::to_vec(&fixture).unwrap();
+        std::fs::write(&path, &before).unwrap();
+        assert!(FileRepository::new(name).await.is_err(), "{case}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
     }
-    for (realm, email) in [("a", "missing@example.com"), ("missing", "a@example.com")] {
-        assert!(
-            repo.get_user_by_email(&realm.into(), email)
-                .await
-                .unwrap()
-                .is_none()
-        );
-    }
-    for record in [&first, &second, &peer, &unique] {
-        assert_eq!(
-            serde_json::to_value(repo.get_user_by_id(&record.id).await.unwrap().unwrap()).unwrap(),
-            serde_json::to_value(record).unwrap()
-        );
-    }
-    assert_eq!(std::fs::read(&path).unwrap(), before);
-    drop(repo);
-    assert_eq!(std::fs::read(&path).unwrap(), before);
-    let repo = FileRepository::new(path.to_str().unwrap()).await.unwrap();
-    repo.delete_user(&first.id, Some("a")).await.unwrap();
-    assert_eq!(
-        repo.get_user_by_email(&"a".into(), "a@example.com")
-            .await
-            .unwrap()
-            .unwrap()
-            .id,
-        second.id
-    );
-    drop(repo);
-    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_file(path).unwrap();
 }

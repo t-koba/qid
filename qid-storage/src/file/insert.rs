@@ -36,10 +36,6 @@ insert_identity!(
     id,
     |record| Some((&record.realm_id, &record.name))
 );
-insert_identity!(User, "user", "user email", id, |record| record
-    .email
-    .as_deref()
-    .map(|email| (record.realm_id.as_str(), email)));
 insert_identity!(ScimUser, "SCIM user", "user name", id, |record| Some((
     &record.realm_id,
     &record.user_name

@@ -3,45 +3,33 @@ use std::ops::Bound::{Excluded, Unbounded};
 
 type Key = (String, String);
 
-/// Derived under the store lock. Keep every matching store key so legacy
-/// duplicates remain detectable until the ambiguity is resolved.
 #[derive(Debug, Clone, Default)]
 pub(super) struct IdentityIndex {
     ids: BTreeSet<Key>,
-    aliases: BTreeMap<Key, Vec<String>>,
+    aliases: BTreeMap<Key, String>,
 }
 
 impl IdentityIndex {
-    fn insert(&mut self, owner: &str, realm: &str, id: &str, alias: Option<&str>) {
+    fn insert(&mut self, realm: &str, id: &str, alias: Option<&str>) -> bool {
         if !id.trim().is_empty() {
             self.ids.insert((realm.into(), id.into()));
         }
-        if let Some(value) = alias {
+        alias.is_none_or(|value| {
             self.aliases
-                .entry((realm.into(), value.into()))
-                .or_default()
-                .push(owner.into());
-        }
+                .insert((realm.into(), value.into()), id.into())
+                .is_none()
+        })
     }
 
-    fn remove(&mut self, owner: &str, realm: String, id: String, alias: Option<String>) {
+    fn remove(&mut self, realm: String, id: String, alias: Option<String>) {
         self.ids.remove(&(realm.clone(), id));
         if let Some(value) = alias {
-            let key = (realm, value);
-            if let Some(owners) = self.aliases.get_mut(&key) {
-                owners.retain(|key| key != owner);
-                if owners.is_empty() {
-                    self.aliases.remove(&key);
-                }
-            }
+            self.aliases.remove(&(realm, value));
         }
     }
 
-    pub(super) fn owners(&self, realm: &str, alias: &str) -> impl Iterator<Item = &String> {
-        self.aliases
-            .get(&(realm.into(), alias.into()))
-            .into_iter()
-            .flatten()
+    pub(super) fn owner(&self, realm: &str, alias: &str) -> Option<&String> {
+        self.aliases.get(&(realm.into(), alias.into()))
     }
 
     pub(super) fn page(
@@ -75,47 +63,68 @@ impl IdentityIndex {
 }
 
 impl Store {
-    pub(super) fn rebuild_identity_indexes(&mut self) {
+    pub(super) fn rebuild_identity_indexes(&mut self) -> QidResult<()> {
         self.user_index = IdentityIndex::default();
         for (key, user) in &self.users {
-            self.user_index
-                .insert(key, &user.realm_id, &user.id, user.email.as_deref());
+            if key != &user.id
+                || crate::domain::validate_lockout(user).is_err()
+                || !self
+                    .user_index
+                    .insert(&user.realm_id, &user.id, user.email.as_deref())
+            {
+                return Err(QidError::Config {
+                    message: "invalid user binding, lockout or duplicate realm email".into(),
+                });
+            }
         }
-        self.rebuild_service_account_index();
-    }
-
-    pub(super) fn rebuild_service_account_index(&mut self) {
+        if self
+            .credentials_password
+            .iter()
+            .any(|(key, cred)| key != &cred.user_id)
+        {
+            return Err(QidError::Config {
+                message: "invalid password credential binding".into(),
+            });
+        }
         self.service_account_index = IdentityIndex::default();
         for (key, sa) in &self.service_accounts {
-            self.service_account_index
-                .insert(key, &sa.realm_id, &sa.id, Some(&sa.client_id));
+            if key != &sa.id
+                || !self
+                    .service_account_index
+                    .insert(&sa.realm_id, &sa.id, Some(&sa.client_id))
+            {
+                return Err(QidError::Config {
+                    message: "invalid service account binding or duplicate realm client".into(),
+                });
+            }
         }
+        Ok(())
     }
 
     pub(super) fn put_user(&mut self, user: User) {
         self.remove_user(&user.id);
         self.user_index
-            .insert(&user.id, &user.realm_id, &user.id, user.email.as_deref());
+            .insert(&user.realm_id, &user.id, user.email.as_deref());
         self.users.insert(user.id.clone(), user);
     }
 
     pub(super) fn remove_user(&mut self, id: &str) {
         if let Some(old) = self.users.remove(id) {
-            self.user_index.remove(id, old.realm_id, old.id, old.email);
+            self.user_index.remove(old.realm_id, old.id, old.email);
         }
     }
 
     pub(super) fn put_service_account(&mut self, sa: ServiceAccount) {
         self.remove_service_account(&sa.id);
         self.service_account_index
-            .insert(&sa.id, &sa.realm_id, &sa.id, Some(&sa.client_id));
+            .insert(&sa.realm_id, &sa.id, Some(&sa.client_id));
         self.service_accounts.insert(sa.id.clone(), sa);
     }
 
     pub(super) fn remove_service_account(&mut self, id: &str) {
         if let Some(old) = self.service_accounts.remove(id) {
             self.service_account_index
-                .remove(id, old.realm_id, old.id, Some(old.client_id));
+                .remove(old.realm_id, old.id, Some(old.client_id));
         }
     }
 }

@@ -36,6 +36,14 @@ where
         locked_until: None,
         org: None,
     };
+    let invalid = User {
+        locked_until: Some(u64::MAX),
+        ..user.clone()
+    };
+    assert!(matches!(
+        repo.create_user(&invalid).await,
+        Err(qid_core::QidError::BadRequest { .. })
+    ));
     repo.create_user(&user).await.expect("create user failed");
 
     // A second user that carries the email in the realm is refused.

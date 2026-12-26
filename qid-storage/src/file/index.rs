@@ -89,7 +89,7 @@ pub(in crate::file) fn index_loaded_store(store: &mut Store) -> QidResult<()> {
             .aauth_enrollment_expiries
             .insert((enrollment.expires_at_epoch_seconds, key.clone()));
     }
-    store.rebuild_identity_indexes();
+    store.rebuild_identity_indexes()?;
     store.rebuild_aauth_thumbprint_index();
     for (key, interaction) in &store.aauth_person_token_interactions {
         if key

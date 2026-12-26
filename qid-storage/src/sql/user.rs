@@ -15,7 +15,7 @@ impl UserRepository for SqlRepository {
             .fetch_optional(&self.pool)
             .await
             .map_err(storage_to_qid_error)?;
-        Ok(row.map(Into::into))
+        row.map(User::try_from).transpose()
     }
 
     async fn get_user_by_id_in_realm(
@@ -30,7 +30,7 @@ impl UserRepository for SqlRepository {
                 .fetch_optional(&self.pool)
                 .await
                 .map_err(storage_to_qid_error)?;
-        Ok(row.map(Into::into))
+        row.map(User::try_from).transpose()
     }
 
     async fn get_user_by_email(&self, realm_id: &RealmId, email: &str) -> QidResult<Option<User>> {
@@ -41,7 +41,7 @@ impl UserRepository for SqlRepository {
                 .fetch_optional(&self.pool)
                 .await
                 .map_err(storage_to_qid_error)?;
-        Ok(row.map(Into::into))
+        row.map(User::try_from).transpose()
     }
 
     async fn store_password_credential(&self, cred: &PasswordCredential) -> QidResult<()> {
@@ -167,7 +167,7 @@ impl UserRepository for SqlRepository {
         .fetch_all(&self.pool)
         .await
         .map_err(storage_to_qid_error)?;
-        Ok(rows.into_iter().map(Into::into).collect())
+        rows.into_iter().map(User::try_from).collect()
     }
 
     async fn delete_user(&self, id: &str, realm: Option<&str>) -> QidResult<()> {
@@ -263,13 +263,14 @@ impl SqlRepository {
         .fetch_optional(connection)
         .await
         .map_err(storage_to_qid_error)?;
-        Ok(user.map(Into::into))
+        user.map(User::try_from).transpose()
     }
 
     pub(super) async fn insert_user(
         connection: &mut sqlx::AnyConnection,
         user: &User,
     ) -> QidResult<()> {
+        crate::domain::validate_lockout(user)?;
         // The primary key and the UNIQUE(realm_id, email) index hold the
         // identity of a user, so the insert itself refuses a second user
         // that carries a taken record ID or a taken email in the realm.

@@ -143,9 +143,15 @@ impl Store {
             .collect();
         self.remove_auth_state(&users, Some(realm));
         self.clients.retain(|_, value| value.realm_id != realm);
-        self.service_accounts
-            .retain(|_, value| value.realm_id != realm);
-        self.rebuild_service_account_index();
+        let accounts: Vec<_> = self
+            .service_accounts
+            .values()
+            .filter(|sa| sa.realm_id == realm)
+            .map(|sa| sa.id.clone())
+            .collect();
+        for id in accounts {
+            self.remove_service_account(&id);
+        }
         self.policy_bundles
             .retain(|_, value| value.realm_id != realm);
         self.vc_credential_statuses

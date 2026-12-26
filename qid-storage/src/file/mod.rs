@@ -421,6 +421,35 @@ impl FileRepository {
         .await
     }
 
+    // Only the changed field needs to survive until the commit completes.
+    async fn set_tenant_field<R: 'static, V: Send + 'static>(
+        &self,
+        tenant: &str,
+        id: &str,
+        rows: fn(&mut Store) -> &mut HashMap<String, R>,
+        field: fn(&mut R) -> (&str, &mut V),
+        value: V,
+    ) -> QidResult<bool> {
+        self.commit_change(|store| {
+            let Some((owner, slot)) = rows(store).get_mut(id).map(field) else {
+                return Ok((false, None));
+            };
+            if owner != tenant {
+                return Ok((false, None));
+            }
+            let id = id.to_owned();
+            let old = std::mem::replace(slot, value);
+            Ok((
+                true,
+                Some(move |store: &mut Store, _| {
+                    if let Some(row) = rows(store).get_mut(&id) {
+                        *field(row).1 = old;
+                    }
+                }),
+            ))
+        })
+        .await
+    }
     async fn remove_where<T: Send + 'static>(
         &self,
         id: &str,

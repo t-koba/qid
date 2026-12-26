@@ -108,7 +108,7 @@ impl IgaRepository for FileRepository {
         status: &str,
     ) -> QidResult<()> {
         crate::domain::validate_iga_access_request_status(status)?;
-        self.set_iga_field(
+        self.set_tenant_field(
             tenant_id,
             id,
             |s| &mut s.iga_access_requests,
@@ -249,7 +249,7 @@ impl IgaRepository for FileRepository {
     }
 
     async fn revoke_iga_access_grant(&self, tenant_id: &str, id: &str) -> QidResult<()> {
-        self.set_iga_field(
+        self.set_tenant_field(
             tenant_id,
             id,
             |s| &mut s.iga_access_grants,
@@ -297,7 +297,7 @@ impl IgaRepository for FileRepository {
     }
 
     async fn revoke_iga_jit_privilege_grant(&self, tenant_id: &str, id: &str) -> QidResult<()> {
-        self.set_iga_field(
+        self.set_tenant_field(
             tenant_id,
             id,
             |s| &mut s.iga_jit_privilege_grants,
@@ -355,7 +355,7 @@ impl IgaRepository for FileRepository {
     }
 
     async fn close_iga_access_review_campaign(&self, tenant_id: &str, id: &str) -> QidResult<bool> {
-        self.set_iga_field(
+        self.set_tenant_field(
             tenant_id,
             id,
             |s| &mut s.iga_access_review_campaigns,
@@ -474,7 +474,7 @@ impl IgaRepository for FileRepository {
     }
 
     async fn resolve_iga_finding(&self, tenant_id: &str, id: &str) -> QidResult<()> {
-        self.set_iga_field(
+        self.set_tenant_field(
             tenant_id,
             id,
             |s| &mut s.iga_findings,
@@ -483,36 +483,5 @@ impl IgaRepository for FileRepository {
         )
         .await
         .map(|_| ())
-    }
-}
-
-impl FileRepository {
-    // Only the changed field needs to survive until the commit completes.
-    async fn set_iga_field<R: 'static, V: Send + 'static>(
-        &self,
-        tenant: &str,
-        id: &str,
-        rows: fn(&mut Store) -> &mut HashMap<String, R>,
-        field: fn(&mut R) -> (&str, &mut V),
-        value: V,
-    ) -> QidResult<bool> {
-        self.commit_change(|store| {
-            let Some((owner, slot)) = rows(store).get_mut(id).map(field) else {
-                return Ok((false, None));
-            };
-            if owner != tenant {
-                return Ok((false, None));
-            }
-            let id = id.to_owned();
-            let old = std::mem::replace(slot, value);
-            Ok((
-                true,
-                Some(move |store: &mut Store, _| {
-                    let row = rows(store).get_mut(&id).expect("locked IGA row");
-                    *field(row).1 = old;
-                }),
-            ))
-        })
-        .await
     }
 }

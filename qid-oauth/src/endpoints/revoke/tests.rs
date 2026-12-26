@@ -240,28 +240,31 @@ async fn seed_families(repo: &(impl TokenRepository + qid_storage::ClientReposit
             registration.client_id = client_id.into();
             repo.create_client(&registration).await.unwrap();
         }
-        repo.create_token_family(&TokenFamily {
-            client_registration_id: Some(registration.id.clone()),
-            userinfo_verified_claims: None,
-            id: id.into(),
-            user_id: "user".into(),
-            client_id: client_id.into(),
-            realm_id: realm.into(),
-            current_refresh_hash: qid_core::util::sha256_base64url("refresh-jti"),
-            scopes: vec!["read".into()],
-            auth_time: Some(100),
-            acr: None,
-            amr: vec!["pwd".into()],
-            audience: vec!["api".into()],
-            resource: vec![],
-            authorization_details: None,
-            sender_constraint: None,
-            issued_at: 100,
-            refresh_expires_at: qid_core::util::now_seconds() + 600,
-            session_id: None,
-            pairwise_subject: None,
-            revoked: false,
-        })
+        repo.create_token_family(
+            &TokenFamily {
+                client_registration_id: Some(registration.id.clone()),
+                userinfo_verified_claims: None,
+                id: id.into(),
+                user_id: "user".into(),
+                client_id: client_id.into(),
+                realm_id: realm.into(),
+                current_refresh_hash: qid_core::util::sha256_base64url("refresh-jti"),
+                scopes: vec!["read".into()],
+                auth_time: Some(100),
+                acr: None,
+                amr: vec!["pwd".into()],
+                audience: vec!["api".into()],
+                resource: vec![],
+                authorization_details: None,
+                sender_constraint: None,
+                issued_at: 100,
+                refresh_expires_at: qid_core::util::now_seconds() + 600,
+                session_id: None,
+                pairwise_subject: None,
+                revoked: false,
+            },
+            None,
+        )
         .await
         .unwrap();
     }

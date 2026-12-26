@@ -5,7 +5,7 @@ use super::*;
 #[tokio::test]
 async fn stage_recovery_leaves_symlinked_stage_dir_foreign_file_alone() {
     let (file, repo) = TestFile::new().await;
-    repo.create_token_family(&family("kept", "h"))
+    repo.create_token_family(&family("kept", "h"), None)
         .await
         .unwrap();
     drop(repo);
@@ -43,7 +43,7 @@ async fn stage_recovery_concurrent_swap_leaves_foreign_file_alone() {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     let (file, repo) = TestFile::new().await;
-    repo.create_token_family(&family("kept", "h"))
+    repo.create_token_family(&family("kept", "h"), None)
         .await
         .unwrap();
     drop(repo);

@@ -135,11 +135,11 @@ impl Store {
 }
 
 impl FileRepository {
-    fn check_access_insert(
+    fn insert_access_token(
         clients: &HashMap<String, Client>,
-        access_tokens: &HashMap<String, AccessToken>,
-        token: &AccessToken,
-    ) -> QidResult<()> {
+        access_tokens: &mut HashMap<String, AccessToken>,
+        token: AccessToken,
+    ) -> QidResult<String> {
         Self::client_registration_live(
             clients,
             token.client_registration_id.as_deref(),
@@ -151,7 +151,9 @@ impl FileRepository {
                 message: format!("duplicate token {}", token.jti),
             });
         }
-        Ok(())
+        let jti = token.jti.clone();
+        access_tokens.insert(jti.clone(), token);
+        Ok(jti)
     }
 
     async fn insert_authorization_code(
@@ -335,9 +337,17 @@ impl TokenRepository for FileRepository {
         .await
     }
 
-    async fn create_token_family(&self, family: &TokenFamily) -> QidResult<()> {
+    async fn create_token_family(
+        &self,
+        family: &TokenFamily,
+        initial: Option<&AccessToken>,
+    ) -> QidResult<()> {
         crate::domain::validate_token_family(family)?;
+        if let Some(token) = initial {
+            crate::domain::validate_family_access(family, token)?;
+        }
         let family = family.clone();
+        let initial = initial.cloned();
         self.commit_change(move |store| {
             if let Some(session_id) = family.session_id.as_deref()
                 && !store.sessions.get(session_id).is_some_and(|session| {
@@ -361,12 +371,20 @@ impl TokenRepository for FileRepository {
                     message: format!("duplicate family {}", family.id),
                 });
             }
+            let jti = initial
+                .map(|token| {
+                    Self::insert_access_token(&store.clients, &mut store.access_tokens, token)
+                })
+                .transpose()?;
             let id = family.id.clone();
             store.selectors.add_family(&family);
             store.token_families.insert(id.clone(), family);
             Ok((
                 (),
                 Some(move |store: &mut Store, ()| {
+                    if let Some(jti) = jti {
+                        store.access_tokens.remove(&jti);
+                    }
                     if let Some(mut removed) = store.token_families.remove(&id) {
                         store.selectors.clear_family(&mut removed);
                     }
@@ -386,7 +404,7 @@ impl TokenRepository for FileRepository {
         expected_refresh_hash: &str,
         refresh_hash: &str,
     ) -> QidResult<()> {
-        let id = crate::domain::rotation_family_id(token)?.to_owned();
+        let id = crate::domain::access_family_id(token)?.to_owned();
         let token = token.clone();
         let expected = expected_refresh_hash.to_owned();
         let next = refresh_hash.to_owned();
@@ -397,10 +415,8 @@ impl TokenRepository for FileRepository {
                 &expected,
                 &next,
             )?;
-            Self::check_access_insert(&store.clients, &store.access_tokens, &token)?;
-            let jti = token.jti.clone();
+            let jti = Self::insert_access_token(&store.clients, &mut store.access_tokens, token)?;
             family.current_refresh_hash = next;
-            store.access_tokens.insert(jti.clone(), token);
             Ok((
                 (),
                 Some(move |store: &mut Store, ()| {
@@ -490,9 +506,7 @@ impl TokenRepository for FileRepository {
                     message: "access token family not found".into(),
                 });
             }
-            Self::check_access_insert(&store.clients, &store.access_tokens, &token)?;
-            let jti = token.jti.clone();
-            store.access_tokens.insert(jti.clone(), token);
+            let jti = Self::insert_access_token(&store.clients, &mut store.access_tokens, token)?;
             Ok((
                 (),
                 Some(move |store: &mut Store, ()| {

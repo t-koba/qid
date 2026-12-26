@@ -12,7 +12,7 @@ async fn store_path_inside_stage_namespace_is_refused() {
     {
         let repo_a = family_repo(&path_a).await;
         repo_a
-            .create_token_family(&family("a-kept", "h-a"))
+            .create_token_family(&family("a-kept", "h-a"), None)
             .await
             .unwrap();
     }
@@ -21,7 +21,7 @@ async fn store_path_inside_stage_namespace_is_refused() {
     let seed_path = dir.path().join("seed.json");
     {
         let seed = family_repo(&seed_path).await;
-        seed.create_token_family(&family("b-kept", "h-b"))
+        seed.create_token_family(&family("b-kept", "h-b"), None)
             .await
             .unwrap();
     }
@@ -91,7 +91,7 @@ async fn store_path_inside_stage_namespace_is_refused() {
         "moved-aside bytes must survive byte-for-byte"
     );
     repo_a
-        .create_token_family(&family("a-next", "h-a2"))
+        .create_token_family(&family("a-next", "h-a2"), None)
         .await
         .unwrap();
     assert_family(&repo_a, "a-next", "h-a2").await;
@@ -118,7 +118,7 @@ async fn store_path_inside_stage_namespace_is_refused() {
     let normal_path = dir.path().join("normal").join("b.json");
     let repo_normal = family_repo(&normal_path).await;
     repo_normal
-        .create_token_family(&family("n-kept", "h-n"))
+        .create_token_family(&family("n-kept", "h-n"), None)
         .await
         .unwrap();
     assert_family(&repo_normal, "n-kept", "h-n").await;
@@ -132,7 +132,7 @@ async fn store_path_inside_stage_namespace_is_refused() {
     let dot_stage_file = dir.path().join("normal").join("x.stage");
     let repo_dot = family_repo(&dot_stage_file).await;
     repo_dot
-        .create_token_family(&family("x-kept", "h-x"))
+        .create_token_family(&family("x-kept", "h-x"), None)
         .await
         .unwrap();
     assert_family(&repo_dot, "x-kept", "h-x").await;
@@ -155,7 +155,7 @@ async fn store_path_symlink_into_stage_namespace_is_refused() {
     {
         let repo_a = family_repo(&path_a).await;
         repo_a
-            .create_token_family(&family("a-kept", "h-a"))
+            .create_token_family(&family("a-kept", "h-a"), None)
             .await
             .unwrap();
     }
@@ -165,7 +165,7 @@ async fn store_path_symlink_into_stage_namespace_is_refused() {
     let seed_path = dir.path().join("seed.json");
     {
         let seed = family_repo(&seed_path).await;
-        seed.create_token_family(&family("b-kept", "h-b"))
+        seed.create_token_family(&family("b-kept", "h-b"), None)
             .await
             .unwrap();
     }
@@ -216,7 +216,7 @@ async fn store_path_symlink_into_stage_namespace_is_refused() {
     let alias2_path = alias2.join("b.json");
     let repo_alias = family_repo(&alias2_path).await;
     repo_alias
-        .create_token_family(&family("alias-kept", "h-alias"))
+        .create_token_family(&family("alias-kept", "h-alias"), None)
         .await
         .unwrap();
     assert_family(&repo_alias, "alias-kept", "h-alias").await;

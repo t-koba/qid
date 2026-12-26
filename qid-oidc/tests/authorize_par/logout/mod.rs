@@ -33,28 +33,31 @@ async fn create_logout_participation(
     let issued_at = util::now_seconds();
     state
         .repo
-        .create_token_family(&TokenFamily {
-            userinfo_verified_claims: None,
-            id: format!("logout-family-{session_id}-{}", client.id),
-            user_id: session.user_id,
-            client_id: client.client_id,
-            client_registration_id: Some(client.id),
-            realm_id: session.realm_id,
-            current_refresh_hash: format!("logout-refresh-{session_id}-{client_id}"),
-            scopes: vec!["openid".into()],
-            auth_time: Some(session.auth_time),
-            acr: session.acr,
-            amr: session.amr,
-            audience: vec![client_id.into()],
-            resource: Vec::new(),
-            authorization_details: None,
-            sender_constraint: None,
-            issued_at,
-            refresh_expires_at: issued_at + 3_600,
-            session_id: Some(session_id.into()),
-            pairwise_subject: pairwise_subject.map(str::to_owned),
-            revoked: false,
-        })
+        .create_token_family(
+            &TokenFamily {
+                userinfo_verified_claims: None,
+                id: format!("logout-family-{session_id}-{}", client.id),
+                user_id: session.user_id,
+                client_id: client.client_id,
+                client_registration_id: Some(client.id),
+                realm_id: session.realm_id,
+                current_refresh_hash: format!("logout-refresh-{session_id}-{client_id}"),
+                scopes: vec!["openid".into()],
+                auth_time: Some(session.auth_time),
+                acr: session.acr,
+                amr: session.amr,
+                audience: vec![client_id.into()],
+                resource: Vec::new(),
+                authorization_details: None,
+                sender_constraint: None,
+                issued_at,
+                refresh_expires_at: issued_at + 3_600,
+                session_id: Some(session_id.into()),
+                pairwise_subject: pairwise_subject.map(str::to_owned),
+                revoked: false,
+            },
+            None,
+        )
         .await
         .unwrap();
 }

@@ -259,13 +259,39 @@ pub(crate) fn validate_access_token_times(token: &AccessToken) -> QidResult<()> 
     Ok(())
 }
 
-pub(crate) fn rotation_family_id(token: &AccessToken) -> QidResult<&str> {
+pub(crate) fn access_family_id(token: &AccessToken) -> QidResult<&str> {
     token
         .family_id
         .as_deref()
         .ok_or_else(|| QidError::BadRequest {
-            message: "refresh requires a token family".into(),
+            message: "missing token family ID".into(),
         })
+}
+
+pub(crate) fn validate_family_access(family: &TokenFamily, token: &AccessToken) -> QidResult<()> {
+    let id = access_family_id(token)?;
+    if family.id != id
+        || family.realm_id != token.realm_id
+        || family.user_id != token.user_id
+        || family.client_id != token.client_id
+        || family.client_registration_id != token.client_registration_id
+    {
+        return Err(QidError::NotFound {
+            resource: resource::token_family(id),
+        });
+    }
+    if family.revoked {
+        return Err(QidError::Conflict {
+            message: format!("token family {} is revoked", family.id),
+        });
+    }
+    validate_access_token_times(token)?;
+    if token.issued_at < family.issued_at || token.expires_at > family.refresh_expires_at {
+        return Err(QidError::BadRequest {
+            message: "access token outside family lifetime".into(),
+        });
+    }
+    Ok(())
 }
 
 // Resolve ownership before classifying reuse: a mismatch must never revoke
@@ -276,35 +302,17 @@ pub(crate) fn validate_token_family_rotation<'a>(
     expected_refresh_hash: &str,
     new_refresh_hash: &str,
 ) -> QidResult<&'a mut TokenFamily> {
-    let id = rotation_family_id(token)?;
-    let family = family
-        .filter(|f| {
-            f.id == id
-                && f.realm_id == token.realm_id
-                && f.user_id == token.user_id
-                && f.client_id == token.client_id
-                && f.client_registration_id == token.client_registration_id
-        })
-        .ok_or_else(|| QidError::NotFound {
-            resource: resource::token_family(id),
-        })?;
-    if family.revoked {
-        return Err(QidError::Conflict {
-            message: format!("token family {} is revoked", family.id),
-        });
-    }
+    let id = access_family_id(token)?;
+    let family = family.ok_or_else(|| QidError::NotFound {
+        resource: resource::token_family(id),
+    })?;
+    validate_family_access(family, token)?;
     if family.current_refresh_hash != expected_refresh_hash {
         return Err(refresh_token_consumed(&family.id));
     }
     if new_refresh_hash == expected_refresh_hash {
         return Err(QidError::Conflict {
             message: format!("token family {} refresh hash reuse detected", family.id),
-        });
-    }
-    validate_access_token_times(token)?;
-    if token.issued_at < family.issued_at || token.expires_at > family.refresh_expires_at {
-        return Err(QidError::BadRequest {
-            message: "access token outside family lifetime".into(),
         });
     }
     Ok(family)

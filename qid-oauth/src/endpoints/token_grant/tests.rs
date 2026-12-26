@@ -199,7 +199,7 @@ async fn setup_refresh_case(
         deadline,
     );
     family.session_id = session_id;
-    repo.create_token_family(&family).await.unwrap();
+    repo.create_token_family(&family, None).await.unwrap();
     let token = signed_refresh(&state, &family, &format!("{tag}-jti-1"));
     (state, repo, client, family, token)
 }

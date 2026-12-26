@@ -103,28 +103,31 @@ async fn revoke_route_passes_validated_realm_to_storage() {
         ))
         .await
         .unwrap();
-        repo.create_token_family(&TokenFamily {
-            client_registration_id: Some(id.into()),
-            userinfo_verified_claims: None,
-            id: id.into(),
-            realm_id: realm.into(),
-            client_id: "client".into(),
-            user_id: "user".into(),
-            current_refresh_hash: "hash".into(),
-            scopes: vec!["read".into()],
-            auth_time: Some(now),
-            acr: None,
-            amr: vec!["pwd".into()],
-            audience: vec!["api".into()],
-            resource: Vec::new(),
-            authorization_details: None,
-            sender_constraint: None,
-            issued_at: now,
-            refresh_expires_at: now + 600,
-            session_id: None,
-            pairwise_subject: None,
-            revoked: false,
-        })
+        repo.create_token_family(
+            &TokenFamily {
+                client_registration_id: Some(id.into()),
+                userinfo_verified_claims: None,
+                id: id.into(),
+                realm_id: realm.into(),
+                client_id: "client".into(),
+                user_id: "user".into(),
+                current_refresh_hash: "hash".into(),
+                scopes: vec!["read".into()],
+                auth_time: Some(now),
+                acr: None,
+                amr: vec!["pwd".into()],
+                audience: vec!["api".into()],
+                resource: Vec::new(),
+                authorization_details: None,
+                sender_constraint: None,
+                issued_at: now,
+                refresh_expires_at: now + 600,
+                session_id: None,
+                pairwise_subject: None,
+                revoked: false,
+            },
+            None,
+        )
         .await
         .unwrap();
     }

@@ -72,7 +72,7 @@ async fn refresh_dies_with_revoked_session_but_spares_other_family() {
         now + 86_400,
     );
     first.session_id = Some("s1-session".to_string());
-    repo.create_token_family(&first).await.unwrap();
+    repo.create_token_family(&first, None).await.unwrap();
     let mut second = refresh_test_family(
         "s2-family",
         &user.id,
@@ -83,7 +83,7 @@ async fn refresh_dies_with_revoked_session_but_spares_other_family() {
         now + 86_400,
     );
     second.session_id = Some("s2-session".to_string());
-    repo.create_token_family(&second).await.unwrap();
+    repo.create_token_family(&second, None).await.unwrap();
     let token_1 = signed_refresh(&state, &first, "s1-jti");
     let token_2 = signed_refresh(&state, &second, "s2-jti");
 

@@ -26,7 +26,7 @@ async fn refresh_reuse_triggers_family_revocation() {
         now,
         now + 86_400,
     );
-    repo.create_token_family(&family).await.unwrap();
+    repo.create_token_family(&family, None).await.unwrap();
 
     let bad_refresh = signed_refresh(&state, &family, "reused-jti");
 
@@ -67,7 +67,7 @@ async fn refresh_preserves_original_scope_ceiling_file() {
         now,
         now + 86_400,
     );
-    repo.create_token_family(&family).await.unwrap();
+    repo.create_token_family(&family, None).await.unwrap();
 
     let token_1 = signed_refresh(&state, &family, "scope-file-jti-1");
     let first = grant_refresh(&state, token_1, &client, None, None)
@@ -118,7 +118,7 @@ async fn refresh_preserves_original_scope_ceiling_file() {
         now,
         now + 86_400,
     );
-    repo.create_token_family(&minimal).await.unwrap();
+    repo.create_token_family(&minimal, None).await.unwrap();
     let minimal_token = signed_refresh(&state, &minimal, "scope-minimal-jti");
     let err = grant_refresh(&state, minimal_token, &client, None, None)
         .await
@@ -158,7 +158,7 @@ async fn refresh_preserves_original_authentication_context_file() {
     family.auth_time = Some(original_auth_time);
     family.acr = Some("urn:qid:acr:password".to_string());
     family.amr = vec!["pwd".to_string()];
-    repo.create_token_family(&family).await.unwrap();
+    repo.create_token_family(&family, None).await.unwrap();
 
     let token_1 = signed_refresh(&state, &family, "auth-file-jti-1");
     let refreshed = grant_refresh(&state, token_1, &client, None, None)
@@ -194,7 +194,7 @@ async fn refresh_preserves_original_authentication_context_file() {
         now,
         now + 86_400,
     );
-    repo.create_token_family(&minimal).await.unwrap();
+    repo.create_token_family(&minimal, None).await.unwrap();
     let minimal_token = signed_refresh(&state, &minimal, "auth-minimal-jti");
     let minimal_refreshed = grant_refresh(&state, minimal_token, &client, None, None)
         .await

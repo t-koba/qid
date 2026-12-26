@@ -143,28 +143,31 @@ async fn seed(repo: &impl Repository) {
         })
         .await
         .unwrap();
-        repo.create_token_family(&TokenFamily {
-            client_registration_id: Some("client".into()),
-            userinfo_verified_claims: None,
-            id: id.into(),
-            user_id: owner.into(),
-            client_id: "client".into(),
-            realm_id: "realm".into(),
-            current_refresh_hash: format!("refresh-{id}"),
-            scopes: vec!["openid".into()],
-            auth_time: Some(100),
-            acr: None,
-            amr: vec![],
-            audience: vec![],
-            resource: vec![],
-            authorization_details: None,
-            sender_constraint: None,
-            issued_at: 100,
-            refresh_expires_at: 1000,
-            session_id: session.map(Into::into),
-            pairwise_subject: None,
-            revoked: false,
-        })
+        repo.create_token_family(
+            &TokenFamily {
+                client_registration_id: Some("client".into()),
+                userinfo_verified_claims: None,
+                id: id.into(),
+                user_id: owner.into(),
+                client_id: "client".into(),
+                realm_id: "realm".into(),
+                current_refresh_hash: format!("refresh-{id}"),
+                scopes: vec!["openid".into()],
+                auth_time: Some(100),
+                acr: None,
+                amr: vec![],
+                audience: vec![],
+                resource: vec![],
+                authorization_details: None,
+                sender_constraint: None,
+                issued_at: 100,
+                refresh_expires_at: 1000,
+                session_id: session.map(Into::into),
+                pairwise_subject: None,
+                revoked: false,
+            },
+            None,
+        )
         .await
         .unwrap();
     }

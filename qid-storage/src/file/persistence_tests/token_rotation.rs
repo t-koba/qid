@@ -31,10 +31,10 @@ async fn rotate(repo: &FileRepository, id: &str, old: &str, new: &str) -> QidRes
 #[tokio::test]
 async fn failed_rotation_cannot_leak_into_another_save() {
     let (file, repo) = TestFile::new().await;
-    repo.create_token_family(&family("rotating", "old"))
+    repo.create_token_family(&family("rotating", "old"), None)
         .await
         .unwrap();
-    repo.create_token_family(&family("unrelated", "other"))
+    repo.create_token_family(&family("unrelated", "other"), None)
         .await
         .unwrap();
     let (reached, resume) = pause_next_write(&repo, true);
@@ -89,13 +89,13 @@ async fn selector_expiry_survives_reopen_rotation_and_cleanup_failure() {
     let mut grant = family("selected", "old");
     grant.userinfo_verified_claims = Some(serde_json::from_str("{}").unwrap());
     let (reached, resume) = fail_next_flush(&repo);
-    let mut create = Box::pin(repo.create_token_family(&grant));
+    let mut create = Box::pin(repo.create_token_family(&grant, None));
     assert_pending(create.as_mut()).await;
     complete(reached).await.unwrap();
     resume.send(()).unwrap();
     assert!(complete(create).await.is_err());
     assert!(repo.get_token_family(&grant.id).await.unwrap().is_none());
-    repo.create_token_family(&grant).await.unwrap();
+    repo.create_token_family(&grant, None).await.unwrap();
     drop(repo);
     let repo = file.reopen().await;
     let tmp = file.0.with_added_extension("stage");
@@ -134,10 +134,10 @@ async fn selector_expiry_survives_reopen_rotation_and_cleanup_failure() {
     );
     // A deleted family must not leave an expiry for a subsequent use of its key.
     grant.id = "reused".into();
-    repo.create_token_family(&grant).await.unwrap();
+    repo.create_token_family(&grant, None).await.unwrap();
     repo.delete_user(&grant.user_id, None).await.unwrap();
     grant.refresh_expires_at = 300;
-    repo.create_token_family(&grant).await.unwrap();
+    repo.create_token_family(&grant, None).await.unwrap();
     assert_eq!(
         repo.cleanup_expired_verified_claims_selectors(200, 1)
             .await
@@ -155,7 +155,7 @@ async fn selector_expiry_survives_reopen_rotation_and_cleanup_failure() {
 #[tokio::test]
 async fn same_id_creation_refuses_after_rotation_rollback() {
     let (file, repo) = TestFile::new().await;
-    repo.create_token_family(&family("same", "old"))
+    repo.create_token_family(&family("same", "old"), None)
         .await
         .unwrap();
     let mut replacement = family("same", "replacement");
@@ -166,7 +166,7 @@ async fn same_id_creation_refuses_after_rotation_rollback() {
         tokio::pin!(rotation);
         assert_pending(rotation.as_mut()).await;
         reached.await.unwrap();
-        let create = repo.create_token_family(&replacement);
+        let create = repo.create_token_family(&replacement, None);
         tokio::pin!(create);
         assert_pending(create.as_mut()).await;
 
@@ -198,7 +198,7 @@ async fn same_id_creation_refuses_after_rotation_rollback() {
 #[tokio::test]
 async fn interval_rotation_marks_dirty_and_survives_flush_failure() {
     let (file, mut repo) = TestFile::new().await;
-    repo.create_token_family(&family("interval", "old"))
+    repo.create_token_family(&family("interval", "old"), None)
         .await
         .unwrap();
     // Exercise Interval save behavior with manually driven flushes, without
@@ -208,7 +208,7 @@ async fn interval_rotation_marks_dirty_and_survives_flush_failure() {
     {
         // Neither interval create nor rotation should wait for save_lock.
         let _guard = repo.save_lock.lock().await;
-        complete(repo.create_token_family(&family("interval-second", "replacement")))
+        complete(repo.create_token_family(&family("interval-second", "replacement"), None))
             .await
             .unwrap();
         complete(rotate(&repo, "interval-second", "replacement", "new"))

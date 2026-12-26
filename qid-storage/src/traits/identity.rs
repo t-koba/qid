@@ -185,7 +185,11 @@ pub trait TokenRepository: Send + Sync + 'static {
         code: &AuthorizationCode,
         now: u64,
     ) -> QidResult<()>;
-    async fn create_token_family(&self, family: &TokenFamily) -> QidResult<()>;
+    async fn create_token_family(
+        &self,
+        family: &TokenFamily,
+        initial: Option<&AccessToken>,
+    ) -> QidResult<()>;
     async fn get_token_family(&self, id: &str) -> QidResult<Option<TokenFamily>>;
     /// Atomically insert the access token and rotate its family's refresh hash.
     /// Missing or foreign families are NotFound, never reuse conflicts.

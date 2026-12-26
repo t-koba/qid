@@ -101,7 +101,7 @@ where
     );
     let across_family = family("client-delete-refresh-across-family", &across, "across");
     for family in [&old_family, &neighbour_family, &across_family] {
-        repo.create_token_family(family)
+        repo.create_token_family(family, None)
             .await
             .expect("create refresh family failed");
     }
@@ -132,7 +132,7 @@ where
         .expect("delete client registration failed");
     let stale = family("client-delete-refresh-fresh", &old, "fresh");
     assert!(matches!(
-        repo.create_token_family(&stale).await,
+        repo.create_token_family(&stale, None).await,
         Err(QidError::Conflict { .. })
     ));
     let replacement =
@@ -141,7 +141,7 @@ where
         .await
         .expect("recreate client with the same public id failed");
     assert!(matches!(
-        repo.create_token_family(&stale).await,
+        repo.create_token_family(&stale, None).await,
         Err(QidError::Conflict { .. })
     ));
     assert_eq!(
@@ -176,7 +176,7 @@ where
 
     // A fresh grant of the same user under the recreated client works.
     let fresh = family("client-delete-refresh-fresh", &replacement, "fresh");
-    repo.create_token_family(&fresh)
+    repo.create_token_family(&fresh, None)
         .await
         .expect("create fresh family failed");
     rotate(repo, &fresh, &replacement, "fresh", "fresh-rotated")

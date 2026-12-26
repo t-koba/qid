@@ -158,7 +158,7 @@ pub(crate) async fn exercise_stale_family_retry<R: Repository>(repo: &R) {
             .unwrap()
             .is_empty()
     );
-    repo.create_token_family(&family).await.unwrap();
+    repo.create_token_family(&family, None).await.unwrap();
     let delivery = delivery("delivery-1", "session-1", "registration-1", 200);
 
     assert!(matches!(
@@ -209,7 +209,7 @@ pub(crate) async fn exercise_stale_family_retry<R: Repository>(repo: &R) {
         .is_revoked()
     );
     assert!(
-        repo.create_token_family(&token_family("family-late", "session-1"))
+        repo.create_token_family(&token_family("family-late", "session-1"), None)
             .await
             .is_err()
     );
@@ -225,7 +225,7 @@ pub(crate) async fn exercise_concurrent_admission_and_logout<R: Repository>(repo
     let issue_barrier = barrier.clone();
     let issue = async {
         issue_barrier.wait().await;
-        repo.create_token_family(&family).await
+        repo.create_token_family(&family, None).await
     };
     let logout_barrier = barrier.clone();
     let logout = async {

@@ -80,8 +80,8 @@ async fn assert_scope(repo: &impl Repository) {
     assert!(!format!("{expected:?}").contains("private_info"));
     let mut unbounded = expected.clone();
     unbounded.refresh_expires_at = u64::MAX;
-    assert!(repo.create_token_family(&unbounded).await.is_err());
-    repo.create_token_family(&expected).await.unwrap();
+    assert!(repo.create_token_family(&unbounded, None).await.is_err());
+    repo.create_token_family(&expected, None).await.unwrap();
     assert_eq!(
         repo.list_token_families_for_session("b", "session-b")
             .await
@@ -101,7 +101,7 @@ async fn assert_scope(repo: &impl Repository) {
     duplicate.current_refresh_hash = "other".into();
     duplicate.refresh_expires_at = 400;
     assert!(matches!(
-        repo.create_token_family(&duplicate).await,
+        repo.create_token_family(&duplicate, None).await,
         Err(QidError::Storage { .. })
     ));
     assert_row(repo, &expected).await;
@@ -128,6 +128,15 @@ async fn assert_scope(repo: &impl Repository) {
         .unwrap();
     expected.current_refresh_hash = "rotated".into();
     assert!(repo.get_access_token(&access.jti).await.unwrap().is_some());
+    let mut second = expected.clone();
+    second.id = "second".into();
+    let mut initial = access.clone();
+    initial.family_id = Some(second.id.clone());
+    assert!(matches!(
+        repo.create_token_family(&second, Some(&initial)).await,
+        Err(QidError::Storage { .. })
+    ));
+    assert!(repo.get_token_family(&second.id).await.unwrap().is_none());
     // Duplicate access JTI must not consume the new refresh token.
     assert!(matches!(
         repo.rotate_refresh_token(&access, "rotated", "lost").await,
@@ -154,7 +163,7 @@ async fn assert_scope(repo: &impl Repository) {
     expected.userinfo_verified_claims = None;
     for id in ["expired-a", "expired-b"] {
         expired.id = id.into();
-        repo.create_token_family(&expired).await.unwrap();
+        repo.create_token_family(&expired, None).await.unwrap();
     }
     for count in [1, 1, 0] {
         assert_eq!(
@@ -205,7 +214,7 @@ async fn assert_concurrent_rotation(repo: &impl Repository, template: &TokenFami
     racing.current_refresh_hash = "initial-race-hash".into();
     racing.refresh_expires_at = 1500;
     racing.revoked = false;
-    repo.create_token_family(&racing).await.unwrap();
+    repo.create_token_family(&racing, None).await.unwrap();
 
     let mut first_token = token::access_token();
     first_token.client_registration_id = racing.client_registration_id.clone();

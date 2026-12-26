@@ -27,7 +27,7 @@ async fn refresh_rejects_expired_or_misbound_credentials_without_consuming() {
         now,
         now + 86_400,
     );
-    repo.create_token_family(&family).await.unwrap();
+    repo.create_token_family(&family, None).await.unwrap();
 
     // A shorter signed lifetime is authoritative even inside JWT leeway.
     // A foreign subject with a stale JTI must not revoke this family either.

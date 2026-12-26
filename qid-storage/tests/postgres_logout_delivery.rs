@@ -145,7 +145,7 @@ async fn concurrent_family_admission_and_logout_share_the_session_lock() {
         let mut detached = family.clone();
         detached.id = "detached".into();
         detached.session_id = None;
-        repo.create_token_family(&detached).await.unwrap();
+        repo.create_token_family(&detached, None).await.unwrap();
         assert_eq!(
             repo.cleanup_expired_token_families(now + 3599, 1)
                 .await
@@ -163,7 +163,7 @@ async fn concurrent_family_admission_and_logout_share_the_session_lock() {
         let issue_barrier = barrier.clone();
         let issue = async move {
             issue_barrier.wait().await;
-            issue_repo.create_token_family(&family).await
+            issue_repo.create_token_family(&family, None).await
         };
         let logout_repo = repo.clone();
         let logout_barrier = barrier.clone();

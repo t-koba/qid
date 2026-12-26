@@ -125,7 +125,6 @@ pub async fn issue_token_pair<R: Repository>(
         pairwise_subject: pairwise_subject.map(ToOwned::to_owned),
         revoked: false,
     };
-    state.repo.create_token_family(&family).await?;
 
     let access_token = AccessToken {
         jti: access_jti.clone(),
@@ -150,7 +149,6 @@ pub async fn issue_token_pair<R: Repository>(
         revoked: false,
         issued_at: now,
     };
-    state.repo.create_access_token(&access_token).await?;
 
     let access = format_access_token(state, issuer, &access_token, claims)?;
     let refresh = sign_refresh_token(
@@ -161,6 +159,11 @@ pub async fn issue_token_pair<R: Repository>(
         now,
         refresh_expires_at,
     )?;
+
+    state
+        .repo
+        .create_token_family(&family, Some(&access_token))
+        .await?;
 
     // Carry the absolute expiries actually signed; response builders
     // derive the draft durations sampled at response generation.
@@ -339,9 +342,9 @@ pub async fn issue_access_token<R: Repository>(
         revoked: false,
         issued_at: now,
     };
-    state.repo.create_access_token(&access_token).await?;
 
     let access = format_access_token(state, issuer, &access_token, claims)?;
+    state.repo.create_access_token(&access_token).await?;
     Ok((access, expires_at))
 }
 

@@ -338,8 +338,15 @@ impl TokenRepository for SqlRepository {
         })
     }
 
-    async fn create_token_family(&self, family: &TokenFamily) -> QidResult<()> {
+    async fn create_token_family(
+        &self,
+        family: &TokenFamily,
+        initial: Option<&AccessToken>,
+    ) -> QidResult<()> {
         crate::domain::validate_token_family(family)?;
+        if let Some(token) = initial {
+            crate::domain::validate_family_access(family, token)?;
+        }
         let mut transaction = self.pool.begin().await.map_err(storage_to_qid_error)?;
         if let Some(session_id) = family.session_id.as_deref() {
             // The session lock is shared with RP logout. Admit the family only
@@ -414,6 +421,9 @@ impl TokenRepository for SqlRepository {
                 &family.realm_id,
             ));
         }
+        if let Some(token) = initial {
+            self.insert_access_token(&mut *transaction, token).await?;
+        }
         transaction.commit().await.map_err(storage_to_qid_error)
     }
 
@@ -433,7 +443,7 @@ impl TokenRepository for SqlRepository {
         expected_refresh_hash: &str,
         refresh_hash: &str,
     ) -> QidResult<()> {
-        let id = crate::domain::rotation_family_id(token)?;
+        let id = crate::domain::access_family_id(token)?;
         let mut tx = self
             .begin_write("BEGIN ISOLATION LEVEL READ COMMITTED")
             .await?;

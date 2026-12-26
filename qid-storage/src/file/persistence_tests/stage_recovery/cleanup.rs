@@ -4,7 +4,7 @@ use super::*;
 #[tokio::test]
 async fn abandoned_stage_file_is_removed_on_open_without_publish() {
     let (file, repo) = TestFile::new().await;
-    repo.create_token_family(&family("kept", "h"))
+    repo.create_token_family(&family("kept", "h"), None)
         .await
         .unwrap();
     drop(repo);
@@ -50,7 +50,7 @@ async fn abandoned_stage_file_is_removed_on_open_without_publish() {
         "legacy tmp must be preserved byte-for-byte"
     );
     // A new save succeeds and persists through another reopen.
-    repo.create_token_family(&family("next", "h2"))
+    repo.create_token_family(&family("next", "h2"), None)
         .await
         .unwrap();
     assert!(!stage_file.exists());
@@ -75,7 +75,7 @@ async fn abandoned_stage_file_is_removed_on_open_without_publish() {
     );
     assert_family(&repo, "kept", "h").await;
     let error = repo
-        .create_token_family(&family("blocked", "h3"))
+        .create_token_family(&family("blocked", "h3"), None)
         .await
         .unwrap_err();
     assert!(
@@ -111,14 +111,14 @@ async fn stage_cleanup_leaves_live_peer_store_alone() {
     {
         let repo_a = family_repo(&path_a).await;
         repo_a
-            .create_token_family(&family("a-kept", "h-a"))
+            .create_token_family(&family("a-kept", "h-a"), None)
             .await
             .unwrap();
     }
     {
         let repo_b = family_repo(&path_b).await;
         repo_b
-            .create_token_family(&family("b-kept", "h-b"))
+            .create_token_family(&family("b-kept", "h-b"), None)
             .await
             .unwrap();
     }
@@ -163,7 +163,7 @@ async fn stage_cleanup_leaves_live_peer_store_alone() {
     // and goes, and A's saves no longer collide with B's live file.
     let repo_b = family_repo(&path_b).await;
     repo_b
-        .create_token_family(&family("b-next", "h-b2"))
+        .create_token_family(&family("b-next", "h-b2"), None)
         .await
         .unwrap();
     assert_family(&repo_b, "b-kept", "h-b").await;
@@ -171,7 +171,7 @@ async fn stage_cleanup_leaves_live_peer_store_alone() {
     assert!(path_b.exists());
     assert!(!b_stage_file.exists());
     repo_a
-        .create_token_family(&family("a-next", "h-a2"))
+        .create_token_family(&family("a-next", "h-a2"), None)
         .await
         .unwrap();
     assert_family(&repo_a, "a-kept", "h-a").await;

@@ -36,7 +36,7 @@ async fn dpop_bound_public_refresh_requires_same_key_proof() {
         now + 86_400,
     );
     family.sender_constraint = Some(serde_json::json!({ "jkt": bound_jkt }));
-    repo.create_token_family(&family).await.unwrap();
+    repo.create_token_family(&family, None).await.unwrap();
 
     // No DPoP proof must fail closed.
     let token = signed_refresh(&state, &family, "dpop-good-jti");
@@ -78,7 +78,7 @@ async fn dpop_bound_public_refresh_requires_same_key_proof() {
         now + 86_400,
     );
     conf_family.sender_constraint = Some(conf_binding.clone());
-    repo.create_token_family(&conf_family).await.unwrap();
+    repo.create_token_family(&conf_family, None).await.unwrap();
     let token = signed_refresh(&state, &conf_family, "dpop-conf-jti");
     let ok = grant_refresh(&state, token, &confidential_client, None, None).await;
     assert!(ok.is_ok(), "confidential refresh must succeed: {ok:?}");

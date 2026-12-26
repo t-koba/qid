@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 //! Cross-backend contract tests for owner-bound and globally keyed storage records.
 //!
 //! Each ownership contract runs once per

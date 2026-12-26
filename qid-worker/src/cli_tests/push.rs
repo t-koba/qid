@@ -102,7 +102,7 @@ async fn push_cleanup_command_is_bounded_and_independent_of_audit() {
             .unwrap();
         let expired = serde_json::from_value(serde_json::json!({
         "jti":"expired", "user_id":"u", "client_id":"client", "client_registration_id":null,
-        "realm_id":"r", "scopes":[], "token_format":"opaque", "revoked":true, "issued_at":1, "expires_at":2
+        "realm_id":"r", "scopes":[], "audience":[], "resource":[], "token_format":"opaque", "revoked":true, "issued_at":1, "expires_at":2
     })).unwrap();
         qid_storage::TokenRepository::create_access_token(&seeded, &expired)
             .await

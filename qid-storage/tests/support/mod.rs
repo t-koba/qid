@@ -131,6 +131,18 @@ pub async fn file_repo(prefix: &str) -> FileRepository {
     file_repo_with_path(prefix).await.0
 }
 
+/// Obstruct the owned staging slot for exactly one immediate File write.
+pub async fn assert_staging_failure<T>(
+    path: &Path,
+    write: impl Future<Output = qid_core::QidResult<T>>,
+) {
+    let slot = path.with_added_extension("stage").join("current.tmp");
+    std::fs::create_dir(&slot).unwrap();
+    let result = write.await;
+    std::fs::remove_dir(slot).unwrap();
+    assert!(result.is_err());
+}
+
 pub async fn file_repo_with_path(prefix: &str) -> (FileRepository, PathBuf) {
     let dir = std::env::temp_dir().join("qid_test");
     std::fs::create_dir_all(&dir).ok();

@@ -35,10 +35,7 @@ async fn ciam_consent_grant_revoke_idempotent_holds_in_both_backends() {
     let revoked = contracts::assert_ciam_consent_grant_revoke_idempotent(&file).await;
     let mut renewal = revoked.clone();
     renewal.revoked = false;
-    let blocked = path.with_added_extension("stage").join("current.tmp");
-    std::fs::create_dir(&blocked).unwrap();
-    assert!(file.store_ciam_consent_grant(&renewal).await.is_err());
-    std::fs::remove_dir(blocked).unwrap();
+    support::assert_staging_failure(&path, file.store_ciam_consent_grant(&renewal)).await;
     assert_eq!(
         file.list_ciam_consent_grants(&renewal.realm_id.as_str().into(), &renewal.user_id, None)
             .await
@@ -218,10 +215,7 @@ async fn file_rejects_duplicate_totp_owners_on_open() {
     repo.store_totp_credential(&incumbent)
         .await
         .expect("create incumbent TOTP credential");
-    let blocked = path.with_added_extension("stage").join("current.tmp");
-    std::fs::create_dir(&blocked).unwrap();
-    assert!(repo.consume_totp_step(&incumbent, 7).await.is_err());
-    std::fs::remove_dir(blocked).unwrap();
+    support::assert_staging_failure(&path, repo.consume_totp_step(&incumbent, 7)).await;
     assert!(repo.consume_totp_step(&incumbent, 7).await.unwrap());
     drop(repo);
 
@@ -464,16 +458,13 @@ async fn file_rejects_ambiguous_webauthn_bindings_on_open() {
         created_at: 1,
     };
     repo.migrate().await.unwrap();
-    let blocked = path.with_added_extension("stage").join("current.tmp");
-    std::fs::create_dir(&blocked).unwrap();
-    assert!(repo.store_webauthn_credential(&first).await.is_err());
+    support::assert_staging_failure(&path, repo.store_webauthn_credential(&first)).await;
     assert!(
         repo.get_webauthn_credentials("alice")
             .await
             .unwrap()
             .is_empty()
     );
-    std::fs::remove_dir(blocked).unwrap();
     repo.store_webauthn_credential(&first).await.unwrap();
     drop(repo);
     let mut fixture: serde_json::Value =

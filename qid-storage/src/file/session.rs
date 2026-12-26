@@ -6,13 +6,17 @@ use super::*;
 impl SessionRepository for FileRepository {
     async fn create_session(&self, session: &Session) -> QidResult<()> {
         crate::domain::validate_session_times(session)?;
-        let mut store = self.store.write().await;
-        if let Some(existing) = store.sessions.get(&session.id) {
-            return Err(crate::domain::session_creation_conflict(&existing.id));
-        }
-        store.sessions.insert(session.id.clone(), session.clone());
-        drop(store);
-        self.save().await
+        let session = session.clone();
+        self.put_record(
+            |s| &mut s.sessions,
+            move |store| {
+                if store.sessions.contains_key(&session.id) {
+                    return Err(crate::domain::session_creation_conflict(&session.id));
+                }
+                Ok(Some((session.id.clone(), session)))
+            },
+        )
+        .await
     }
 
     async fn get_session(&self, id: &str) -> QidResult<Option<Session>> {
@@ -28,18 +32,26 @@ impl SessionRepository for FileRepository {
     ) -> QidResult<bool> {
         crate::domain::validate_session_time(now)?;
         crate::domain::validate_session_time(idle_expires_at)?;
-        let mut store = self.store.write().await;
-        let Some(session) = store
-            .sessions
-            .get_mut(id)
-            .filter(|s| s.realm_id == realm && s.is_active(now))
-        else {
-            return Ok(false);
-        };
-        session.idle_expires_at = idle_expires_at;
-        drop(store);
-        self.save().await?;
-        Ok(true)
+        let (id, realm) = (id.to_owned(), realm.to_owned());
+        self.commit_change(move |store| {
+            let Some(session) = store
+                .sessions
+                .get_mut(&id)
+                .filter(|s| s.realm_id == realm && s.is_active(now))
+            else {
+                return Ok((false, None));
+            };
+            let previous = std::mem::replace(&mut session.idle_expires_at, idle_expires_at);
+            Ok((
+                true,
+                Some(move |store: &mut Store, _| {
+                    if let Some(session) = store.sessions.get_mut(&id) {
+                        session.idle_expires_at = previous;
+                    }
+                }),
+            ))
+        })
+        .await
     }
 
     async fn revoke_session(&self, id: &str, realm_scope: Option<&str>) -> QidResult<bool> {

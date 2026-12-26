@@ -5,6 +5,22 @@ mod support;
 use qid_core::models::{Session, User};
 use qid_storage::prelude::*;
 
+fn session() -> Session {
+    Session {
+        id: "session-b".into(),
+        realm_id: "b".into(),
+        user_id: "user-b".into(),
+        auth_time: 100,
+        acr: Some("password".into()),
+        amr: vec!["pwd".into()],
+        idle_expires_at: 200,
+        absolute_expires_at: 500,
+        revoked: false,
+        created_at: 100,
+        cnf: None,
+    }
+}
+
 async fn assert_session_scope(repo: &impl Repository) {
     for realm in ["a", "b"] {
         repo.create_realm(
@@ -28,19 +44,7 @@ async fn assert_session_scope(repo: &impl Repository) {
     })
     .await
     .unwrap();
-    let mut expected = Session {
-        id: "session-b".into(),
-        realm_id: "b".into(),
-        user_id: "user-b".into(),
-        auth_time: 100,
-        acr: Some("password".into()),
-        amr: vec!["pwd".into()],
-        idle_expires_at: 200,
-        absolute_expires_at: 500,
-        revoked: false,
-        created_at: 100,
-        cnf: None,
-    };
+    let mut expected = session();
     let invalid = Session {
         absolute_expires_at: u64::MAX,
         ..expected.clone()
@@ -140,6 +144,17 @@ async fn scoped_session_writes_sql() {
 
 #[tokio::test]
 async fn scoped_session_writes_file() {
-    let file = support::file_repo("session-scope").await;
+    let (file, path) = support::file_repo_with_path("session-scope").await;
+    let mut expected = session();
+    support::assert_staging_failure(&path, file.create_session(&expected)).await;
+    assert!(file.get_session(&expected.id).await.unwrap().is_none());
     assert_session_scope(&file).await;
+    expected.id = "session-extension".into();
+    file.create_session(&expected).await.unwrap();
+    support::assert_staging_failure(
+        &path,
+        file.update_session_idle_expiry(&expected.id, "b", 150, 400),
+    )
+    .await;
+    assert_row(&file, &expected).await;
 }

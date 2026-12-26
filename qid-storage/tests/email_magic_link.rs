@@ -74,7 +74,12 @@ async fn redeem(
         .unwrap()
 }
 
-async fn contract(repo: &impl Repository) {
+async fn contract(
+    repo: &impl Repository,
+) -> (
+    CiamVerificationChallengeRecord,
+    CiamVerificationChallengeRecord,
+) {
     let base = seed(repo).await;
     // Admission refuses a stale destination or an unverified current owner.
     for kind in ["stale-address", "foreign-realm"] {
@@ -522,6 +527,30 @@ async fn contract(repo: &impl Repository) {
         final_row.consumed_at_epoch_seconds.is_some(),
         good.is_some()
     );
+    (committed, wide)
+}
+
+async fn check_reopened(
+    repo: &impl Repository,
+    (consumed, pending): (
+        CiamVerificationChallengeRecord,
+        CiamVerificationChallengeRecord,
+    ),
+) {
+    assert_eq!(row(repo, &consumed.id).await, consumed);
+    assert!(
+        redeem(repo, &consumed, &consumed.code_hash, 200, 5)
+            .await
+            .is_none()
+    );
+    assert_eq!(row(repo, &pending.id).await, pending);
+    // Later issuance retired the expired, undelivered proof outside the budget window.
+    assert!(
+        repo.get_ciam_verification_challenge(&"test".into(), "not-delivered")
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -530,17 +559,10 @@ async fn file_email_magic_link_contract_and_reopen() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("store.json");
     let repo = FileRepository::new(path.to_str().unwrap()).await.unwrap();
-    contract(&repo).await;
-    let before = row(&repo, "success").await;
+    let before = contract(&repo).await;
     drop(repo);
     let repo = FileRepository::new(path.to_str().unwrap()).await.unwrap();
-    assert_eq!(row(&repo, "success").await, before);
-    assert!(
-        redeem(&repo, &before, &before.code_hash, 200, 5)
-            .await
-            .is_none()
-    );
-    assert_eq!(row(&repo, "not-delivered").await.attempt_count, 0);
+    check_reopened(&repo, before).await;
     drop(repo);
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -552,17 +574,10 @@ async fn sql_email_magic_link_contract_and_reopen() {
     sqlite_schema::copy_schema_template(&dir.join("store.db")).await;
     let url = format!("sqlite:{}", dir.join("store.db").display());
     let repo = SqlRepository::connect(&url).await.unwrap();
-    contract(&repo).await;
-    let before = row(&repo, "success").await;
+    let before = contract(&repo).await;
     repo.close().await;
     let repo = SqlRepository::connect(&url).await.unwrap();
-    assert_eq!(row(&repo, "success").await, before);
-    assert!(
-        redeem(&repo, &before, &before.code_hash, 200, 5)
-            .await
-            .is_none()
-    );
-    assert_eq!(row(&repo, "not-delivered").await.attempt_count, 0);
+    check_reopened(&repo, before).await;
     repo.close().await;
     std::fs::remove_dir_all(dir).unwrap();
 }

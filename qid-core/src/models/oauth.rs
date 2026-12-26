@@ -74,7 +74,6 @@ pub struct AuthorizationCode {
     pub code_challenge: Option<String>,
     pub code_challenge_method: Option<String>,
     pub scopes: Vec<String>,
-    #[serde(default)]
     pub resource: Vec<String>,
     #[serde(default)]
     pub authorization_details: Option<serde_json::Value>,
@@ -118,9 +117,7 @@ pub struct TokenFamily {
     pub acr: Option<String>,
     #[serde(default)]
     pub amr: Vec<String>,
-    #[serde(default)]
     pub audience: Vec<String>,
-    #[serde(default)]
     pub resource: Vec<String>,
     #[serde(default)]
     pub authorization_details: Option<serde_json::Value>,
@@ -156,9 +153,7 @@ pub struct AccessToken {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pairwise_subject: Option<String>,
     pub scopes: Vec<String>,
-    #[serde(default)]
     pub audience: Vec<String>,
-    #[serde(default)]
     pub resource: Vec<String>,
     #[serde(default)]
     pub authorization_details: Option<serde_json::Value>,
@@ -356,12 +351,43 @@ pub struct BackchannelAuthenticationGrant {
 
 #[cfg(test)]
 mod tests {
-    use super::AuthorizationCode;
+    use super::{AccessToken, AuthorizationCode, TokenFamily};
 
     fn stored_code(registration: &str) -> String {
         format!(
-            r#"{{"code_hash":"h","client_id":"c","client_registration_id":{registration},"user_id":"u","realm_id":"r","redirect_uri":"https://client.example/cb","code_challenge":null,"code_challenge_method":null,"scopes":[],"expires_at":1,"used":false,"created_at":1}}"#
+            r#"{{"code_hash":"h","client_id":"c","client_registration_id":{registration},"user_id":"u","realm_id":"r","redirect_uri":"https://client.example/cb","code_challenge":null,"code_challenge_method":null,"scopes":[],"resource":[],"expires_at":1,"used":false,"created_at":1}}"#
         )
+    }
+
+    #[test]
+    fn stored_token_targets_are_explicit() {
+        let code = serde_json::json!({"code_hash":"h", "client_id":"c", "client_registration_id":null,
+            "user_id":"u", "realm_id":"r", "redirect_uri":"https://client.example/cb",
+            "scopes":[], "resource":[], "expires_at":1, "used":false, "created_at":1});
+        assert!(serde_json::from_value::<AuthorizationCode>(code.clone()).is_ok());
+        let mut missing = code;
+        missing.as_object_mut().unwrap().remove("resource");
+        assert!(serde_json::from_value::<AuthorizationCode>(missing).is_err());
+
+        let family = serde_json::json!({"id":"f", "user_id":"u", "client_id":"c",
+            "client_registration_id":null, "realm_id":"r", "current_refresh_hash":"h",
+            "audience":[], "resource":[], "issued_at":1, "refresh_expires_at":2, "revoked":false});
+        assert!(serde_json::from_value::<TokenFamily>(family.clone()).is_ok());
+        for field in ["audience", "resource"] {
+            let mut missing = family.clone();
+            missing.as_object_mut().unwrap().remove(field);
+            assert!(serde_json::from_value::<TokenFamily>(missing).is_err());
+        }
+
+        let token = serde_json::json!({"jti":"j", "family_id":null, "user_id":"u",
+            "client_id":"c", "client_registration_id":null, "realm_id":"r", "scopes":[],
+            "audience":[], "resource":[], "expires_at":2, "revoked":false, "issued_at":1});
+        assert!(serde_json::from_value::<AccessToken>(token.clone()).is_ok());
+        for field in ["audience", "resource"] {
+            let mut missing = token.clone();
+            missing.as_object_mut().unwrap().remove(field);
+            assert!(serde_json::from_value::<AccessToken>(missing).is_err());
+        }
     }
 
     #[test]

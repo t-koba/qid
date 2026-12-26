@@ -204,6 +204,25 @@ Stop writers and back up the store before installation. A missing or empty bindi
 - **File storage:** On a stopped backup or working copy, delete every record with a missing or empty `client_registration_id`, or set that field to explicit `null` **and** mark the record terminal: `revoked: true` for access tokens, token families and CIAM consent grants; `used: true` for authorization codes and PAR requests; `consumed: true` for device and backchannel grants. Clear verified-claims selectors on used codes and revoked families. A store that still omits it is refused at startup; do not infer a missing binding from a current registration.
 - **SQL:** Run migration `20261215000003` offline. It applies these terminal markers to every `''` binding (including pre-fence rows and old CIMD access tokens) and converts it to NULL. NULL on these retired rows does not establish CIMD issuance.
 
+Stored authorization codes require `resource`; token families and access tokens
+require both `resource` and `audience`. Stop writers and use a protected backup
+working copy before upgrade. Restore a missing target only from issuance records.
+If the original target cannot be established, terminalize the record before
+satisfying the current schema: mark codes `used: true` and clear their verified-
+claims selectors; mark access tokens and token families `revoked: true` and
+clear family selectors. Set each missing target field to `[]` only on these
+terminal records, preserving any target fields already present. An empty list
+is never a replacement target for a live credential. Restart authorization and
+token issuance after conversion.
+
+Device and CIBA grants also require `resource`, `audience`, and
+`poll_interval_seconds`. If any required field is missing and cannot be
+recovered exactly from issuance records, remove that incomplete grant from the
+working copy; polling then finds no grant and the user must restart the flow.
+SQL migrations terminalize records whose nullable target binding is missing
+before writing explicit lists. These steps apply to File records that predate
+the fields.
+
 Preserve nonempty values in both stores. Historical CIMD authorization codes bound to document URLs cannot be redeemed as new CIMD codes; restart authorization.
 
 After applying the SQL schema migrations for custom SCIM User filters, the

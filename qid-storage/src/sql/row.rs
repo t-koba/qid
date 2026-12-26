@@ -55,6 +55,23 @@ impl TryFrom<String> for StoredMap {
     }
 }
 
+/// A target list must be explicitly present; NULL must not become no target.
+pub(super) struct StoredRequiredStrings(pub(super) Vec<String>);
+
+impl TryFrom<Option<String>> for StoredRequiredStrings {
+    type Error = serde_json::Error;
+
+    fn try_from(json: Option<String>) -> Result<Self, Self::Error> {
+        let json = json.ok_or_else(|| {
+            serde_json::Error::io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "missing stored target list",
+            ))
+        })?;
+        serde_json::from_str(&json).map(Self)
+    }
+}
+
 /// Like `StoredStrings`, but a NULL column decodes as an empty list.
 pub(super) struct StoredOptStrings(pub(super) Vec<String>);
 

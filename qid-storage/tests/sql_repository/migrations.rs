@@ -1,6 +1,59 @@
 use super::*;
 
 #[tokio::test]
+async fn oauth_target_migration_retires_records_with_missing_bindings() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = dir.path().join("targets.db");
+    std::fs::File::create(&database).unwrap();
+    let url = format!("sqlite:{}", database.display());
+    let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
+    let mut before = sqlx::migrate!("./migrations");
+    before.migrations = Cow::Owned(
+        before
+            .iter()
+            .filter(|m| m.version < 20261226000005)
+            .cloned()
+            .collect(),
+    );
+    before.run(&pool).await.unwrap();
+    sqlx::query("INSERT INTO realms (id, tenant_id, issuer) VALUES ('realm', 'tenant', 'https://targets.example')")
+        .execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO users (id, realm_id) VALUES ('user', 'realm')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO authorization_codes (code_hash, client_id, user_id, realm_id, redirect_uri, scopes, expires_at, used, created_at, resource, id_token_verified_claims) VALUES ('code', 'client', 'user', 'realm', 'https://client.example/cb', '[]', 999, 0, 1, NULL, '{}')")
+        .execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO token_families (id, user_id, client_id, client_registration_id, realm_id, current_refresh_hash, scopes, audience, resource, issued_at, refresh_expires_at, revoked, userinfo_verified_claims) VALUES ('family', 'user', 'client', NULL, 'realm', 'hash', '[]', '[]', NULL, 1, 999, 0, '{}')")
+        .execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO access_tokens (jti, family_id, user_id, client_id, client_registration_id, realm_id, scopes, audience, resource, expires_at, revoked, issued_at) VALUES ('token', 'family', 'user', 'client', NULL, 'realm', '[]', NULL, '[]', 999, 0, 1)")
+        .execute(&pool).await.unwrap();
+
+    sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+    let code: (i64, String, Option<String>) = sqlx::query_as(
+        "SELECT used, resource, id_token_verified_claims FROM authorization_codes WHERE code_hash='code'",
+    ).fetch_one(&pool).await.unwrap();
+    assert_eq!(code, (1, "[]".into(), None));
+    let family: (i64, String, String, Option<String>) = sqlx::query_as(
+        "SELECT revoked, audience, resource, userinfo_verified_claims FROM token_families WHERE id='family'",
+    ).fetch_one(&pool).await.unwrap();
+    assert_eq!(family, (1, "[]".into(), "[]".into(), None));
+    let token: (i64, String, String) =
+        sqlx::query_as("SELECT revoked, audience, resource FROM access_tokens WHERE jti='token'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(token, (1, "[]".into(), "[]".into()));
+    sqlx::query("UPDATE access_tokens SET audience = NULL WHERE jti = 'token'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+    let repo = SqlRepository::connect(&url).await.unwrap();
+    assert!(repo.get_access_token("token").await.is_err());
+}
+
+#[tokio::test]
 async fn totp_user_unique_migration_preserves_duplicates_and_retries_after_repair() {
     let dir = tempfile::tempdir().expect("create TOTP migration fixture directory");
     let database = dir.path().join("legacy.db");

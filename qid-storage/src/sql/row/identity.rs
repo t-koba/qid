@@ -1,4 +1,4 @@
-use super::{StoredJson, StoredOptJson, StoredOptStrings, StoredStrings};
+use super::{StoredJson, StoredOptJson, StoredOptStrings, StoredRequiredStrings, StoredStrings};
 use qid_core::{
     error::{QidError, QidResult},
     models::*,
@@ -165,7 +165,7 @@ pub(in crate::sql) struct AuthCodeRow {
     #[sqlx(try_from = "String")]
     scopes: StoredStrings,
     #[sqlx(try_from = "Option<String>")]
-    resource: StoredOptStrings,
+    resource: StoredRequiredStrings,
     #[sqlx(try_from = "Option<String>")]
     authorization_details: StoredOptJson,
     expires_at: i64,
@@ -234,9 +234,9 @@ pub(in crate::sql) struct TokenFamilyRow {
     #[sqlx(try_from = "Option<String>")]
     amr: StoredOptStrings,
     #[sqlx(try_from = "Option<String>")]
-    audience: StoredOptStrings,
+    audience: StoredRequiredStrings,
     #[sqlx(try_from = "Option<String>")]
-    resource: StoredOptStrings,
+    resource: StoredRequiredStrings,
     #[sqlx(try_from = "Option<String>")]
     authorization_details: StoredOptJson,
     #[sqlx(try_from = "Option<String>")]
@@ -289,9 +289,9 @@ pub(in crate::sql) struct AccessTokenRow {
     #[sqlx(try_from = "String")]
     scopes: StoredStrings,
     #[sqlx(try_from = "Option<String>")]
-    audience: StoredOptStrings,
+    audience: StoredRequiredStrings,
     #[sqlx(try_from = "Option<String>")]
-    resource: StoredOptStrings,
+    resource: StoredRequiredStrings,
     #[sqlx(try_from = "Option<String>")]
     authorization_details: StoredOptJson,
     #[sqlx(try_from = "Option<String>")]

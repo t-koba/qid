@@ -522,20 +522,20 @@ impl CiamRepository for SqlRepository {
             resource: crate::domain::resource::PASSWORD_RESET_TOKEN.into(),
         })?;
         let token = PasswordResetToken::try_from(row)?;
-        crate::domain::validate_password_reset(
-            &token,
-            realm_id,
+        token.verify_reset(
+            realm_id.as_str(),
+            &credential.user_id,
             token_hash,
             device_id,
-            credential,
             consumed_at,
         )?;
         let result = sqlx::query("UPDATE password_reset_tokens SET consumed_at_epoch_seconds = $1 WHERE id = $2 AND consumed_at_epoch_seconds IS NULL")
             .bind(consumed_at as i64).bind(id).execute(&mut *tx).await.map_err(storage_to_qid_error)?;
-        crate::ownership::ensure_upsert_applied(
-            result.rows_affected(),
-            crate::domain::conflict::password_reset_consumed,
-        )?;
+        if result.rows_affected() != 1 {
+            return Err(QidError::Internal {
+                message: "failed to consume locked password reset token".into(),
+            });
+        }
         sqlx::query(
             "INSERT INTO credentials_password (user_id, hash, algorithm) VALUES ($1, $2, $3) ON CONFLICT(user_id) DO UPDATE SET hash = excluded.hash, algorithm = excluded.algorithm",
         )

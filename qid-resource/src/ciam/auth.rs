@@ -48,7 +48,6 @@ pub struct PasswordResetConsumeRequest {
     pub token: String,
     pub device_id: Option<String>,
     pub new_password: String,
-    pub now_epoch_seconds: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -168,7 +167,6 @@ pub async fn password_reset_issue<R: Repository + 'static>(
         "token": issued.delivery_secret,
         "device_id": req.device_id,
         "new_password": "<your new password>",
-        "now_epoch_seconds": 0,
         "expires_at_epoch_seconds": record.expires_at_epoch_seconds
     })
     .to_string();
@@ -265,38 +263,53 @@ pub async fn password_reset_consume<R: Repository>(
         }
         Err(err) => return qid_http::error_response(err),
     };
-    match consume_password_reset(&record, &req) {
-        Ok(()) => {
-            let credentials = match qid_crypto::realm_password_context(&state, &realm) {
-                Ok(credentials) => credentials,
-                Err(error) => return qid_http::error_response(error),
-            };
-            let hash = match credentials.prepare(&req.new_password).await {
-                Ok(hash) => hash,
-                Err(err) => return qid_http::error_response(err),
-            };
-            if let Err(err) = state
-                .repo
-                .replace_password_with_reset_token(
-                    &record.id,
-                    &realm.into(),
-                    &util::sha256_base64url(&req.token),
-                    req.device_id.as_deref(),
-                    &PasswordCredential {
-                        user_id: record.user_id.clone(),
-                        hash,
-                        algorithm: ARGON2ID_ALGORITHM.to_string(),
-                    },
-                    util::now_seconds(),
-                )
-                .await
-            {
-                return qid_http::error_response(err);
-            }
-            Json(serde_json::json!({"reset": "ok"})).into_response()
-        }
-        Err(e) => qid_http::error_response(e),
+    let digest = util::sha256_base64url(&req.token);
+    if let Err(err) = record.verify_reset(
+        &realm,
+        &record.user_id,
+        &digest,
+        req.device_id.as_deref(),
+        util::now_seconds(),
+    ) {
+        return qid_http::error_response(match err {
+            QidError::Conflict { .. } => QidError::BadRequest {
+                message: "already_consumed".into(),
+            },
+            other => other,
+        });
     }
+    if req.new_password.len() < 12 {
+        return qid_http::error_response(QidError::BadRequest {
+            message: "password_too_short".into(),
+        });
+    }
+    let credentials = match qid_crypto::realm_password_context(&state, &realm) {
+        Ok(credentials) => credentials,
+        Err(error) => return qid_http::error_response(error),
+    };
+    let hash = match credentials.prepare(&req.new_password).await {
+        Ok(hash) => hash,
+        Err(err) => return qid_http::error_response(err),
+    };
+    if let Err(err) = state
+        .repo
+        .replace_password_with_reset_token(
+            &record.id,
+            &realm.into(),
+            &digest,
+            req.device_id.as_deref(),
+            &PasswordCredential {
+                user_id: record.user_id,
+                hash,
+                algorithm: ARGON2ID_ALGORITHM.to_string(),
+            },
+            util::now_seconds(),
+        )
+        .await
+    {
+        return qid_http::error_response(err);
+    }
+    Json(serde_json::json!({"reset": "ok"})).into_response()
 }
 
 pub async fn protection_evaluate<R: Repository>(
@@ -358,39 +371,6 @@ pub fn issue_password_reset(
         challenge,
         created_at_epoch_seconds: now,
     })
-}
-
-pub fn consume_password_reset(
-    record: &PasswordResetToken,
-    req: &PasswordResetConsumeRequest,
-) -> QidResult<()> {
-    if record.consumed_at_epoch_seconds.is_some() {
-        return Err(QidError::BadRequest {
-            message: "already_consumed".to_string(),
-        });
-    }
-    if util::now_seconds() > record.expires_at_epoch_seconds {
-        return Err(QidError::BadRequest {
-            message: "expired".to_string(),
-        });
-    }
-    if record.device_id != req.device_id {
-        return Err(QidError::BadRequest {
-            message: "device_mismatch".to_string(),
-        });
-    }
-    if req.new_password.len() < 12 {
-        return Err(QidError::BadRequest {
-            message: "password_too_short".to_string(),
-        });
-    }
-    let expected = util::sha256_base64url(&req.token);
-    if !util::constant_time_eq(&expected, &record.token_hash) {
-        return Err(QidError::BadRequest {
-            message: "token_mismatch".to_string(),
-        });
-    }
-    Ok(())
 }
 
 pub fn evaluate_ciam_protection(

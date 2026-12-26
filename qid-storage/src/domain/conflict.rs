@@ -198,10 +198,6 @@ pub(crate) fn backchannel_grant_consumed() -> String {
     "backchannel authentication grant already consumed".to_string()
 }
 
-pub(crate) fn password_reset_consumed() -> String {
-    "password reset token already consumed".to_string()
-}
-
 pub(crate) fn admin_other_identity(id: &str) -> String {
     format!("Admin ID {id} belongs to another identity")
 }

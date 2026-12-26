@@ -1541,12 +1541,11 @@ impl FileRepository {
             .ok_or_else(|| QidError::NotFound {
                 resource: crate::domain::resource::PASSWORD_RESET_TOKEN.into(),
             })?;
-        crate::domain::validate_password_reset(
-            token,
-            realm_id,
+        token.verify_reset(
+            realm_id.as_str(),
+            &credential.user_id,
             token_hash,
             device_id,
-            credential,
             consumed_at,
         )?;
         let previous_token = token.clone();

@@ -192,6 +192,44 @@ pub struct PasswordResetToken {
 }
 
 impl PasswordResetToken {
+    /// Check a presented proof before password screening and again under the
+    /// storage lock. Only the latter check authorizes credential replacement.
+    pub fn verify_reset(
+        &self,
+        realm_id: &str,
+        user_id: &str,
+        token_hash: &str,
+        device_id: Option<&str>,
+        now: u64,
+    ) -> QidResult<()> {
+        if self.realm_id != realm_id || self.user_id != user_id {
+            return Err(QidError::BadRequest {
+                message: "owner_mismatch".into(),
+            });
+        }
+        if self.consumed_at_epoch_seconds.is_some() {
+            return Err(QidError::Conflict {
+                message: "password reset token already consumed".into(),
+            });
+        }
+        let message = if now < self.created_at_epoch_seconds || now > self.expires_at_epoch_seconds
+        {
+            Some("expired")
+        } else if self.device_id.as_deref() != device_id {
+            Some("device_mismatch")
+        } else if !crate::util::constant_time_eq(token_hash, &self.token_hash) {
+            Some("token_mismatch")
+        } else {
+            None
+        };
+        match message {
+            Some(message) => Err(QidError::BadRequest {
+                message: message.into(),
+            }),
+            None => Ok(()),
+        }
+    }
+
     pub fn validate(&self) -> QidResult<()> {
         if i64::try_from(self.expires_at_epoch_seconds).is_err()
             || self

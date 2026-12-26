@@ -400,8 +400,7 @@ async fn password_screening_refusals_preserve_reset_proof_and_old_credential_for
                     serde_json::json!({
                         "token_id": "screened-reset",
                         "token": "reset-proof",
-                        "new_password": password,
-                        "now_epoch_seconds": 1
+                        "new_password": password
                     })
                     .to_string(),
                 ))

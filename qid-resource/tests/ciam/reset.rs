@@ -51,7 +51,6 @@ async fn ciam_password_reset_issue_is_generic_and_delivery_is_nonblocking() {
     let secret = payload["token"].as_str().unwrap();
     assert_eq!(secret.len(), 43);
     assert_eq!(payload["device_id"], "device-1");
-    assert_eq!(payload["now_epoch_seconds"], 0);
     assert_eq!(payload["realm"], "test");
 
     let record = state
@@ -241,48 +240,46 @@ async fn assert_atomic_password_reset(config: QidConfig) {
         .await
         .expect("seed password reset token failed");
 
-    let response = post(
-        &app,
-        "/api/v1/test/ciam/password-reset/consume",
-        None,
-        r#"{
-            "token_id":"reset-known",
-            "token":"wrong-reset-token",
-            "device_id":"device-1",
-            "new_password":"new-secure-password",
-            "now_epoch_seconds":1800000200
-        }"#,
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    assert!(
-        state
-            .repo
-            .get_password_credential("user-ciam")
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert_eq!(
-        state
-            .repo
-            .get_password_reset_token("reset-known")
-            .await
-            .unwrap()
-            .unwrap()
-            .consumed_at_epoch_seconds,
-        None
-    );
-
-    for (realm, password, expected) in [
-        ("other", "wrong-realm-password", StatusCode::BAD_REQUEST),
-        ("test", "new-secure-password", StatusCode::OK),
-        ("test", "replay-secure-password", StatusCode::BAD_REQUEST),
+    for (realm, proof, device, password, expected) in [
+        (
+            "test",
+            "wrong-reset-token",
+            "device-1",
+            "new-secure-password",
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "test",
+            expected_token,
+            "different",
+            "new-secure-password",
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "other",
+            expected_token,
+            "device-1",
+            "wrong-realm-password",
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "test",
+            expected_token,
+            "device-1",
+            "new-secure-password",
+            StatusCode::OK,
+        ),
+        (
+            "test",
+            expected_token,
+            "device-1",
+            "replay-secure-password",
+            StatusCode::BAD_REQUEST,
+        ),
     ] {
         let body = serde_json::json!({
-            "token_id": "reset-known", "token": expected_token,
-            "device_id": "device-1", "new_password": password,
-            "now_epoch_seconds": 1
+            "token_id": "reset-known", "token": proof,
+            "device_id": device, "new_password": password
         })
         .to_string();
         let response = post(
@@ -304,7 +301,7 @@ async fn assert_atomic_password_reset(config: QidConfig) {
             .await
             .unwrap()
             .unwrap();
-        if realm == "other" {
+        if realm == "other" || proof != expected_token || device != "device-1" {
             assert!(credential.is_none());
             assert!(token.consumed_at_epoch_seconds.is_none());
         } else {

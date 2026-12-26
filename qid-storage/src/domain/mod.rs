@@ -240,7 +240,8 @@ pub fn auth_code_owner_matches(cur: &AuthorizationCode, exp: &AuthorizationCode)
 }
 
 /// Validate consent grant state validity (must not be revoked when storing).
-pub fn validate_ciam_consent_grant_state(grant: &CiamConsentGrant) -> QidResult<()> {
+pub(crate) fn validate_ciam_consent_grant_state(grant: &CiamConsentGrant) -> QidResult<()> {
+    grant.validate()?;
     if grant.revoked {
         return Err(QidError::BadRequest {
             message: format!("consent grant {} is already revoked", grant.id),

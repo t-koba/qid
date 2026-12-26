@@ -12,7 +12,6 @@ use super::*;
 #[async_trait]
 impl CiamRepository for SqlRepository {
     async fn store_ciam_consent_grant(&self, grant: &CiamConsentGrant) -> QidResult<()> {
-        grant.validate()?;
         crate::domain::validate_ciam_consent_grant_state(grant)?;
         // The insert and the registration check form one statement, so a
         // grant bound to a deleted registration cannot be created under a
@@ -80,7 +79,7 @@ impl CiamRepository for SqlRepository {
             .await
             .map_err(storage_to_qid_error)?
         };
-        Ok(rows.into_iter().map(Into::into).collect())
+        rows.into_iter().map(TryInto::try_into).collect()
     }
 
     async fn revoke_ciam_consent_grant(&self, id: &str, _revoked_at: u64) -> QidResult<()> {

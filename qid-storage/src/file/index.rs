@@ -140,6 +140,10 @@ pub(in crate::file) fn index_loaded_store(store: &mut Store) -> QidResult<()> {
     }
     // Strict JSON parsing guarantees unique keys. Requiring the canonical
     // key for every record therefore also guarantees unique owner bindings.
+    for (key, grant) in &store.ciam_consent_grants {
+        grant.validate()?;
+        validate_key(key, &grant.id)?;
+    }
     for (key, grant) in &store.iga_access_grants {
         grant.validate()?;
         validate_key(key, &grant.id)?;

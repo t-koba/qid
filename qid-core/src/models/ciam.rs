@@ -54,9 +54,13 @@ impl CiamConsentGrant {
                 message: "CIAM consent granted_claims must not contain empty values".to_string(),
             });
         }
-        if self.granted_at_epoch_seconds == 0 {
+        if self.granted_at_epoch_seconds == 0
+            || i64::try_from(self.granted_at_epoch_seconds).is_err()
+        {
             return Err(QidError::BadRequest {
-                message: "CIAM consent granted_at_epoch_seconds must be set".to_string(),
+                message:
+                    "CIAM consent granted_at_epoch_seconds must be a positive signed timestamp"
+                        .to_string(),
             });
         }
         Ok(())

@@ -16,7 +16,6 @@ use super::{audit::push_audit_event, insert::validate_new_record, *};
 #[async_trait]
 impl CiamRepository for FileRepository {
     async fn store_ciam_consent_grant(&self, grant: &CiamConsentGrant) -> QidResult<()> {
-        grant.validate()?;
         crate::domain::validate_ciam_consent_grant_state(grant)?;
         let mut store = self.store.write().await;
         Self::client_registration_live(

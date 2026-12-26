@@ -48,9 +48,11 @@ pub(in crate::sql) struct CiamConsentGrantRow {
     revoked: i64,
 }
 
-impl From<CiamConsentGrantRow> for CiamConsentGrant {
-    fn from(row: CiamConsentGrantRow) -> Self {
-        Self {
+impl TryFrom<CiamConsentGrantRow> for CiamConsentGrant {
+    type Error = qid_core::QidError;
+
+    fn try_from(row: CiamConsentGrantRow) -> qid_core::QidResult<Self> {
+        let grant = Self {
             id: row.id,
             realm_id: row.realm_id,
             user_id: row.user_id,
@@ -58,9 +60,11 @@ impl From<CiamConsentGrantRow> for CiamConsentGrant {
             client_registration_id: row.client_registration_id,
             granted_claims: row.granted_claims_json.0,
             terms_version: row.terms_version,
-            granted_at_epoch_seconds: row.granted_at_epoch_seconds as u64,
-            revoked: row.revoked != 0,
-        }
+            granted_at_epoch_seconds: super::stored_time(row.granted_at_epoch_seconds)?,
+            revoked: super::stored_flag(row.revoked)?,
+        };
+        grant.validate()?;
+        Ok(grant)
     }
 }
 

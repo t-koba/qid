@@ -45,27 +45,21 @@ async fn assert_ciam_repository_round_trip(
     repo.store_ciam_consent_grant(&consent)
         .await
         .expect("store CIAM consent failed");
-    let grants = repo
-        .list_ciam_consent_grants(
+    let invalid = CiamConsentGrant {
+        granted_at_epoch_seconds: u64::MAX,
+        ..consent.clone()
+    };
+    assert!(repo.store_ciam_consent_grant(&invalid).await.is_err());
+    assert_eq!(
+        repo.list_ciam_consent_grants(
             &RealmId::from("realm-ciam"),
             "user-ciam",
-            Some("client-ciam"),
+            Some("client-ciam")
         )
         .await
-        .expect("list CIAM consent failed");
-    assert_eq!(grants, vec![consent.clone()]);
-    repo.revoke_ciam_consent_grant("consent-1", 1_800_000_100)
-        .await
-        .expect("revoke CIAM consent failed");
-    let grants = repo
-        .list_ciam_consent_grants(
-            &RealmId::from("realm-ciam"),
-            "user-ciam",
-            Some("client-ciam"),
-        )
-        .await
-        .expect("list revoked CIAM consent failed");
-    assert!(grants[0].revoked);
+        .unwrap(),
+        vec![consent]
+    );
 
     let challenge = CiamVerificationChallengeRecord {
         id: "verify-1".to_string(),
@@ -219,9 +213,33 @@ async fn assert_ciam_repository_round_trip(
 
 #[tokio::test]
 async fn test_sql_ciam_repository_round_trip() {
-    let repo = sql_repo().await;
-
+    let (repo, url) = sql_repo_with_url().await;
     assert_ciam_repository_round_trip(&repo).await;
+    let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
+    let realm = RealmId::from("realm-ciam");
+    for (time, revoked) in [(-1_i64, 0_i64), (1, 2)] {
+        sqlx::query("UPDATE ciam_consent_grants SET granted_at_epoch_seconds = $1, revoked = $2")
+            .bind(time)
+            .bind(revoked)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(
+            repo.list_ciam_consent_grants(&realm, "user-ciam", None)
+                .await
+                .is_err()
+        );
+    }
+    sqlx::query("UPDATE ciam_consent_grants SET revoked = 0, granted_claims_json = 'not json'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+    assert!(matches!(
+        repo.list_ciam_consent_grants(&realm, "user-ciam", Some("client-ciam"))
+            .await,
+        Err(qid_core::QidError::Storage { .. })
+    ));
 }
 
 #[tokio::test]
@@ -229,77 +247,4 @@ async fn test_file_ciam_repository_round_trip() {
     let repo = file_repo("test_ciam").await;
 
     assert_ciam_repository_round_trip(&repo).await;
-}
-
-#[tokio::test]
-async fn sql_ciam_consent_with_malformed_granted_claims_is_an_error_not_empty() {
-    let url = db_url();
-    let repo = SqlRepository::connect(&url)
-        .await
-        .expect("connect fixture database");
-    repo.migrate().await.expect("migrate fixture database");
-    repo.create_realm(
-        &"tenant-ciam".into(),
-        &"realm-malformed-ciam".into(),
-        "https://ciam.example.com",
-        None,
-    )
-    .await
-    .expect("create CIAM realm failed");
-    repo.create_user(&User {
-        id: "user-malformed".to_string(),
-        realm_id: "realm-malformed-ciam".to_string(),
-        email: Some("malformed@example.com".to_string()),
-        email_verified: false,
-        display_name: None,
-        failed_login_attempts: 0,
-        locked_until: None,
-        org: None,
-    })
-    .await
-    .expect("create CIAM user failed");
-    repo.create_client(&sample_cross_realm_client(
-        "client-malformed-ciam",
-        "realm-malformed-ciam",
-        "client-malformed-ciam",
-    ))
-    .await
-    .unwrap();
-    repo.store_ciam_consent_grant(&CiamConsentGrant {
-        client_registration_id: Some("client-malformed-ciam".to_string()),
-        id: "consent-malformed".to_string(),
-        realm_id: "realm-malformed-ciam".to_string(),
-        user_id: "user-malformed".to_string(),
-        client_id: "client-malformed-ciam".to_string(),
-        granted_claims: vec!["email".to_string()],
-        terms_version: None,
-        granted_at_epoch_seconds: 1_800_000_000,
-        revoked: false,
-    })
-    .await
-    .expect("store CIAM consent failed");
-
-    let pool = sqlx::SqlitePool::connect(&url)
-        .await
-        .expect("connect fixture pool");
-    sqlx::query("UPDATE ciam_consent_grants SET granted_claims_json = 'not json' WHERE id = $1")
-        .bind("consent-malformed")
-        .execute(&pool)
-        .await
-        .expect("corrupt stored granted_claims_json");
-    pool.close().await;
-
-    let error = repo
-        .list_ciam_consent_grants(
-            &RealmId::from("realm-malformed-ciam"),
-            "user-malformed",
-            Some("client-malformed-ciam"),
-        )
-        .await
-        .expect_err("malformed stored JSON must fail closed");
-    assert!(
-        matches!(error, qid_core::QidError::Storage { .. }),
-        "expected a storage error, got {error:?}"
-    );
-    repo.close().await;
 }

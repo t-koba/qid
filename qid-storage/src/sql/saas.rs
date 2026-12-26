@@ -48,9 +48,7 @@ impl SaasRepository for SqlRepository {
 
     async fn store_custom_domain(&self, domain: &CustomDomain) -> QidResult<()> {
         domain.validate()?;
-        let mut tx = self
-            .begin_write("BEGIN ISOLATION LEVEL READ COMMITTED")
-            .await?;
+        let mut tx = self.begin_write().await?;
         let realm_tenant = self.lock_realm_tenant(&mut tx, &domain.realm_id).await?;
         crate::domain::validate_realm_placement(
             realm_tenant.as_deref(),
@@ -106,9 +104,7 @@ impl SaasRepository for SqlRepository {
 
     async fn store_ciam_brand(&self, brand: &CiamBrand) -> QidResult<()> {
         brand.validate()?;
-        let mut tx = self
-            .begin_write("BEGIN ISOLATION LEVEL READ COMMITTED")
-            .await?;
+        let mut tx = self.begin_write().await?;
         let realm_tenant = self.lock_realm_tenant(&mut tx, &brand.realm_id).await?;
         crate::domain::validate_realm_placement(
             realm_tenant.as_deref(),
@@ -161,9 +157,7 @@ impl SaasRepository for SqlRepository {
     }
 
     async fn store_app_catalog_entry(&self, entry: &AppCatalogEntry) -> QidResult<()> {
-        let mut tx = self
-            .begin_write("BEGIN ISOLATION LEVEL READ COMMITTED")
-            .await?;
+        let mut tx = self.begin_write().await?;
         let realm_tenant = self.lock_realm_tenant(&mut tx, &entry.realm_id).await?;
         let oidc_client_exists = if let Some(oidc_client_id) = &entry.oidc_client_id {
             sqlx::query_as::<_, (String,)>(for_share!(
@@ -391,9 +385,7 @@ impl SaasRepository for SqlRepository {
 
     async fn store_delegated_tenant_admin(&self, admin: &DelegatedTenantAdmin) -> QidResult<()> {
         admin.validate()?;
-        let mut tx = self
-            .begin_write("BEGIN ISOLATION LEVEL READ COMMITTED")
-            .await?;
+        let mut tx = self.begin_write().await?;
         let mut realm_tenants: Vec<Option<String>> =
             Vec::with_capacity(admin.allowed_realm_ids.len());
         for realm_id in &admin.allowed_realm_ids {

@@ -316,19 +316,28 @@ impl SqlRepository {
         migration_plan_for_pool(&self.pool, self.database_kind).await
     }
 
-    async fn begin_push_write(&self) -> QidResult<sqlx::Transaction<'_, sqlx::Any>> {
-        self.begin_write("BEGIN ISOLATION LEVEL READ COMMITTED")
-            .await
+    // Take the SQLite writer slot before reading. PostgreSQL writers lock
+    // the affected rows and must see commits made while waiting for locks.
+    fn write_begin_sql(&self) -> &'static str {
+        match self.database_kind {
+            SqlDatabaseKind::Sqlite => "BEGIN IMMEDIATE",
+            SqlDatabaseKind::Postgres => "BEGIN ISOLATION LEVEL READ COMMITTED",
+        }
     }
 
-    async fn begin_write(
-        &self,
-        postgres_begin: &'static str,
-    ) -> QidResult<sqlx::Transaction<'_, sqlx::Any>> {
+    async fn begin_write(&self) -> QidResult<sqlx::Transaction<'_, sqlx::Any>> {
+        self.pool
+            .begin_with(self.write_begin_sql())
+            .await
+            .map_err(storage_to_qid_error)
+    }
+
+    // Multi-query reads (counts and pages) need a single consistent view.
+    async fn begin_snapshot(&self) -> QidResult<sqlx::Transaction<'_, sqlx::Any>> {
         self.pool
             .begin_with(match self.database_kind {
-                SqlDatabaseKind::Sqlite => "BEGIN IMMEDIATE",
-                SqlDatabaseKind::Postgres => postgres_begin,
+                SqlDatabaseKind::Sqlite => "BEGIN",
+                SqlDatabaseKind::Postgres => "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
             })
             .await
             .map_err(storage_to_qid_error)

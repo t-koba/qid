@@ -655,7 +655,7 @@ impl SqlRepository {
     where
         T: for<'r> sqlx::FromRow<'r, sqlx::any::AnyRow> + Send + Unpin,
     {
-        let mut tx = self.begin_write("BEGIN").await?;
+        let mut tx = self.begin_write().await?;
         let current = sqlx::query_as(match self.database_kind {
             SqlDatabaseKind::Sqlite => sqlite_sql,
             SqlDatabaseKind::Postgres => postgres_sql,

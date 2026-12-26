@@ -79,9 +79,7 @@ impl WorkloadRepository for SqlRepository {
         certificate.validate()?;
         // History survives workload deletion, so no foreign key holds this
         // binding stable between validation and the certificate write.
-        let mut tx = self
-            .begin_write("BEGIN ISOLATION LEVEL READ COMMITTED")
-            .await?;
+        let mut tx = self.begin_write().await?;
         let workload: Option<(String, String)> = sqlx::query_as(for_share!(
             self,
             "SELECT realm_id, spiffe_id FROM workload_identities WHERE id = $1"

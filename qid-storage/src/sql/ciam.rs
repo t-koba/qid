@@ -228,9 +228,7 @@ impl CiamRepository for SqlRepository {
             window_seconds,
         )?;
         // Take a fresh accounting snapshot after acquiring the account lock.
-        let mut tx = self
-            .begin_write("BEGIN ISOLATION LEVEL READ COMMITTED")
-            .await?;
+        let mut tx = self.begin_write().await?;
         let owner = self
             .lock_user(&mut tx, &challenge.realm_id, &challenge.user_id)
             .await?;
@@ -347,9 +345,7 @@ impl CiamRepository for SqlRepository {
             link,
             [account_created_audit, link_stored_audit],
         )?;
-        let mut tx = self
-            .begin_write("BEGIN ISOLATION LEVEL READ COMMITTED")
-            .await?;
+        let mut tx = self.begin_write().await?;
         Self::insert_user(&mut tx, user).await?;
         Self::append_audit_event_in(&mut tx, account_created_audit).await?;
         Self::upsert_ciam_identity_link(&mut tx, link).await?;
@@ -435,9 +431,7 @@ impl CiamRepository for SqlRepository {
         let start =
             crate::domain::password_reset_window_start(token, max_issuances, window_seconds)?;
         // Take a fresh accounting snapshot after acquiring the account lock.
-        let mut tx = self
-            .begin_write("BEGIN ISOLATION LEVEL READ COMMITTED")
-            .await?;
+        let mut tx = self.begin_write().await?;
         let owner = self
             .lock_user(&mut tx, &token.realm_id, &token.user_id)
             .await?;
@@ -502,7 +496,7 @@ impl CiamRepository for SqlRepository {
     ) -> QidResult<()> {
         // Serialize validation with consumption: SQLite begins IMMEDIATE;
         // PostgreSQL locks the account and token until the reset commits.
-        let mut tx = self.begin_write("BEGIN").await?;
+        let mut tx = self.begin_write().await?;
         let owner = self
             .lock_user(&mut tx, realm_id.as_str(), &credential.user_id)
             .await?;
@@ -655,9 +649,7 @@ impl CiamRepository for SqlRepository {
             message: "attestation serialization failed".into(),
         })?;
         // Prevent deletion and ID reuse between checking ownership and replacement.
-        let mut tx = self
-            .begin_write("BEGIN ISOLATION LEVEL READ COMMITTED")
-            .await?;
+        let mut tx = self.begin_write().await?;
         let owner: Option<(String,)> = sqlx::query_as(match self.database_kind {
             SqlDatabaseKind::Sqlite => "SELECT id FROM users WHERE id = $1 AND realm_id = $2",
             SqlDatabaseKind::Postgres => {
@@ -721,9 +713,7 @@ impl CiamRepository for SqlRepository {
             user,
             crate::domain::CIAM_ATTESTATION_REVOKE,
         )?;
-        let mut tx = self
-            .begin_write("BEGIN ISOLATION LEVEL READ COMMITTED")
-            .await?;
+        let mut tx = self.begin_write().await?;
         sqlx::query("DELETE FROM ciam_attestations WHERE user_id = $1 AND realm_id = $2")
             .bind(user)
             .bind(realm.as_str())
@@ -762,9 +752,7 @@ impl CiamRepository for SqlRepository {
         // current thumbprint. Fresh puts are recorded as checked.
         let thumbprint = qid_core::aauth::jwk_thumbprint(&enrollment.public_key_jwk);
         // Prevent deletion and ID reuse between checking ownership and replacement.
-        let mut tx = self
-            .begin_write("BEGIN ISOLATION LEVEL READ COMMITTED")
-            .await?;
+        let mut tx = self.begin_write().await?;
         let owner: Option<(String,)> = sqlx::query_as(match self.database_kind {
             SqlDatabaseKind::Sqlite => "SELECT id FROM users WHERE id = $1 AND realm_id = $2",
             SqlDatabaseKind::Postgres => {
@@ -915,9 +903,7 @@ impl CiamRepository for SqlRepository {
         revoked_at_epoch_seconds: u64,
         audit: &AuditEvent,
     ) -> QidResult<bool> {
-        let mut tx = self
-            .begin_write("BEGIN ISOLATION LEVEL READ COMMITTED")
-            .await?;
+        let mut tx = self.begin_write().await?;
         // Read the binding inside the write transaction (PostgreSQL locks
         // the enrollment row) so owner, prior state, the update, and the
         // audit are one atomic decision: a concurrent put cannot swap the
@@ -1006,9 +992,7 @@ impl CiamRepository for SqlRepository {
         interaction: &PersonTokenInteraction,
     ) -> QidResult<()> {
         crate::domain::validate_pending_person_token_interaction(interaction)?;
-        let mut tx = self
-            .begin_write("BEGIN ISOLATION LEVEL READ COMMITTED")
-            .await?;
+        let mut tx = self.begin_write().await?;
         let owner: Option<(String,)> = sqlx::query_as(match self.database_kind {
             SqlDatabaseKind::Sqlite => "SELECT id FROM users WHERE id = $1 AND realm_id = $2",
             SqlDatabaseKind::Postgres => {
@@ -1274,9 +1258,7 @@ impl CiamRepository for SqlRepository {
         audit: &AuditEvent,
     ) -> QidResult<PersonTokenConsentDecisionOutcome> {
         crate::domain::person_token::validate_decision_time(now)?;
-        let mut tx = self
-            .begin_write("BEGIN ISOLATION LEVEL READ COMMITTED")
-            .await?;
+        let mut tx = self.begin_write().await?;
         let row = Self::load_person_token_interaction_for_decision(
             &mut tx,
             self.database_kind,
@@ -1485,9 +1467,7 @@ impl CiamRepository for SqlRepository {
             crate::domain::AAUTH_PERSON_TOKEN_CONSENT_REVOKED,
         )?;
         crate::domain::person_token::validate_revocation_time(revoked_at)?;
-        let mut tx = self
-            .begin_write("BEGIN ISOLATION LEVEL READ COMMITTED")
-            .await?;
+        let mut tx = self.begin_write().await?;
         let row: Option<(i64, Option<i64>)> = sqlx::query_as(match self.database_kind {
             SqlDatabaseKind::Sqlite => {
                 "SELECT granted_at, revoked_at FROM aauth_person_token_consent_grants WHERE realm_id = $1 AND person_server_issuer = $2 AND agent_id = $3 AND agent_key_thumbprint = $4 AND user_id = $5 AND resource = $6"
@@ -1546,9 +1526,7 @@ impl CiamRepository for SqlRepository {
             Interaction(i64, String, String, String),
             Grant(i64, String, String, String, String, String, String),
         }
-        let mut tx = self
-            .begin_write("BEGIN ISOLATION LEVEL READ COMMITTED")
-            .await?;
+        let mut tx = self.begin_write().await?;
         let interactions: Vec<(i64, String, String, String)> = sqlx::query_as(
             "SELECT expires_at, realm_id, person_server_issuer, interaction_id FROM aauth_person_token_interactions WHERE expires_at <= $1 ORDER BY expires_at, realm_id, person_server_issuer, interaction_id LIMIT $2",
         )

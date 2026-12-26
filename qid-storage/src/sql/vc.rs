@@ -8,9 +8,7 @@ impl VcRepository for SqlRepository {
         // The index allocation and the insert share one write transaction; on
         // PostgreSQL a transaction-scoped advisory lock serializes issuers,
         // while SQLite already holds the database write lock via BEGIN IMMEDIATE.
-        let mut tx = self
-            .begin_write("BEGIN ISOLATION LEVEL READ COMMITTED")
-            .await?;
+        let mut tx = self.begin_write().await?;
         if self.database_kind == SqlDatabaseKind::Postgres {
             sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
                 .bind(&status.issuer)

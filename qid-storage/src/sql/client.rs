@@ -86,9 +86,7 @@ impl ClientRepository for SqlRepository {
             // count and the insert share one write transaction; on PostgreSQL
             // a transaction-scoped advisory lock serializes realms, while
             // SQLite already holds the database write lock via BEGIN IMMEDIATE.
-            let mut tx = self
-                .begin_write("BEGIN ISOLATION LEVEL READ COMMITTED")
-                .await?;
+            let mut tx = self.begin_write().await?;
             if self.database_kind == SqlDatabaseKind::Postgres {
                 sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
                     .bind(&client.realm_id)
@@ -128,9 +126,7 @@ impl ClientRepository for SqlRepository {
         let expires_at = token_use.live_expiry()?;
         let fingerprint = URL_SAFE_NO_PAD.encode(token_use.fingerprint);
         let expiry_key = dcr_expiry_key(expires_at);
-        let mut tx = self
-            .begin_write("BEGIN ISOLATION LEVEL READ COMMITTED")
-            .await?;
+        let mut tx = self.begin_write().await?;
         // Retain the maximum expiry and lock the quota row before attempting
         // registration. The unique key serializes requests even on first use.
         sqlx::query(

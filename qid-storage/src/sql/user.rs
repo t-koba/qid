@@ -63,9 +63,7 @@ impl UserRepository for SqlRepository {
         attempt: crate::PasswordAttempt,
     ) -> QidResult<Option<User>> {
         // Lock in reset order. Verification and any expensive rehash are already done.
-        let mut tx = self
-            .begin_write("BEGIN ISOLATION LEVEL READ COMMITTED")
-            .await?;
+        let mut tx = self.begin_write().await?;
         let selected = &attempt.selected;
         let user = self
             .lock_user(&mut tx, &selected.realm_id, &selected.id)
@@ -210,9 +208,7 @@ impl UserRepository for SqlRepository {
         id: &str,
         patch: crate::UserPatch,
     ) -> QidResult<(User, User)> {
-        let mut tx = self
-            .begin_write("BEGIN ISOLATION LEVEL READ COMMITTED")
-            .await?;
+        let mut tx = self.begin_write().await?;
         let (before, user) = patch.apply(self.lock_user(&mut tx, realm, id).await?)?;
         let updated_at = match self.database_kind {
             SqlDatabaseKind::Postgres => POSTGRES_EPOCH_DEFAULT,

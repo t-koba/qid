@@ -444,9 +444,7 @@ impl TokenRepository for SqlRepository {
         refresh_hash: &str,
     ) -> QidResult<()> {
         let id = crate::domain::access_family_id(token)?;
-        let mut tx = self
-            .begin_write("BEGIN ISOLATION LEVEL READ COMMITTED")
-            .await?;
+        let mut tx = self.begin_write().await?;
         // Match client deletion's lock order. The fenced insert below still
         // checks the registration, after family ownership and reuse checks.
         if self.database_kind == SqlDatabaseKind::Postgres {
@@ -618,9 +616,7 @@ impl TokenRepository for SqlRepository {
     }
 
     async fn mark_par_request_used(&self, request_uri: &str, now: u64) -> QidResult<()> {
-        let mut tx = self
-            .begin_write("BEGIN ISOLATION LEVEL READ COMMITTED")
-            .await?;
+        let mut tx = self.begin_write().await?;
         let select = match self.database_kind {
             SqlDatabaseKind::Sqlite => "SELECT * FROM par_requests WHERE request_uri = $1",
             SqlDatabaseKind::Postgres => {
@@ -740,9 +736,7 @@ impl TokenRepository for SqlRepository {
         decided_at: u64,
         approved: bool,
     ) -> QidResult<()> {
-        let mut tx = self
-            .begin_write("BEGIN ISOLATION LEVEL READ COMMITTED")
-            .await?;
+        let mut tx = self.begin_write().await?;
         let current = self.lock_device(&mut tx, hash).await?;
         let grant = crate::domain::pending_device(current.as_ref(), user_code, decided_at)?;
         // The decision precedes the signed-storage expiry.
@@ -789,9 +783,7 @@ impl TokenRepository for SqlRepository {
             SqlDatabaseKind::Postgres => " FOR UPDATE",
             SqlDatabaseKind::Sqlite => "",
         };
-        let mut tx = self
-            .begin_write("BEGIN ISOLATION LEVEL READ COMMITTED")
-            .await?;
+        let mut tx = self.begin_write().await?;
         let query = AssertSqlSafe(format!(
             "SELECT last_poll_at, poll_interval_seconds FROM {table} WHERE {key} = $1 AND consumed = 0 AND approved_at IS NULL AND denied_at IS NULL AND created_at <= $2 AND expires_at > $2{pending_user}{lock}"
         ));
@@ -830,9 +822,7 @@ impl TokenRepository for SqlRepository {
         user: &str,
         now: u64,
     ) -> QidResult<()> {
-        let mut tx = self
-            .begin_write("BEGIN ISOLATION LEVEL READ COMMITTED")
-            .await?;
+        let mut tx = self.begin_write().await?;
         let (query, hash) = match &target {
             crate::GrantKey::Device(hash) => {
                 let grant = self.lock_device(&mut tx, hash).await?;
@@ -937,9 +927,7 @@ impl TokenRepository for SqlRepository {
         decided_at: u64,
         approved: bool,
     ) -> QidResult<Option<ClientNotificationToken>> {
-        let mut tx = self
-            .begin_write("BEGIN ISOLATION LEVEL READ COMMITTED")
-            .await?;
+        let mut tx = self.begin_write().await?;
         let mut grant = self.lock_backchannel(&mut tx, auth_req_id_hash).await?;
         let token =
             crate::domain::decide_backchannel(grant.as_mut(), user_id, decided_at, approved)?;

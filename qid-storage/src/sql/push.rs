@@ -363,7 +363,7 @@ impl PushRepository for SqlRepository {
         retention_seconds: u64,
     ) -> QidResult<u64> {
         let cutoff = state::cleanup_cutoff(now, limit, retention_seconds)?;
-        let mut tx = self.begin_push_write().await?;
+        let mut tx = self.begin_write().await?;
         if self.database_kind == SqlDatabaseKind::Postgres {
             sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
                 .bind("push-cleanup".to_string())
@@ -439,7 +439,7 @@ impl SqlRepository {
     ) -> QidResult<bool> {
         state::validate_registration(challenge)?;
         let a = &challenge.authenticator;
-        let mut tx = self.begin_push_write().await?;
+        let mut tx = self.begin_write().await?;
         if self.database_kind == SqlDatabaseKind::Postgres {
             sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
                 .bind(
@@ -499,7 +499,7 @@ impl SqlRepository {
         clock: state::AdmissionClock,
     ) -> QidResult<Option<PushLoginChallenge>> {
         state::validate_login_record(expected)?;
-        let mut tx = self.begin_push_write().await?;
+        let mut tx = self.begin_write().await?;
         if self.database_kind == SqlDatabaseKind::Postgres {
             sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
                 .bind(
@@ -575,7 +575,7 @@ impl SqlRepository {
     ) -> QidResult<bool> {
         state::validate_login(challenge)?;
         let purpose = state::login_purpose_str(challenge.purpose);
-        let mut tx = self.begin_push_write().await?;
+        let mut tx = self.begin_write().await?;
         if self.database_kind == SqlDatabaseKind::Postgres {
             sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
                 .bind(

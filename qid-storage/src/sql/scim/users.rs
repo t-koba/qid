@@ -67,11 +67,11 @@ impl SqlRepository {
     async fn scim_backfill_transaction(
         &self,
     ) -> Result<(sqlx::Transaction<'_, sqlx::Any>, &'static str), MigrateError> {
-        let (begin, lock) = match self.database_kind {
-            SqlDatabaseKind::Sqlite => ("BEGIN IMMEDIATE", ""),
-            SqlDatabaseKind::Postgres => ("BEGIN", " FOR UPDATE"),
+        let lock = match self.database_kind {
+            SqlDatabaseKind::Sqlite => "",
+            SqlDatabaseKind::Postgres => " FOR UPDATE",
         };
-        Ok((self.pool.begin_with(begin).await?, lock))
+        Ok((self.pool.begin_with(self.write_begin_sql()).await?, lock))
     }
 
     pub(super) async fn backfill_user_string_keys_batch(&self) -> Result<usize, MigrateError> {
@@ -303,14 +303,7 @@ impl SqlRepository {
             FilterArguments::default()
         };
         // Both queries must see the same snapshot, as when paging one list in memory.
-        let mut tx = self
-            .pool
-            .begin_with(match self.database_kind {
-                SqlDatabaseKind::Sqlite => "BEGIN",
-                SqlDatabaseKind::Postgres => "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
-            })
-            .await
-            .map_err(storage_to_qid_error)?;
+        let mut tx = self.begin_snapshot().await?;
         let (total,): (i64,) = sqlx::query_as_with(
             AssertSqlSafe(format!("SELECT COUNT(*) {scope}")),
             args.bind(realm)?,
@@ -371,14 +364,7 @@ impl SqlRepository {
                 .await;
         }
         // Count and bounded page reads share one snapshot.
-        let mut tx = self
-            .pool
-            .begin_with(match self.database_kind {
-                SqlDatabaseKind::Sqlite => "BEGIN",
-                SqlDatabaseKind::Postgres => "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
-            })
-            .await
-            .map_err(storage_to_qid_error)?;
+        let mut tx = self.begin_snapshot().await?;
         let realm = realm_id.as_str();
         let (total, counts) = scim_resource_counts(&mut tx, realm).await?;
         let page = if limit == 0 || offset >= total {
@@ -490,14 +476,7 @@ impl SqlRepository {
             return Ok((0, Vec::new()));
         };
         // Count and bounded rows share one read snapshot.
-        let mut tx = self
-            .pool
-            .begin_with(match self.database_kind {
-                SqlDatabaseKind::Sqlite => "BEGIN",
-                SqlDatabaseKind::Postgres => "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
-            })
-            .await
-            .map_err(storage_to_qid_error)?;
+        let mut tx = self.begin_snapshot().await?;
         let realm = realm_id.as_str();
         let (total,): (i64,) = sqlx::query_as(AssertSqlSafe(format!(
             "SELECT COUNT(*) FROM {table} WHERE realm_id = $1"
@@ -541,14 +520,7 @@ impl SqlRepository {
         if selects.is_empty() {
             return Ok((0, Vec::new()));
         }
-        let mut tx = self
-            .pool
-            .begin_with(match self.database_kind {
-                SqlDatabaseKind::Sqlite => "BEGIN",
-                SqlDatabaseKind::Postgres => "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
-            })
-            .await
-            .map_err(storage_to_qid_error)?;
+        let mut tx = self.begin_snapshot().await?;
         let ranks: Vec<i64> = sqlx::query_scalar_with(
             AssertSqlSafe(format!("{} ORDER BY 1", selects.join(" UNION ALL "))),
             args.bind(realm_id)?,
@@ -591,14 +563,7 @@ impl SqlRepository {
         if self.database_kind == SqlDatabaseKind::Postgres && external_id.contains('\0') {
             return Ok((0, Vec::new()));
         }
-        let mut tx = self
-            .pool
-            .begin_with(match self.database_kind {
-                SqlDatabaseKind::Sqlite => "BEGIN",
-                SqlDatabaseKind::Postgres => "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
-            })
-            .await
-            .map_err(storage_to_qid_error)?;
+        let mut tx = self.begin_snapshot().await?;
         let id_collation = self.id_collation();
 
         let mut count_args = FilterArguments::default();

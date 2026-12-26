@@ -10,8 +10,17 @@ use qid_storage::{
     AnyRepository, ScimDeleteOutcome, ScimDeviceRecord, ScimEventSubscriptionRecord, ScimMutation,
     ScimRepository, SqlRepository,
 };
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
+
+const STEP_TIMEOUT: Duration = Duration::from_secs(30);
+
+async fn with_step_timeout<T>(step: &'static str, future: impl Future<Output = T>) -> T {
+    tokio::time::timeout(STEP_TIMEOUT, future)
+        .await
+        .unwrap_or_else(|_| panic!("timed out while {step}"))
+}
 
 fn device(id: &str, realm: &str) -> ScimDeviceRecord {
     ScimDeviceRecord {
@@ -345,7 +354,7 @@ async fn exercise_device_delete_update_interleaving(repo: &Arc<AnyRepository>, i
     let (release_condition_tx, release_condition_rx) = std::sync::mpsc::channel();
     let expected = initial.clone();
     let delete_repo = repo.clone();
-    let delete_task = tokio::spawn(async move {
+    let mut delete_task = tokio::spawn(async move {
         let id = expected.id.clone();
         delete_repo
             .delete_scim_device_if(
@@ -353,7 +362,9 @@ async fn exercise_device_delete_update_interleaving(repo: &Arc<AnyRepository>, i
                 Some("corp"),
                 Box::new(move |current| {
                     condition_entered_tx.send(current.clone()).unwrap();
-                    release_condition_rx.recv().unwrap();
+                    release_condition_rx
+                        .recv_timeout(STEP_TIMEOUT)
+                        .unwrap_or_else(|_| panic!("delete condition release timed out"));
                     if current == &expected {
                         Ok(())
                     } else {
@@ -364,7 +375,12 @@ async fn exercise_device_delete_update_interleaving(repo: &Arc<AnyRepository>, i
             .await
             .unwrap()
     });
-    assert_eq!(condition_entered_rx.await.unwrap(), initial);
+    assert_eq!(
+        with_step_timeout("device delete condition entry", condition_entered_rx)
+            .await
+            .expect("device delete task ended before entering its condition"),
+        initial
+    );
 
     let updated = ScimDeviceRecord {
         display_name: Some("newer phone".into()),
@@ -377,7 +393,9 @@ async fn exercise_device_delete_update_interleaving(repo: &Arc<AnyRepository>, i
         update_started_tx.send(()).unwrap();
         update_repo.upsert_scim_device(&updated).await.unwrap();
     });
-    update_started_rx.await.unwrap();
+    with_step_timeout("device update task start", update_started_rx)
+        .await
+        .expect("device update task ended before starting");
     // Give the competing update a bounded window to expose an unlocked delete.
     let update_before_release =
         tokio::time::timeout(Duration::from_secs(1), &mut update_task).await;
@@ -385,9 +403,16 @@ async fn exercise_device_delete_update_interleaving(repo: &Arc<AnyRepository>, i
     // Always release the condition before asserting so a broken implementation
     // fails cleanly rather than leaving a blocked runtime worker.
     let _ = release_condition_tx.send(());
-    assert_eq!(delete_task.await.unwrap(), ScimDeleteOutcome::Deleted);
+    assert_eq!(
+        with_step_timeout("device delete task completion", &mut delete_task)
+            .await
+            .expect("device delete task failed"),
+        ScimDeleteOutcome::Deleted
+    );
     if update_before_release.is_err() {
-        update_task.await.unwrap();
+        with_step_timeout("device update task completion", &mut update_task)
+            .await
+            .expect("device update task failed");
     }
     assert!(
         update_before_release.is_err(),
@@ -408,7 +433,7 @@ async fn exercise_subscription_delete_update_interleaving(repo: &Arc<AnyReposito
     let (release_condition_tx, release_condition_rx) = std::sync::mpsc::channel();
     let expected = initial.clone();
     let delete_repo = repo.clone();
-    let delete_task = tokio::spawn(async move {
+    let mut delete_task = tokio::spawn(async move {
         let id = expected.id.clone();
         delete_repo
             .delete_scim_event_subscription_if(
@@ -416,7 +441,11 @@ async fn exercise_subscription_delete_update_interleaving(repo: &Arc<AnyReposito
                 Some("corp"),
                 Box::new(move |current| {
                     condition_entered_tx.send(current.clone()).unwrap();
-                    release_condition_rx.recv().unwrap();
+                    release_condition_rx
+                        .recv_timeout(STEP_TIMEOUT)
+                        .unwrap_or_else(|_| {
+                            panic!("subscription delete condition release timed out")
+                        });
                     if current == &expected {
                         Ok(())
                     } else {
@@ -427,7 +456,12 @@ async fn exercise_subscription_delete_update_interleaving(repo: &Arc<AnyReposito
             .await
             .unwrap()
     });
-    assert_eq!(condition_entered_rx.await.unwrap(), initial);
+    assert_eq!(
+        with_step_timeout("subscription delete condition entry", condition_entered_rx)
+            .await
+            .expect("subscription delete task ended before entering its condition"),
+        initial
+    );
 
     let updated = ScimEventSubscriptionRecord {
         callback_url: "https://events.example.com/newer".into(),
@@ -443,15 +477,24 @@ async fn exercise_subscription_delete_update_interleaving(repo: &Arc<AnyReposito
             .await
             .unwrap();
     });
-    update_started_rx.await.unwrap();
+    with_step_timeout("subscription update task start", update_started_rx)
+        .await
+        .expect("subscription update task ended before starting");
     // Give the competing update a bounded window to expose an unlocked delete.
     let update_before_release =
         tokio::time::timeout(Duration::from_secs(1), &mut update_task).await;
 
     let _ = release_condition_tx.send(());
-    assert_eq!(delete_task.await.unwrap(), ScimDeleteOutcome::Deleted);
+    assert_eq!(
+        with_step_timeout("subscription delete task completion", &mut delete_task)
+            .await
+            .expect("subscription delete task failed"),
+        ScimDeleteOutcome::Deleted
+    );
     if update_before_release.is_err() {
-        update_task.await.unwrap();
+        with_step_timeout("subscription update task completion", &mut update_task)
+            .await
+            .expect("subscription update task failed");
     }
     assert!(
         update_before_release.is_err(),
@@ -611,10 +654,26 @@ async fn file_scim_aux_deletes_preserve_realm_and_serialize_updates() {
             .await
             .unwrap(),
     );
-    exercise_aux_deletes(&repo).await;
-    exercise_conditional_aux_deletes(&repo).await;
-    exercise_conditional_updates(&repo, "").await;
-    exercise_conditional_delete_update_interleavings(&repo, "").await;
+    with_step_timeout(
+        "File SCIM auxiliary delete contract",
+        exercise_aux_deletes(&repo),
+    )
+    .await;
+    with_step_timeout(
+        "File SCIM conditional delete contract",
+        exercise_conditional_aux_deletes(&repo),
+    )
+    .await;
+    with_step_timeout(
+        "File SCIM conditional update contract",
+        exercise_conditional_updates(&repo, ""),
+    )
+    .await;
+    with_step_timeout(
+        "File SCIM delete/update interleavings",
+        exercise_conditional_delete_update_interleavings(&repo, ""),
+    )
+    .await;
     drop(repo);
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -628,10 +687,26 @@ async fn sqlite_scim_aux_deletes_preserve_realm_and_serialize_updates() {
             .await
             .unwrap(),
     );
-    exercise_aux_deletes(&repo).await;
-    exercise_conditional_aux_deletes(&repo).await;
-    exercise_conditional_updates(&repo, "").await;
-    exercise_conditional_delete_update_interleavings(&repo, "").await;
+    with_step_timeout(
+        "SQLite SCIM auxiliary delete contract",
+        exercise_aux_deletes(&repo),
+    )
+    .await;
+    with_step_timeout(
+        "SQLite SCIM conditional delete contract",
+        exercise_conditional_aux_deletes(&repo),
+    )
+    .await;
+    with_step_timeout(
+        "SQLite SCIM conditional update contract",
+        exercise_conditional_updates(&repo, ""),
+    )
+    .await;
+    with_step_timeout(
+        "SQLite SCIM delete/update interleavings",
+        exercise_conditional_delete_update_interleavings(&repo, ""),
+    )
+    .await;
     let repo = match Arc::try_unwrap(repo) {
         Ok(repo) => repo,
         Err(_) => panic!("repository tasks remain after race tests"),
@@ -663,7 +738,15 @@ async fn postgres_scim_aux_mutations_serialize_updates() {
     let repo = Arc::new(AnyRepository::Sql(sql.clone()));
     let prefix = format!("qid-scim-aux-{}-", ulid::Ulid::new());
     eprintln!("running live PostgreSQL SCIM auxiliary mutation interleavings");
-    exercise_conditional_updates(&repo, &prefix).await;
-    exercise_conditional_delete_update_interleavings(&repo, &prefix).await;
+    with_step_timeout(
+        "PostgreSQL SCIM conditional update contract",
+        exercise_conditional_updates(&repo, &prefix),
+    )
+    .await;
+    with_step_timeout(
+        "PostgreSQL SCIM delete/update interleavings",
+        exercise_conditional_delete_update_interleavings(&repo, &prefix),
+    )
+    .await;
     sql.close().await;
 }

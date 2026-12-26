@@ -594,3 +594,33 @@ async fn device_registration_rolls_back_failed_immediate_write() {
     repo.register_device(&device).await.unwrap();
     assert!(repo.get_device(&device.id).await.unwrap().is_some());
 }
+
+#[tokio::test]
+async fn map_write_delete_rolls_back_failed_immediate_write() {
+    let (file, repo) = TestFile::new().await;
+    repo.migrate().await.unwrap();
+    let realm = RealmId::from("test");
+    let bundle = PolicyBundle {
+        id: "rollback-policy-delete".into(),
+        realm_id: "test".into(),
+        name: "rollback".into(),
+        source_hash: "hash".into(),
+        compiled_json: serde_json::json!({}),
+        version: 1,
+        active: true,
+    };
+    repo.create_policy_bundle(&bundle).await.unwrap();
+    let before = tokio::fs::read(&file.0).await.unwrap();
+    let outcome = fail_one_write(&repo, {
+        let repo = repo.clone();
+        async move { repo.delete_policy_bundle("rollback-policy-delete").await }
+    })
+    .await;
+    assert!(matches!(outcome, Err(QidError::Internal { .. })));
+    assert_eq!(repo.list_policy_bundles(&realm).await.unwrap().len(), 1);
+    assert_eq!(tokio::fs::read(&file.0).await.unwrap(), before);
+    repo.delete_policy_bundle("rollback-policy-delete")
+        .await
+        .unwrap();
+    assert!(repo.list_policy_bundles(&realm).await.unwrap().is_empty());
+}

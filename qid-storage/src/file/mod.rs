@@ -358,14 +358,27 @@ impl FileRepository {
 
     /// Change one of the store's maps under the shared write lock, then
     /// persist the store.
+    /// Run an infallible store mutation and persist it atomically. In
+    /// Immediate mode the prior store is snapshotted so a failed write
+    /// restores both memory and the prior document instead of publishing
+    /// a mutation the caller was told failed.
     async fn map_write<F>(&self, write: F) -> QidResult<()>
     where
         F: FnOnce(&mut Store),
     {
+        let save_guard = match self.flush_mode {
+            FileFlushMode::Immediate => Some(self.save_lock.lock().await),
+            FileFlushMode::Interval(_) => None,
+        };
         let mut store = self.store.write().await;
+        let mut before = save_guard.is_some().then(|| store.clone());
         write(&mut store);
-        drop(store);
-        self.save().await
+        self.persist_after_insert(save_guard.as_ref(), &mut store, move |store| {
+            if let Some(before) = before.take() {
+                *store = before;
+            }
+        })
+        .await
     }
 
     pub async fn new(path: &str) -> QidResult<Self> {

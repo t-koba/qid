@@ -148,6 +148,7 @@ fn repository_url(options: &PgConnectOptions, app: &str, isolation: &str) -> Str
 mod delivery;
 #[path = "../support/delivery_challenge_expiry.rs"]
 mod delivery_challenge_expiry;
+mod migrations;
 mod provisioning;
 mod push_quota;
 #[path = "scim/mod.rs"]

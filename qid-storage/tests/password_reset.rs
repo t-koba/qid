@@ -167,6 +167,24 @@ async fn reset_regressions(repo: &impl Repository) {
             "realm",
             "presented-digest",
             Some("device"),
+            "owner",
+            99,
+            "expired",
+        ),
+        (
+            "reset",
+            "realm",
+            "presented-digest",
+            Some("device"),
+            "owner",
+            u64::MAX,
+            "expired",
+        ),
+        (
+            "reset",
+            "realm",
+            "presented-digest",
+            Some("device"),
             "other",
             150,
             "owner_mismatch",
@@ -374,6 +392,11 @@ async fn sql_password_reset_session_failure_rolls_back_all_writes() {
     .await
     .unwrap();
     assert_state(&repo, "retry", Some(150), true).await;
+    sqlx::query("UPDATE password_reset_tokens SET expires_at_epoch_seconds = -1")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(repo.get_password_reset_token("reset").await.is_err());
     repo.close().await;
     pool.close().await;
     std::fs::remove_file(path).unwrap();
@@ -404,9 +427,16 @@ async fn issuance_boundaries(repo: &impl Repository) {
     .await
     .unwrap();
     // Consumed, expired and failed-delivery records retain their accounting.
-    repo.consume_password_reset_token("reset", 105)
-        .await
-        .unwrap();
+    repo.replace_password_with_reset_token(
+        "reset",
+        &"realm".into(),
+        "presented-digest",
+        Some("device"),
+        &credential("owner", "replacement"),
+        105,
+    )
+    .await
+    .unwrap();
     let mut token = issuance_token("boundary", "realm", "owner", 299);
     assert!(
         !repo

@@ -376,7 +376,7 @@ pub(crate) fn validate_password_reset(
             message: conflict::password_reset_consumed(),
         });
     }
-    let message = if now > token.expires_at_epoch_seconds {
+    let message = if now < token.created_at_epoch_seconds || now > token.expires_at_epoch_seconds {
         Some("expired")
     } else if token.device_id.as_deref() != device_id {
         Some("device_mismatch")
@@ -400,19 +400,9 @@ pub(crate) fn password_reset_window_start(
     window_seconds: u64,
 ) -> QidResult<u64> {
     token.validate()?;
-    if max_issuances == 0
-        || window_seconds == 0
-        || [
-            Some(token.created_at_epoch_seconds),
-            Some(token.expires_at_epoch_seconds),
-            token.consumed_at_epoch_seconds,
-        ]
-        .into_iter()
-        .flatten()
-        .any(|value| i64::try_from(value).is_err())
-    {
+    if max_issuances == 0 || window_seconds == 0 {
         return Err(QidError::BadRequest {
-            message: "invalid password reset issuance budget or timestamp".into(),
+            message: "invalid password reset issuance budget".into(),
         });
     }
     Ok(token

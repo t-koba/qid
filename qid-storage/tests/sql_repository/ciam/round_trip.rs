@@ -123,30 +123,6 @@ async fn assert_ciam_repository_round_trip(
             .expect("get deleted CIAM identity link failed")
             .is_none()
     );
-
-    let reset = PasswordResetToken {
-        id: "reset-1".to_string(),
-        realm_id: "realm-ciam".to_string(),
-        user_id: "user-ciam".to_string(),
-        token_hash: "reset-hash".to_string(),
-        device_id: Some("device-1".to_string()),
-        risk_json: serde_json::json!({"score": 20}),
-        expires_at_epoch_seconds: 1_800_000_900,
-        consumed_at_epoch_seconds: None,
-        created_at_epoch_seconds: 1_800_000_000,
-    };
-    repo.store_password_reset_token(&reset)
-        .await
-        .expect("store password reset token failed");
-    repo.consume_password_reset_token("reset-1", 1_800_000_100)
-        .await
-        .expect("consume password reset token failed");
-    let reset = repo
-        .get_password_reset_token("reset-1")
-        .await
-        .expect("get password reset token failed")
-        .expect("password reset token missing");
-    assert_eq!(reset.consumed_at_epoch_seconds, Some(1_800_000_100));
 }
 
 #[tokio::test]

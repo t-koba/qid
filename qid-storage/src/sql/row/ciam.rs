@@ -171,18 +171,24 @@ pub(in crate::sql) struct PasswordResetTokenRow {
     created_at_epoch_seconds: i64,
 }
 
-impl From<PasswordResetTokenRow> for PasswordResetToken {
-    fn from(row: PasswordResetTokenRow) -> Self {
-        Self {
+impl TryFrom<PasswordResetTokenRow> for PasswordResetToken {
+    type Error = qid_core::QidError;
+    fn try_from(row: PasswordResetTokenRow) -> qid_core::QidResult<Self> {
+        let token = Self {
             id: row.id,
             realm_id: row.realm_id,
             user_id: row.user_id,
             token_hash: row.token_hash,
             device_id: row.device_id,
             risk_json: row.risk_json.0,
-            expires_at_epoch_seconds: row.expires_at_epoch_seconds as u64,
-            consumed_at_epoch_seconds: row.consumed_at_epoch_seconds.map(|value| value as u64),
-            created_at_epoch_seconds: row.created_at_epoch_seconds as u64,
-        }
+            expires_at_epoch_seconds: super::stored_time(row.expires_at_epoch_seconds)?,
+            consumed_at_epoch_seconds: row
+                .consumed_at_epoch_seconds
+                .map(super::stored_time)
+                .transpose()?,
+            created_at_epoch_seconds: super::stored_time(row.created_at_epoch_seconds)?,
+        };
+        token.validate()?;
+        Ok(token)
     }
 }

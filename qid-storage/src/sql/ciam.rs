@@ -493,33 +493,7 @@ impl CiamRepository for SqlRepository {
                 .fetch_optional(&self.pool)
                 .await
                 .map_err(storage_to_qid_error)?;
-        Ok(row.map(Into::into))
-    }
-
-    async fn consume_password_reset_token(&self, id: &str, consumed_at: u64) -> QidResult<()> {
-        let result = sqlx::query(
-            "UPDATE password_reset_tokens SET consumed_at_epoch_seconds = $1 WHERE id = $2 AND consumed_at_epoch_seconds IS NULL",
-        )
-        .bind(consumed_at as i64)
-        .bind(id)
-        .execute(&self.pool)
-        .await
-        .map_err(storage_to_qid_error)?;
-        let present = result.rows_affected() > 0 || {
-            let exists: Option<String> =
-                sqlx::query_scalar("SELECT id FROM password_reset_tokens WHERE id = $1")
-                    .bind(id)
-                    .fetch_optional(&self.pool)
-                    .await
-                    .map_err(storage_to_qid_error)?;
-            exists.is_some()
-        };
-        crate::ownership::ensure_consumable(
-            present.then_some(()),
-            result.rows_affected() == 0,
-            || crate::domain::resource::password_reset_token(Some(id)),
-            crate::domain::conflict::password_reset_consumed,
-        )
+        row.map(TryInto::try_into).transpose()
     }
 
     async fn replace_password_with_reset_token(
@@ -531,47 +505,37 @@ impl CiamRepository for SqlRepository {
         credential: &PasswordCredential,
         consumed_at: u64,
     ) -> QidResult<()> {
-        let mut tx = self.pool.begin().await.map_err(storage_to_qid_error)?;
-        // Claim before reading: a conditional write serializes competing resets
-        // without a SQLite read-to-write transaction upgrade race.
-        let result = sqlx::query(
-            "UPDATE password_reset_tokens SET consumed_at_epoch_seconds = $1 WHERE id = $2 AND realm_id = $3 AND user_id = $4 AND token_hash = $5 AND (device_id = $6 OR (device_id IS NULL AND $7 IS NULL)) AND expires_at_epoch_seconds >= $8 AND consumed_at_epoch_seconds IS NULL",
-        )
-        .bind(consumed_at as i64)
+        // Serialize validation with consumption: SQLite begins IMMEDIATE;
+        // PostgreSQL locks just this token until the reset commits.
+        let mut tx = self.begin_write("BEGIN").await?;
+        let row: PasswordResetTokenRow = sqlx::query_as(match self.database_kind {
+            SqlDatabaseKind::Sqlite => "SELECT * FROM password_reset_tokens WHERE id = $1",
+            SqlDatabaseKind::Postgres => {
+                "SELECT * FROM password_reset_tokens WHERE id = $1 FOR UPDATE"
+            }
+        })
         .bind(id)
-        .bind(realm_id.as_str())
-        .bind(&credential.user_id)
-        .bind(token_hash)
-        .bind(device_id)
-        .bind(device_id)
-        .bind(consumed_at as i64)
-        .execute(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await
-        .map_err(storage_to_qid_error)?;
-        if result.rows_affected() == 0 {
-            let row: Option<PasswordResetTokenRow> =
-                sqlx::query_as("SELECT * FROM password_reset_tokens WHERE id = $1")
-                    .bind(id)
-                    .fetch_optional(&mut *tx)
-                    .await
-                    .map_err(storage_to_qid_error)?;
-            let token = row
-                .map(PasswordResetToken::from)
-                .ok_or_else(|| QidError::NotFound {
-                    resource: crate::domain::resource::password_reset_token(None),
-                })?;
-            crate::domain::validate_password_reset(
-                &token,
-                realm_id,
-                token_hash,
-                device_id,
-                credential,
-                consumed_at,
-            )?;
-            return Err(QidError::Conflict {
-                message: crate::domain::conflict::password_reset_consumed(),
-            });
-        }
+        .map_err(storage_to_qid_error)?
+        .ok_or_else(|| QidError::NotFound {
+            resource: crate::domain::resource::PASSWORD_RESET_TOKEN.into(),
+        })?;
+        let token = PasswordResetToken::try_from(row)?;
+        crate::domain::validate_password_reset(
+            &token,
+            realm_id,
+            token_hash,
+            device_id,
+            credential,
+            consumed_at,
+        )?;
+        let result = sqlx::query("UPDATE password_reset_tokens SET consumed_at_epoch_seconds = $1 WHERE id = $2 AND consumed_at_epoch_seconds IS NULL")
+            .bind(consumed_at as i64).bind(id).execute(&mut *tx).await.map_err(storage_to_qid_error)?;
+        crate::ownership::ensure_upsert_applied(
+            result.rows_affected(),
+            crate::domain::conflict::password_reset_consumed,
+        )?;
         sqlx::query(
             "INSERT INTO credentials_password (user_id, hash, algorithm) VALUES ($1, $2, $3) ON CONFLICT(user_id) DO UPDATE SET hash = excluded.hash, algorithm = excluded.algorithm",
         )

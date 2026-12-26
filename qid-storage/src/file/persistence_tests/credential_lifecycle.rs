@@ -84,19 +84,15 @@ async fn reset_token_write(
             assert!(repo.try_issue_password_reset_token(token, 1, 10).await?);
             Ok(())
         }
-        "consume" => repo.consume_password_reset_token(&token.id, 150).await,
         _ => unreachable!(),
     }
 }
 
-async fn prepare_reset_token_write(repo: &FileRepository, operation: &str) -> PasswordResetToken {
+async fn prepare_reset_token_write(repo: &FileRepository) -> PasswordResetToken {
     seed_reset(repo).await;
     let mut token = reset_token();
     token.id = "candidate".into();
     token.created_at_epoch_seconds = 111;
-    if operation == "consume" {
-        repo.store_password_reset_token(&token).await.unwrap();
-    }
     token
 }
 
@@ -106,10 +102,10 @@ async fn reset_store_snapshot(repo: &FileRepository) -> serde_json::Value {
 
 #[tokio::test]
 async fn immediate_password_reset_token_writes_roll_back_failures_and_retry() {
-    for operation in ["store", "issue", "consume"] {
+    for operation in ["store", "issue"] {
         for before_write in [true, false] {
             let (file, repo) = TestFile::new().await;
-            let token = prepare_reset_token_write(&repo, operation).await;
+            let token = prepare_reset_token_write(&repo).await;
             let previous = reset_store_snapshot(&repo).await;
             let persisted = tokio::fs::read(&file.0).await.unwrap();
             {
@@ -160,11 +156,11 @@ async fn immediate_password_reset_token_writes_roll_back_failures_and_retry() {
 
 #[tokio::test]
 async fn cancelled_immediate_password_reset_token_writes_finish_or_roll_back() {
-    for operation in ["store", "issue", "consume"] {
+    for operation in ["store", "issue"] {
         // Also cancel after rename, where rollback is no longer appropriate.
         for stage in ["failure", "before-rename", "after-rename"] {
             let (file, repo) = TestFile::new().await;
-            let token = prepare_reset_token_write(&repo, operation).await;
+            let token = prepare_reset_token_write(&repo).await;
             let previous = reset_store_snapshot(&repo).await;
             let (reached, resume) = if stage == "after-rename" {
                 pause_after_rename(&repo)
@@ -182,12 +178,8 @@ async fn cancelled_immediate_password_reset_token_writes_finish_or_roll_back() {
             let tentative: serde_json::Value =
                 serde_json::from_slice(&tokio::fs::read(tentative_path).await.unwrap()).unwrap();
             let mut expected = previous.clone();
-            let mut committed_token = token.clone();
-            if operation == "consume" {
-                committed_token.consumed_at_epoch_seconds = Some(150);
-            }
             expected["store"]["password_reset_tokens"][&token.id] =
-                serde_json::to_value(committed_token).unwrap();
+                serde_json::to_value(&token).unwrap();
             assert_eq!(tentative, expected);
             drop(write); // Cancel only the caller, not the persistence task.
             assert!(repo.store.try_read().is_err());
@@ -258,17 +250,6 @@ async fn interval_password_reset_token_writes_keep_dirty_state_and_classificatio
                 .await
                 .unwrap()
         );
-        complete(repo.consume_password_reset_token(&next.id, 150))
-            .await
-            .unwrap();
-        assert!(matches!(
-            repo.consume_password_reset_token(&next.id, 151).await,
-            Err(QidError::Conflict { .. })
-        ));
-        assert!(matches!(
-            repo.consume_password_reset_token("missing", 150).await,
-            Err(QidError::NotFound { .. })
-        ));
     }
     assert!(repo.dirty.load(Ordering::Acquire));
     assert_eq!(tokio::fs::read(&file.0).await.unwrap(), persisted);

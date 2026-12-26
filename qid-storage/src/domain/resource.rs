@@ -38,13 +38,7 @@ pub(crate) fn password_credential(user_id: &str) -> String {
     format!("password credential {user_id}")
 }
 
-/// A reset token is named with its ID when the caller supplied one.
-pub(crate) fn password_reset_token(id: Option<&str>) -> String {
-    match id {
-        Some(id) => format!("password reset token {id}"),
-        None => "password reset token".to_string(),
-    }
-}
+pub(crate) const PASSWORD_RESET_TOKEN: &str = "password reset token";
 
 pub(crate) fn service_account(id: &str) -> String {
     format!("service account {id}")

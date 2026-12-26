@@ -193,6 +193,15 @@ pub struct PasswordResetToken {
 
 impl PasswordResetToken {
     pub fn validate(&self) -> QidResult<()> {
+        if i64::try_from(self.expires_at_epoch_seconds).is_err()
+            || self
+                .consumed_at_epoch_seconds
+                .is_some_and(|time| i64::try_from(time).is_err())
+        {
+            return Err(QidError::BadRequest {
+                message: "password reset timestamp out of range".into(),
+            });
+        }
         require_non_empty("password reset id", &self.id)?;
         require_non_empty("password reset realm_id", &self.realm_id)?;
         require_non_empty("password reset user_id", &self.user_id)?;

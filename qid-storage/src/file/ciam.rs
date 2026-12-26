@@ -497,44 +497,6 @@ impl CiamRepository for FileRepository {
             .await)
     }
 
-    async fn consume_password_reset_token(&self, id: &str, consumed_at: u64) -> QidResult<()> {
-        let repo = self.clone();
-        let id = id.to_owned();
-        let mutation = async move {
-            let save_guard = match repo.flush_mode {
-                FileFlushMode::Immediate => Some(repo.save_lock.lock().await),
-                FileFlushMode::Interval(_) => None,
-            };
-            let mut store = repo.store.write().await;
-            let token = store.password_reset_tokens.get_mut(&id);
-            let consumed = token
-                .as_ref()
-                .is_some_and(|token| token.consumed_at_epoch_seconds.is_some());
-            let token = crate::ownership::ensure_consumable(
-                token,
-                consumed,
-                || crate::domain::resource::password_reset_token(Some(&id)),
-                crate::domain::conflict::password_reset_consumed,
-            )?;
-            let previous = token.clone();
-            token.consumed_at_epoch_seconds = Some(consumed_at);
-            let result = repo.persist_reset_store(save_guard.as_ref(), &store).await;
-            if result.is_err() {
-                store.password_reset_tokens.insert(id, previous);
-            }
-            result
-        };
-        if self.flush_mode == FileFlushMode::Immediate {
-            tokio::spawn(mutation)
-                .await
-                .map_err(|e| QidError::Internal {
-                    message: format!("password reset consume task failed: {e}"),
-                })?
-        } else {
-            mutation.await
-        }
-    }
-
     async fn replace_password_with_reset_token(
         &self,
         id: &str,
@@ -1577,7 +1539,7 @@ impl FileRepository {
             .password_reset_tokens
             .get_mut(id)
             .ok_or_else(|| QidError::NotFound {
-                resource: crate::domain::resource::password_reset_token(None),
+                resource: crate::domain::resource::PASSWORD_RESET_TOKEN.into(),
             })?;
         crate::domain::validate_password_reset(
             token,

@@ -111,6 +111,14 @@ async fn access_token_revocation_is_realm_bound_file_and_sql() {
     pool.close().await;
     sql.close().await;
     let (file, path) = support::file_repo_with_path("access-token-scope").await;
+    // Block staging: a failed issue must not expose a token or reserve its
+    // identifier. The shared contract below retries the same token.
+    let stage = path.with_added_extension("stage").join("current.tmp");
+    std::fs::create_dir(&stage).unwrap();
+    let token = token::access_token();
+    assert!(file.create_access_token(&token).await.is_err());
+    assert!(file.get_access_token(&token.jti).await.unwrap().is_none());
+    std::fs::remove_dir(stage).unwrap();
     assert_scope(&file).await;
     drop(file);
     let reopened = qid_storage::FileRepository::new(path.to_str().unwrap())

@@ -458,30 +458,38 @@ impl TokenRepository for FileRepository {
 
     async fn create_access_token(&self, token: &AccessToken) -> QidResult<()> {
         crate::domain::validate_access_token_times(token)?;
-        let mut store = self.store.write().await;
-        Self::client_registration_live(
-            &store.clients,
-            token.client_registration_id.as_deref(),
-            &token.realm_id,
-            &token.client_id,
-        )?;
-        if token
-            .family_id
-            .as_ref()
-            .is_some_and(|id| !store.token_families.contains_key(id))
-        {
-            return Err(QidError::Storage {
-                message: "access token family not found".into(),
-            });
-        }
-        if store.access_tokens.contains_key(&token.jti) {
-            return Err(QidError::Storage {
-                message: format!("duplicate token {}", token.jti),
-            });
-        }
-        store.access_tokens.insert(token.jti.clone(), token.clone());
-        drop(store);
-        self.save().await
+        let token = token.clone();
+        self.commit_change(move |store| {
+            Self::client_registration_live(
+                &store.clients,
+                token.client_registration_id.as_deref(),
+                &token.realm_id,
+                &token.client_id,
+            )?;
+            if token
+                .family_id
+                .as_ref()
+                .is_some_and(|id| !store.token_families.contains_key(id))
+            {
+                return Err(QidError::Storage {
+                    message: "access token family not found".into(),
+                });
+            }
+            if store.access_tokens.contains_key(&token.jti) {
+                return Err(QidError::Storage {
+                    message: format!("duplicate token {}", token.jti),
+                });
+            }
+            let jti = token.jti.clone();
+            store.access_tokens.insert(jti.clone(), token);
+            Ok((
+                (),
+                Some(move |store: &mut Store, ()| {
+                    store.access_tokens.remove(&jti);
+                }),
+            ))
+        })
+        .await
     }
 
     async fn get_access_token(&self, jti: &str) -> QidResult<Option<AccessToken>> {

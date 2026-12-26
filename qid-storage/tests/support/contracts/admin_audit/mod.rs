@@ -15,13 +15,8 @@ mod elevation;
 mod policy_bundle;
 
 // A contract is re-exported for every target, while each target uses a subset.
-#[allow(unused_imports)]
 pub use admin::*;
-#[allow(unused_imports)]
 pub use audit::*;
-#[allow(unused_imports)]
 pub use delegated::*;
-#[allow(unused_imports)]
 pub use elevation::*;
-#[allow(unused_imports)]
 pub use policy_bundle::*;

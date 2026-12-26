@@ -1,4 +1,3 @@
-mod consent;
 mod deletion;
 mod identity_link;
 mod progressive_profile;

@@ -14,15 +14,9 @@ mod user;
 mod workload;
 
 // A contract is re-exported for every target, while each target uses a subset.
-#[allow(unused_imports)]
 pub use device::*;
-#[allow(unused_imports)]
 pub use fedcm::*;
-#[allow(unused_imports)]
 pub use realm::*;
-#[allow(unused_imports)]
 pub use service_account::*;
-#[allow(unused_imports)]
 pub use user::*;
-#[allow(unused_imports)]
 pub use workload::*;

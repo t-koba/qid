@@ -16,15 +16,9 @@ mod password_reset;
 mod profile;
 mod verification;
 
-#[allow(unused_imports)] // Facade for support::assert_* paths; each test target uses a subset.
 pub use brand::*;
-#[allow(unused_imports)] // Facade for support::assert_* paths; each test target uses a subset.
 pub use consent::*;
-#[allow(unused_imports)] // Facade for support::assert_* paths; each test target uses a subset.
 pub use identity_link::*;
-#[allow(unused_imports)] // Facade for support::assert_* paths; each test target uses a subset.
 pub use password_reset::*;
-#[allow(unused_imports)] // Facade for support::assert_* paths; each test target uses a subset.
 pub use profile::*;
-#[allow(unused_imports)] // Facade for support::assert_* paths; each test target uses a subset.
 pub use verification::*;

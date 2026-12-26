@@ -13,5 +13,4 @@ mod rebac;
 mod request;
 mod review;
 
-#[allow(unused_imports)] // re-exported for `support::governance::*` consumers
 pub use {finding::*, grant::*, rebac::*, request::*, review::*};

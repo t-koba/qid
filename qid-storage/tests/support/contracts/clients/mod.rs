@@ -52,15 +52,9 @@ mod session;
 // Re-exported for the contract tests. The support module is included with #[path]
 // in several test binaries, and rustc's unused_imports lint does not follow names
 // through that chain, so each glob is allowed here.
-#[allow(unused_imports)]
 pub use deletion_access_tokens::*;
-#[allow(unused_imports)]
 pub use deletion_pending_grants::*;
-#[allow(unused_imports)]
 pub use deletion_realm_scope::*;
-#[allow(unused_imports)]
 pub use deletion_refresh_families::*;
-#[allow(unused_imports)]
 pub use identity::*;
-#[allow(unused_imports)]
 pub use session::*;

@@ -1,9 +1,11 @@
 //! Cross-backend contract tests for owner-bound and globally keyed storage records.
 //!
-//! Every contract body lives in the shared support module and runs once per
+//! Each ownership contract runs once per
 //! backend, so the file and SQL backends answer the same ownership or identity
 //! questions the same way.
 
+#[path = "../support/contracts/mod.rs"]
+mod contracts;
 #[path = "../support/mod.rs"]
 mod support;
 

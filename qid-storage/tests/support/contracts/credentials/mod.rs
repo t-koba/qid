@@ -11,5 +11,4 @@ mod totp;
 
 mod vc_status;
 
-#[allow(unused_imports)] // re-exported for `support::credentials::*` consumers
 pub use {totp::*, vc_status::*, webauthn::*};

@@ -3,51 +3,51 @@ use super::*;
 #[tokio::test]
 async fn workload_identity_ownership_holds_in_both_backends() {
     let sql = support::sql_repo().await;
-    support::assert_workload_identity_ownership(&sql).await;
+    contracts::assert_workload_identity_ownership(&sql).await;
     let file = support::file_repo("ownership-contract-workload-identity").await;
-    support::assert_workload_identity_ownership(&file).await;
+    contracts::assert_workload_identity_ownership(&file).await;
 }
 
 #[tokio::test]
 async fn ciam_consent_grant_owner_conflict_holds_in_both_backends() {
     let sql = support::sql_repo().await;
-    support::assert_ciam_consent_grant_owner_conflict(&sql).await;
+    contracts::assert_ciam_consent_grant_owner_conflict(&sql).await;
     let file = support::file_repo("ownership-contract-ciam-consent-grant").await;
-    support::assert_ciam_consent_grant_owner_conflict(&file).await;
+    contracts::assert_ciam_consent_grant_owner_conflict(&file).await;
 }
 
 #[tokio::test]
 async fn ciam_progressive_profile_contract_holds_in_both_backends() {
     let sql = support::sql_repo().await;
-    support::assert_ciam_progressive_profile_owner_conflict(&sql).await;
-    support::assert_ciam_progressive_profile_migration_marker_is_preserved(&sql).await;
+    contracts::assert_ciam_progressive_profile_owner_conflict(&sql).await;
+    contracts::assert_ciam_progressive_profile_migration_marker_is_preserved(&sql).await;
     let file = support::file_repo("ownership-contract-ciam-progressive-profile").await;
-    support::assert_ciam_progressive_profile_owner_conflict(&file).await;
-    support::assert_ciam_progressive_profile_migration_marker_is_preserved(&file).await;
+    contracts::assert_ciam_progressive_profile_owner_conflict(&file).await;
+    contracts::assert_ciam_progressive_profile_migration_marker_is_preserved(&file).await;
 }
 
 #[tokio::test]
 async fn ciam_consent_grant_revoke_idempotent_holds_in_both_backends() {
     let sql = support::sql_repo().await;
-    support::assert_ciam_consent_grant_revoke_idempotent(&sql).await;
+    contracts::assert_ciam_consent_grant_revoke_idempotent(&sql).await;
     let file = support::file_repo("ownership-contract-ciam-consent-revoke").await;
-    support::assert_ciam_consent_grant_revoke_idempotent(&file).await;
+    contracts::assert_ciam_consent_grant_revoke_idempotent(&file).await;
 }
 
 #[tokio::test]
 async fn client_id_uniqueness_holds_in_both_backends() {
     let sql = support::sql_repo().await;
-    support::assert_client_id_uniqueness(&sql).await;
+    contracts::assert_client_id_uniqueness(&sql).await;
     let file = support::file_repo("ownership-contract-client-id-uniqueness").await;
-    support::assert_client_id_uniqueness(&file).await;
+    contracts::assert_client_id_uniqueness(&file).await;
 }
 
 #[tokio::test]
 async fn client_id_ambiguity_holds_in_both_backends() {
     let sql = support::sql_repo().await;
-    support::assert_client_id_ambiguity(&sql).await;
+    contracts::assert_client_id_ambiguity(&sql).await;
     let file = support::file_repo("ownership-contract-client-id-ambiguity").await;
-    support::assert_client_id_ambiguity(&file).await;
+    contracts::assert_client_id_ambiguity(&file).await;
 }
 
 #[tokio::test]
@@ -174,9 +174,9 @@ async fn file_store_rejects_duplicate_ciam_profile_ids_across_owners_on_open() {
 #[tokio::test]
 async fn totp_user_uniqueness_holds_in_both_backends() {
     let sql = support::sql_repo().await;
-    support::assert_totp_user_uniqueness(&sql).await;
+    contracts::assert_totp_user_uniqueness(&sql).await;
     let file = support::file_repo("ownership-contract-totp-user-uniqueness").await;
-    support::assert_totp_user_uniqueness(&file).await;
+    contracts::assert_totp_user_uniqueness(&file).await;
 }
 
 #[tokio::test]
@@ -235,89 +235,89 @@ async fn file_totp_lookup_rejects_legacy_ambiguity_without_changes() {
 #[tokio::test]
 async fn workload_identity_delete_scope_holds_in_both_backends() {
     let sql = support::sql_repo().await;
-    support::assert_workload_identity_delete_scope(&sql).await;
+    contracts::assert_workload_identity_delete_scope(&sql).await;
     let file = support::file_repo("ownership-contract-workload-identity-delete").await;
-    support::assert_workload_identity_delete_scope(&file).await;
+    contracts::assert_workload_identity_delete_scope(&file).await;
 }
 
 #[tokio::test]
 async fn user_identity_ownership_holds_in_both_backends() {
     let sql = support::sql_repo().await;
-    support::assert_user_identity_ownership(&sql).await;
+    contracts::assert_user_identity_ownership(&sql).await;
     let file = support::file_repo("ownership-contract-user-identity").await;
-    support::assert_user_identity_ownership(&file).await;
+    contracts::assert_user_identity_ownership(&file).await;
 }
 
 #[tokio::test]
 async fn device_identity_ownership_holds_in_both_backends() {
     let sql = support::sql_repo().await;
-    support::assert_device_identity_ownership(&sql).await;
+    contracts::assert_device_identity_ownership(&sql).await;
     let file = support::file_repo("ownership-contract-device-identity").await;
-    support::assert_device_identity_ownership(&file).await;
+    contracts::assert_device_identity_ownership(&file).await;
 }
 
 #[tokio::test]
 async fn device_heartbeat_ownership_holds_in_both_backends() {
     let sql = support::sql_repo().await;
-    support::assert_device_heartbeat_ownership(&sql).await;
+    contracts::assert_device_heartbeat_ownership(&sql).await;
     let file = support::file_repo("ownership-contract-device-heartbeat").await;
-    support::assert_device_heartbeat_ownership(&file).await;
+    contracts::assert_device_heartbeat_ownership(&file).await;
 }
 
 #[tokio::test]
 async fn fedcm_identity_ownership_holds_in_both_backends() {
     let sql = support::sql_repo().await;
-    support::assert_fedcm_identity_ownership(&sql).await;
+    contracts::assert_fedcm_identity_ownership(&sql).await;
     let file = support::file_repo("ownership-contract-fedcm-identity").await;
-    support::assert_fedcm_identity_ownership(&file).await;
+    contracts::assert_fedcm_identity_ownership(&file).await;
 }
 
 #[tokio::test]
 async fn service_account_identity_ownership_holds_in_both_backends() {
     let sql = support::sql_repo().await;
-    support::assert_service_account_identity_ownership(&sql).await;
+    contracts::assert_service_account_identity_ownership(&sql).await;
     let file = support::file_repo("ownership-contract-service-account").await;
-    support::assert_service_account_identity_ownership(&file).await;
+    contracts::assert_service_account_identity_ownership(&file).await;
 }
 
 #[tokio::test]
 async fn service_account_realm_delete_holds_in_both_backends() {
     let sql = support::sql_repo().await;
-    support::assert_service_account_realm_delete(&sql).await;
+    contracts::assert_service_account_realm_delete(&sql).await;
     let file = support::file_repo("ownership-contract-service-account-delete").await;
-    support::assert_service_account_realm_delete(&file).await;
+    contracts::assert_service_account_realm_delete(&file).await;
 }
 
 #[tokio::test]
 async fn webauthn_credential_ownership_and_counter_acceptance_hold_in_both_backends() {
     let sql = support::sql_repo().await;
-    support::assert_webauthn_credential_ownership_and_counter_acceptance(&sql).await;
+    contracts::assert_webauthn_credential_ownership_and_counter_acceptance(&sql).await;
     let file = support::file_repo("ownership-contract-webauthn-credential").await;
-    support::assert_webauthn_credential_ownership_and_counter_acceptance(&file).await;
+    contracts::assert_webauthn_credential_ownership_and_counter_acceptance(&file).await;
 }
 
 #[tokio::test]
 async fn audit_event_identity_ownership_holds_in_both_backends() {
     let sql = support::sql_repo().await;
-    support::assert_audit_event_identity_ownership(&sql).await;
+    contracts::assert_audit_event_identity_ownership(&sql).await;
     let file = support::file_repo("ownership-contract-audit-event").await;
-    support::assert_audit_event_identity_ownership(&file).await;
+    contracts::assert_audit_event_identity_ownership(&file).await;
 }
 
 #[tokio::test]
 async fn admin_approval_identity_ownership_holds_in_both_backends() {
     let sql = support::sql_repo().await;
-    support::assert_admin_approval_identity_ownership(&sql).await;
+    contracts::assert_admin_approval_identity_ownership(&sql).await;
     let file = support::file_repo("ownership-contract-admin-approval").await;
-    support::assert_admin_approval_identity_ownership(&file).await;
+    contracts::assert_admin_approval_identity_ownership(&file).await;
 }
 
 #[tokio::test]
 async fn admin_upsert_preserves_identity_in_both_backends() {
     let sql = support::sql_repo().await;
-    support::assert_admin_upsert_preserves_identity(&sql).await;
+    contracts::assert_admin_upsert_preserves_identity(&sql).await;
     let file = support::file_repo("ownership-contract-admin-upsert").await;
-    support::assert_admin_upsert_preserves_identity(&file).await;
+    contracts::assert_admin_upsert_preserves_identity(&file).await;
 }
 
 #[tokio::test]
@@ -399,33 +399,33 @@ async fn admin_legacy_file_ambiguity_fails_closed_without_changes() {
 #[tokio::test]
 async fn admin_elevation_identity_ownership_holds_in_both_backends() {
     let sql = support::sql_repo().await;
-    support::assert_admin_elevation_identity_ownership(&sql).await;
+    contracts::assert_admin_elevation_identity_ownership(&sql).await;
     let file = support::file_repo("ownership-contract-admin-elevation").await;
-    support::assert_admin_elevation_identity_ownership(&file).await;
+    contracts::assert_admin_elevation_identity_ownership(&file).await;
 }
 
 #[tokio::test]
 async fn ciam_verification_challenge_identity_ownership_holds_in_both_backends() {
     let sql = support::sql_repo().await;
-    support::assert_ciam_verification_challenge_identity_ownership(&sql).await;
+    contracts::assert_ciam_verification_challenge_identity_ownership(&sql).await;
     let file = support::file_repo("ownership-contract-ciam-verification").await;
-    support::assert_ciam_verification_challenge_identity_ownership(&file).await;
+    contracts::assert_ciam_verification_challenge_identity_ownership(&file).await;
 }
 
 #[tokio::test]
 async fn password_reset_token_identity_ownership_holds_in_both_backends() {
     let sql = support::sql_repo().await;
-    support::assert_password_reset_token_identity_ownership(&sql).await;
+    contracts::assert_password_reset_token_identity_ownership(&sql).await;
     let file = support::file_repo("ownership-contract-password-reset").await;
-    support::assert_password_reset_token_identity_ownership(&file).await;
+    contracts::assert_password_reset_token_identity_ownership(&file).await;
 }
 
 #[tokio::test]
 async fn ciam_identity_link_concurrent_subject_holds_in_both_backends() {
     let file = support::file_repo("ownership-contract-ciam-link-race").await;
-    support::assert_ciam_identity_link_concurrent_subject(&file).await;
+    contracts::assert_ciam_identity_link_concurrent_subject(&file).await;
     let sql = support::sql_repo().await;
-    support::assert_ciam_identity_link_concurrent_subject(&sql).await;
+    contracts::assert_ciam_identity_link_concurrent_subject(&sql).await;
     sql.close().await;
 }
 
@@ -482,15 +482,15 @@ async fn webauthn_duplicate_record_id_counter_update_fails_without_changes() {
 #[tokio::test]
 async fn audit_chain_integrity_holds_in_both_backends() {
     let sql = support::sql_repo().await;
-    support::assert_audit_chain_integrity(&sql).await;
+    contracts::assert_audit_chain_integrity(&sql).await;
     let file = support::file_repo("ownership-contract-audit-chain").await;
-    support::assert_audit_chain_integrity(&file).await;
+    contracts::assert_audit_chain_integrity(&file).await;
 }
 
 #[tokio::test]
 async fn backend_list_ordering_holds_in_both_backends() {
     let sql = support::sql_repo().await;
-    support::assert_backend_list_ordering(&sql).await;
+    contracts::assert_backend_list_ordering(&sql).await;
     let file = support::file_repo("ownership-contract-list-ordering").await;
-    support::assert_backend_list_ordering(&file).await;
+    contracts::assert_backend_list_ordering(&file).await;
 }

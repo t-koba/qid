@@ -3,25 +3,25 @@ use super::*;
 #[tokio::test]
 async fn client_delete_realm_scope_holds_in_both_backends() {
     let sql = support::sql_repo().await;
-    support::assert_client_delete_realm_scope(&sql).await;
+    contracts::assert_client_delete_realm_scope(&sql).await;
     let file = support::file_repo("ownership-contract-client-delete").await;
-    support::assert_client_delete_realm_scope(&file).await;
+    contracts::assert_client_delete_realm_scope(&file).await;
 }
 
 #[tokio::test]
 async fn client_update_missing_id_fails_in_both_backends() {
     let sql = support::sql_repo().await;
-    support::assert_client_missing_update_fails(&sql).await;
+    contracts::assert_client_missing_update_fails(&sql).await;
     let file = support::file_repo("ownership-contract-client-update-missing").await;
-    support::assert_client_missing_update_fails(&file).await;
+    contracts::assert_client_missing_update_fails(&file).await;
 }
 
 #[tokio::test]
 async fn client_update_missing_id_preserves_unique_identity_in_both_backends() {
     let sql = support::sql_repo().await;
-    support::assert_client_missing_update_preserves_unique_identity(&sql).await;
+    contracts::assert_client_missing_update_preserves_unique_identity(&sql).await;
     let file = support::file_repo("ownership-contract-client-update-duplicate").await;
-    support::assert_client_missing_update_preserves_unique_identity(&file).await;
+    contracts::assert_client_missing_update_preserves_unique_identity(&file).await;
 }
 
 #[tokio::test]
@@ -81,23 +81,23 @@ async fn concurrent_file_client_updates_preserve_identical_retry_semantics() {
 #[tokio::test]
 async fn client_update_identity_holds_in_both_backends() {
     let sql = support::sql_repo().await;
-    support::assert_client_update_identity(&sql).await;
+    contracts::assert_client_update_identity(&sql).await;
     let file = support::file_repo("ownership-contract-client-update").await;
-    support::assert_client_update_identity(&file).await;
+    contracts::assert_client_update_identity(&file).await;
 }
 
 #[tokio::test]
 async fn client_lookup_across_realms_holds_in_both_backends() {
     let sql = support::sql_repo().await;
-    support::assert_client_lookup_across_realms(&sql).await;
+    contracts::assert_client_lookup_across_realms(&sql).await;
     let file = support::file_repo("ownership-contract-client-lookup").await;
-    support::assert_client_lookup_across_realms(&file).await;
+    contracts::assert_client_lookup_across_realms(&file).await;
 }
 
 #[tokio::test]
 async fn client_require_par_round_trip_holds_in_both_backends() {
     let sql = support::sql_repo().await;
-    support::assert_client_require_par_round_trip(&sql).await;
+    contracts::assert_client_require_par_round_trip(&sql).await;
     let file = support::file_repo("ownership-contract-client-par").await;
-    support::assert_client_require_par_round_trip(&file).await;
+    contracts::assert_client_require_par_round_trip(&file).await;
 }

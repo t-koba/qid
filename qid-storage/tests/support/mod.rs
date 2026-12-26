@@ -7,17 +7,9 @@ use std::path::{Path, PathBuf};
 use qid_storage::{FileRepository, SqlRepository};
 
 pub mod attestation;
-pub mod contracts;
 
 #[path = "sqlite_schema.rs"]
 mod sqlite_schema;
-// Re-export the contracts so existing `support::assert_*` paths keep working.
-// Test targets only use a subset, so unused re-exports are expected here.
-#[allow(unused_imports)]
-pub use contracts::{
-    admin_audit::*, ciam::*, clients::*, credentials::*, governance::*, grants::*, identity::*,
-    list_ordering::*, tenancy::*,
-};
 #[allow(unused_imports)]
 pub use qid_core::test_helpers::sample_cross_realm_client;
 pub use sqlite_schema::{copy_schema_template, remove_sqlite_database_files};

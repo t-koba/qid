@@ -12,3 +12,8 @@ pub mod grants;
 pub mod identity;
 pub mod list_ordering;
 pub mod tenancy;
+
+pub use self::{
+    admin_audit::*, ciam::*, clients::*, credentials::*, governance::*, grants::*, identity::*,
+    list_ordering::*, tenancy::*,
+};

@@ -5,35 +5,39 @@ use super::*;
 #[async_trait]
 impl CredentialRepository for FileRepository {
     async fn get_webauthn_credentials(&self, user_id: &str) -> QidResult<Vec<WebAuthnCredential>> {
-        let store = self.store.read().await;
-        let credentials = &store.webauthn_credentials;
-        let mut ids = std::collections::HashSet::new();
-        for credential in credentials.values().flatten() {
-            reject_duplicate_id(!ids.insert(&credential.credential_id), || {
-                "ambiguous WebAuthn credential ID; repair externally".into()
-            })?;
-        }
-        let mut stored = credentials.get(user_id).cloned().unwrap_or_default();
+        let mut stored = self
+            .map_get(|store| store.webauthn_credentials.get(user_id))
+            .await
+            .unwrap_or_default();
         stored.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
         Ok(stored)
     }
 
     async fn store_webauthn_credential(&self, cred: &WebAuthnCredential) -> QidResult<()> {
-        let mut store = self.store.write().await;
-        let credentials = &mut store.webauthn_credentials;
-        reject_duplicate_id(
-            credentials
-                .values()
-                .flatten()
-                .any(|c| c.id == cred.id || c.credential_id == cred.credential_id),
-            || crate::domain::conflict::webauthn_credential_conflict(&cred.id),
-        )?;
-        credentials
-            .entry(cred.user_id.clone())
-            .or_default()
-            .push(cred.clone());
-        drop(store);
-        self.save().await
+        let cred = cred.clone();
+        self.commit_change(move |store| {
+            let rows = &mut store.webauthn_credentials;
+            reject_duplicate_id(
+                rows.values()
+                    .flatten()
+                    .any(|c| c.id == cred.id || c.credential_id == cred.credential_id),
+                || crate::domain::conflict::webauthn_credential_conflict(&cred.id),
+            )?;
+            let user = cred.user_id.clone();
+            let fresh = !rows.contains_key(&user);
+            rows.entry(user.clone()).or_default().push(cred);
+            Ok((
+                (),
+                Some(move |store: &mut Store, ()| {
+                    if fresh {
+                        store.webauthn_credentials.remove(&user);
+                    } else if let Some(rows) = store.webauthn_credentials.get_mut(&user) {
+                        rows.pop();
+                    }
+                }),
+            ))
+        })
+        .await
     }
 
     async fn accept_webauthn_credential_counter(
@@ -43,88 +47,122 @@ impl CredentialRepository for FileRepository {
         credential_id: &[u8],
         counter: u64,
     ) -> QidResult<bool> {
-        let mut store = self.store.write().await;
-        let mut matches = store
-            .webauthn_credentials
-            .get_mut(user_id)
-            .into_iter()
-            .flatten()
-            .filter(|cred| cred.id == id);
-        let Some(cred) = matches.next() else {
-            return Ok(false);
-        };
-        reject_duplicate_id(matches.next().is_some(), || {
-            format!("ambiguous WebAuthn credential record ID {id}")
-        })?;
-        if cred.credential_id != credential_id {
-            return Ok(false);
-        }
-        if counter == 0 && cred.counter == 0 {
-            return Ok(true);
-        }
-        if counter <= cred.counter {
-            return Ok(false);
-        }
-        cred.counter = counter;
-        drop(store);
-        self.save().await?;
-        Ok(true)
+        let (user, id, raw) = (user_id.to_owned(), id.to_owned(), credential_id.to_owned());
+        self.commit_change(move |store| {
+            let Some(cred) = store
+                .webauthn_credentials
+                .get_mut(&user)
+                .into_iter()
+                .flatten()
+                .find(|c| c.id == id && c.credential_id == raw)
+            else {
+                return Ok((false, None));
+            };
+            if counter <= cred.counter {
+                return Ok((cred.counter == 0, None));
+            }
+            let previous = std::mem::replace(&mut cred.counter, counter);
+            Ok((
+                true,
+                Some(move |store: &mut Store, _| {
+                    if let Some(cred) = store
+                        .webauthn_credentials
+                        .get_mut(&user)
+                        .into_iter()
+                        .flatten()
+                        .find(|c| c.id == id)
+                    {
+                        cred.counter = previous;
+                    }
+                }),
+            ))
+        })
+        .await
     }
 
     async fn delete_webauthn_credential(&self, user_id: &str, id: &str) -> QidResult<()> {
-        let mut store = self.store.write().await;
-        if let Some(creds) = store.webauthn_credentials.get_mut(user_id) {
-            creds.retain(|c| c.id != id);
-        }
-        drop(store);
-        self.save().await
+        let (user, id) = (user_id.to_owned(), id.to_owned());
+        self.commit_change(move |store| {
+            let Some(rows) = store.webauthn_credentials.get_mut(&user) else {
+                return Ok(((), None));
+            };
+            let Some(index) = rows.iter().position(|c| c.id == id) else {
+                return Ok(((), None));
+            };
+            let removed = rows.remove(index);
+            if rows.is_empty() {
+                store.webauthn_credentials.remove(&user);
+            }
+            Ok((
+                (),
+                Some(move |store: &mut Store, ()| {
+                    store
+                        .webauthn_credentials
+                        .entry(user)
+                        .or_default()
+                        .insert(index, removed);
+                }),
+            ))
+        })
+        .await
     }
 
     async fn store_totp_credential(&self, cred: &TotpCredential) -> QidResult<()> {
-        let mut store = self.store.write().await;
-        let incumbent = store.totp_credentials.get(&cred.id).or_else(|| {
-            store
-                .totp_credentials
-                .values()
-                .find(|stored| stored.user_id == cred.user_id)
-        });
-        crate::ownership::ensure_same_binding(
-            incumbent.map(|stored| (stored.id.as_str(), stored.user_id.as_str())),
-            (cred.id.as_str(), cred.user_id.as_str()),
-            || "TOTP credential ID or user already exists".into(),
-        )?;
-        store
-            .totp_credentials
-            .entry(cred.id.clone())
-            .and_modify(|stored| stored.replace_preserving_last_used_step(cred))
-            .or_insert_with(|| cred.clone());
-        drop(store);
-        self.save().await
+        let mut cred = cred.clone();
+        self.put_record(
+            |s| &mut s.totp_credentials,
+            move |store| {
+                let incumbent = store.totp_credentials.get(&cred.id).or_else(|| {
+                    store
+                        .totp_credentials
+                        .values()
+                        .find(|stored| stored.user_id == cred.user_id)
+                });
+                crate::ownership::ensure_same_binding(
+                    incumbent.map(|stored| (stored.id.as_str(), stored.user_id.as_str())),
+                    (cred.id.as_str(), cred.user_id.as_str()),
+                    || "TOTP credential ID or user already exists".into(),
+                )?;
+                if let Some(old) = incumbent {
+                    cred.last_used_step = old.last_used_step.max(cred.last_used_step);
+                }
+                Ok(Some((cred.id.clone(), cred)))
+            },
+        )
+        .await
     }
 
     async fn get_totp_credential(&self, user_id: &str) -> QidResult<Option<TotpCredential>> {
-        super::unique_match(
-            self.store
-                .read()
-                .await
-                .totp_credentials
-                .values()
-                .filter(|c| c.user_id == user_id)
-                .cloned(),
-            "ambiguous TOTP credential; repair externally",
-        )
+        Ok(self
+            .map_get(|store| {
+                store
+                    .totp_credentials
+                    .values()
+                    .find(|c| c.user_id == user_id)
+            })
+            .await)
     }
 
     async fn consume_totp_step(&self, cred: &TotpCredential, step: u64) -> QidResult<bool> {
-        let mut store = self.store.write().await;
-        let Some(stored) = store.totp_credentials.get_mut(&cred.id) else {
-            return Ok(false);
-        };
-        if stored.user_id != cred.user_id || stored.last_used_step >= Some(step) {
-            return Ok(false);
-        }
-        stored.last_used_step = Some(step);
-        drop(store);
-        self.save().await.map(|_| true)
+        let (id, user) = (cred.id.clone(), cred.user_id.clone());
+        self.commit_change(move |store| {
+            let Some(stored) = store
+                .totp_credentials
+                .get_mut(&id)
+                .filter(|c| c.user_id == user && c.last_used_step < Some(step))
+            else {
+                return Ok((false, None));
+            };
+            let previous = stored.last_used_step.replace(step);
+            Ok((
+                true,
+                Some(move |store: &mut Store, _| {
+                    if let Some(row) = store.totp_credentials.get_mut(&id) {
+                        row.last_used_step = previous;
+                    }
+                }),
+            ))
+        })
+        .await
     }
 }

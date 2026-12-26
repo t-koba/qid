@@ -194,7 +194,7 @@ async fn totp_user_uniqueness_holds_in_both_backends() {
 }
 
 #[tokio::test]
-async fn file_totp_lookup_rejects_legacy_ambiguity_without_changes() {
+async fn file_rejects_duplicate_totp_owners_on_open() {
     use qid_core::{error::QidError, models::TotpCredential};
     use qid_storage::{CredentialRepository, FileRepository};
 
@@ -205,8 +205,8 @@ async fn file_totp_lookup_rejects_legacy_ambiguity_without_changes() {
         .expect("create file repository");
     repo.migrate().await.expect("migrate file repository");
     let incumbent = TotpCredential {
-        id: "totp-legacy-incumbent".to_string(),
-        user_id: "totp-legacy-user".to_string(),
+        id: "totp-incumbent".to_string(),
+        user_id: "totp-user".to_string(),
         secret: "JBSWY3DPEHPK3PXP".to_string(),
         algorithm: "SHA1".to_string(),
         digits: 6,
@@ -218,6 +218,11 @@ async fn file_totp_lookup_rejects_legacy_ambiguity_without_changes() {
     repo.store_totp_credential(&incumbent)
         .await
         .expect("create incumbent TOTP credential");
+    let blocked = path.with_added_extension("stage").join("current.tmp");
+    std::fs::create_dir(&blocked).unwrap();
+    assert!(repo.consume_totp_step(&incumbent, 7).await.is_err());
+    std::fs::remove_dir(blocked).unwrap();
+    assert!(repo.consume_totp_step(&incumbent, 7).await.unwrap());
     drop(repo);
 
     let duplicate = TotpCredential {
@@ -230,19 +235,16 @@ async fn file_totp_lookup_rejects_legacy_ambiguity_without_changes() {
     fixture["store"]["totp_credentials"][&duplicate.id] =
         serde_json::to_value(&duplicate).expect("serialize duplicate TOTP credential");
     let before = serde_json::to_vec(&fixture).expect("serialize ambiguous TOTP fixture");
-    std::fs::write(&path, &before).expect("write ambiguous legacy fixture");
+    std::fs::write(&path, &before).expect("write ambiguous fixture");
 
-    let repo = FileRepository::new(path.to_str().expect("test path is not UTF-8"))
-        .await
-        .expect("reopen ambiguous file repository");
     assert!(matches!(
-        repo.get_totp_credential(&incumbent.user_id).await,
-        Err(QidError::Conflict { .. })
+        FileRepository::new(path.to_str().unwrap()).await,
+        Err(QidError::Config { .. })
     ));
     assert_eq!(
         std::fs::read(&path).expect("read TOTP fixture after ambiguity check"),
         before,
-        "ambiguous lookup must not rewrite persisted credentials"
+        "failed open must not rewrite persisted credentials"
     );
 }
 
@@ -444,13 +446,12 @@ async fn ciam_identity_link_concurrent_subject_holds_in_both_backends() {
 }
 
 #[tokio::test]
-async fn webauthn_duplicate_record_id_counter_update_fails_without_changes() {
+async fn file_rejects_ambiguous_webauthn_bindings_on_open() {
     use qid_core::{error::QidError, models::WebAuthnCredential};
     use qid_storage::{CredentialRepository, FileRepository};
 
-    let dir = std::env::temp_dir().join(format!("qid-webauthn-record-id-{}", ulid::Ulid::new()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("store.json");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.json");
     let repo = FileRepository::new(path.to_str().unwrap()).await.unwrap();
     let first = WebAuthnCredential {
         id: "shared-record".into(),
@@ -462,35 +463,46 @@ async fn webauthn_duplicate_record_id_counter_update_fails_without_changes() {
         device_name: Some("first key".into()),
         created_at: 1,
     };
+    repo.migrate().await.unwrap();
+    let blocked = path.with_added_extension("stage").join("current.tmp");
+    std::fs::create_dir(&blocked).unwrap();
+    assert!(repo.store_webauthn_credential(&first).await.is_err());
+    assert!(
+        repo.get_webauthn_credentials("alice")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    std::fs::remove_dir(blocked).unwrap();
     repo.store_webauthn_credential(&first).await.unwrap();
     drop(repo);
-
-    let second = WebAuthnCredential {
-        credential_id: vec![4],
-        public_key: vec![5],
-        counter: 9,
-        device_name: Some("second key".into()),
-        created_at: 2,
-        ..first.clone()
-    };
     let mut fixture: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    fixture["store"]["webauthn_credentials"]["alice"] = serde_json::json!([first, second]);
-    let before = serde_json::to_vec_pretty(&fixture).unwrap();
-    std::fs::write(&path, &before).unwrap();
-
-    let repo = FileRepository::new(path.to_str().unwrap()).await.unwrap();
-    assert!(matches!(
-        repo.accept_webauthn_credential_counter("alice", "shared-record", &[1], 11)
-            .await,
-        Err(QidError::Conflict { .. })
-    ));
-    let stored = repo.get_webauthn_credentials("alice").await.unwrap();
-    assert_eq!(stored.iter().map(|c| c.counter).collect::<Vec<_>>(), [7, 9]);
-    assert_eq!(std::fs::read(&path).unwrap(), before);
-    drop(repo);
-    assert_eq!(std::fs::read(&path).unwrap(), before);
-    std::fs::remove_dir_all(dir).unwrap();
+    for second in [
+        WebAuthnCredential {
+            credential_id: vec![4],
+            ..first.clone()
+        },
+        WebAuthnCredential {
+            id: "other".into(),
+            ..first.clone()
+        },
+        WebAuthnCredential {
+            id: "other".into(),
+            credential_id: vec![4],
+            user_id: "bob".into(),
+            ..first.clone()
+        },
+    ] {
+        fixture["store"]["webauthn_credentials"]["alice"] = serde_json::json!([first, second]);
+        let before = serde_json::to_vec(&fixture).unwrap();
+        std::fs::write(&path, &before).unwrap();
+        assert!(matches!(
+            FileRepository::new(path.to_str().unwrap()).await,
+            Err(QidError::Config { .. })
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
 }
 
 #[tokio::test]

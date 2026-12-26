@@ -6,6 +6,7 @@ use super::*;
 pub(in crate::file) fn index_loaded_store(store: &mut Store) -> QidResult<()> {
     store.dcr_rebuild_index();
     store.index_selectors()?;
+    validate_authenticators(store)?;
     for (uri, req) in &store.par_requests {
         if uri != &req.request_uri || crate::domain::validate_par(req).is_err() {
             return Err(QidError::Config {
@@ -215,6 +216,30 @@ fn validate_key(actual: &str, expected: impl AsRef<str>) -> QidResult<()> {
                 "file store contains unnormalized keys; only the current store format is supported"
                     .into(),
         });
+    }
+    Ok(())
+}
+
+// Enrollment preserves these invariants. Login need not scan unrelated users' keys.
+fn validate_authenticators(store: &Store) -> QidResult<()> {
+    let mut ids = HashSet::new();
+    let mut raw = HashSet::new();
+    for (user, rows) in &store.webauthn_credentials {
+        for cred in rows {
+            if user != &cred.user_id || !ids.insert(&cred.id) || !raw.insert(&cred.credential_id) {
+                return Err(QidError::Config {
+                    message: "invalid or duplicate WebAuthn credential binding".into(),
+                });
+            }
+        }
+    }
+    let mut users = HashSet::new();
+    for (id, cred) in &store.totp_credentials {
+        if id != &cred.id || !users.insert(&cred.user_id) {
+            return Err(QidError::Config {
+                message: "invalid or duplicate TOTP credential binding".into(),
+            });
+        }
     }
     Ok(())
 }

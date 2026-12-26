@@ -298,10 +298,11 @@ fails transactionally without changing any credential row or migration ledger.
 Inspect with `SELECT credential_id, COUNT(*) FROM credentials_webauthn GROUP BY
 credential_id HAVING COUNT(*) > 1;`, then inspect the matching records and users.
 An operator must explicitly repair the bindings externally and retry migration;
-qid never selects an owner or rewrites/deletes ambiguous legacy records. File
-`get_webauthn_credentials` checks all users' raw IDs under the shared read lock;
-if any duplicate exists, every such read returns `Conflict` without exposing
-credentials or changing the file. Repair remains an explicit external operation.
+qid never selects an owner or rewrites ambiguous records. File rejects
+miskeyed credentials, duplicate WebAuthn record or raw IDs and multiple TOTP
+credentials for one user on open. WebAuthn reads then inspect only the requested
+user's keys. Immediate File writes isolate enrollment, removal and replay-counter
+changes until persistence succeeds and restore the previous state on failure.
 
 | write | owner key | identity key | mutable fields | same-owner collision | enforcement (file) |
 |---|---|---|---|---|---|

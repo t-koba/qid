@@ -5,6 +5,7 @@ use super::*;
 #[async_trait]
 impl SessionRepository for SqlRepository {
     async fn create_session(&self, session: &Session) -> QidResult<()> {
+        crate::domain::validate_session_times(session)?;
         let cnf_json = session
             .cnf
             .as_ref()
@@ -39,7 +40,7 @@ impl SessionRepository for SqlRepository {
             .fetch_optional(&self.pool)
             .await
             .map_err(storage_to_qid_error)?;
-        Ok(row.map(Into::into))
+        row.map(Session::try_from).transpose()
     }
 
     async fn update_session_idle_expiry(
@@ -48,12 +49,12 @@ impl SessionRepository for SqlRepository {
         idle_expires_at: u64,
         realm_scope: Option<&str>,
     ) -> QidResult<bool> {
+        crate::domain::validate_session_time(idle_expires_at)?;
         let rows = sqlx::query(
-            "UPDATE sessions SET idle_expires_at = $1 WHERE id = $2 AND ($3 IS NULL OR realm_id = $4)",
+            "UPDATE sessions SET idle_expires_at = $1 WHERE id = $2 AND (CAST($3 AS TEXT) IS NULL OR realm_id = $3)",
         )
         .bind(idle_expires_at as i64)
         .bind(id)
-        .bind(realm_scope)
         .bind(realm_scope)
         .execute(&self.pool)
         .await
@@ -64,10 +65,9 @@ impl SessionRepository for SqlRepository {
 
     async fn revoke_session(&self, id: &str, realm_scope: Option<&str>) -> QidResult<bool> {
         let revoked: Option<(String, String)> = sqlx::query_as(
-            "UPDATE sessions SET revoked = 1 WHERE id = $1 AND revoked = 0 AND ($2 IS NULL OR realm_id = $3) RETURNING realm_id, user_id",
+            "UPDATE sessions SET revoked = 1 WHERE id = $1 AND revoked = 0 AND (CAST($2 AS TEXT) IS NULL OR realm_id = $2) RETURNING realm_id, user_id",
         )
         .bind(id)
-        .bind(realm_scope)
         .bind(realm_scope)
         .fetch_optional(&self.pool)
         .await
@@ -100,6 +100,6 @@ impl SessionRepository for SqlRepository {
                 .await
                 .map_err(storage_to_qid_error)?
         };
-        Ok(rows.into_iter().map(Into::into).collect())
+        rows.into_iter().map(Session::try_from).collect()
     }
 }

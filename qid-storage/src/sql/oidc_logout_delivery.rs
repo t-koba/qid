@@ -81,23 +81,20 @@ impl OidcLogoutDeliveryRepository for SqlRepository {
 
         // Lock the session before inspecting families. Token-family creation
         // takes this same lock, so the snapshot is stable through commit.
-        let session: Option<SessionRow> = match self.database_kind {
-            SqlDatabaseKind::Postgres => sqlx::query_as(
-                "SELECT id, realm_id, user_id, auth_time, acr, amr, idle_expires_at, absolute_expires_at, revoked, created_at, cnf FROM sessions WHERE id = $1 AND realm_id = $2 AND revoked = 0 FOR UPDATE",
-            )
+        let lock = match self.database_kind {
+            SqlDatabaseKind::Postgres => {
+                "SELECT id FROM sessions WHERE id = $1 AND realm_id = $2 AND revoked = 0 FOR UPDATE"
+            }
+            SqlDatabaseKind::Sqlite => {
+                "UPDATE sessions SET revoked = revoked WHERE id = $1 AND realm_id = $2 AND revoked = 0 RETURNING id"
+            }
+        };
+        let session: Option<String> = sqlx::query_scalar(lock)
             .bind(session_id)
             .bind(realm_id)
             .fetch_optional(&mut *transaction)
-            .await,
-            SqlDatabaseKind::Sqlite => sqlx::query_as(
-                "UPDATE sessions SET revoked = revoked WHERE id = $1 AND realm_id = $2 AND revoked = 0 RETURNING id, realm_id, user_id, auth_time, acr, amr, idle_expires_at, absolute_expires_at, revoked, created_at, cnf",
-            )
-            .bind(session_id)
-            .bind(realm_id)
-            .fetch_optional(&mut *transaction)
-            .await,
-        }
-        .map_err(storage_to_qid_error)?;
+            .await
+            .map_err(storage_to_qid_error)?;
         if session.is_none() {
             transaction.rollback().await.map_err(storage_to_qid_error)?;
             return Ok(OidcLogoutRevocationResult::SessionUnavailable);
@@ -161,7 +158,7 @@ impl OidcLogoutDeliveryRepository for SqlRepository {
             transaction.rollback().await.map_err(storage_to_qid_error)?;
             return Ok(OidcLogoutRevocationResult::SessionUnavailable);
         };
-        let session: Session = session.into();
+        let session = Session::try_from(session)?;
         let mut admit_deliveries = true;
         if !deliveries.is_empty() {
             let pending: i64 = sqlx::query_scalar(

@@ -120,21 +120,22 @@ pub(in crate::sql) struct SessionRow {
     cnf: StoredOptJson,
 }
 
-impl From<SessionRow> for Session {
-    fn from(row: SessionRow) -> Self {
-        Self {
+impl TryFrom<SessionRow> for Session {
+    type Error = QidError;
+    fn try_from(row: SessionRow) -> QidResult<Self> {
+        Ok(Self {
             id: row.id,
             realm_id: row.realm_id,
             user_id: row.user_id,
-            auth_time: row.auth_time as u64,
+            auth_time: super::stored_time(row.auth_time)?,
             acr: row.acr,
             amr: row.amr.0,
-            idle_expires_at: row.idle_expires_at as u64,
-            absolute_expires_at: row.absolute_expires_at as u64,
-            revoked: row.revoked != 0,
-            created_at: row.created_at as u64,
+            idle_expires_at: super::stored_time(row.idle_expires_at)?,
+            absolute_expires_at: super::stored_time(row.absolute_expires_at)?,
+            revoked: super::stored_flag(row.revoked)?,
+            created_at: super::stored_time(row.created_at)?,
             cnf: row.cnf.0,
-        }
+        })
     }
 }
 

@@ -5,6 +5,7 @@ use super::*;
 #[async_trait]
 impl SessionRepository for FileRepository {
     async fn create_session(&self, session: &Session) -> QidResult<()> {
+        crate::domain::validate_session_times(session)?;
         let mut store = self.store.write().await;
         if let Some(existing) = store.sessions.get(&session.id) {
             return Err(crate::domain::session_creation_conflict(&existing.id));
@@ -24,6 +25,7 @@ impl SessionRepository for FileRepository {
         idle_expires_at: u64,
         realm_scope: Option<&str>,
     ) -> QidResult<bool> {
+        crate::domain::validate_session_time(idle_expires_at)?;
         let mut store = self.store.write().await;
         let Some(session) = store
             .sessions

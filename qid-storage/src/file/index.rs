@@ -6,6 +6,13 @@ use super::*;
 pub(in crate::file) fn index_loaded_store(store: &mut Store) -> QidResult<()> {
     store.dcr_rebuild_index();
     store.index_selectors()?;
+    for (id, session) in &store.sessions {
+        if id != &session.id || crate::domain::validate_session_times(session).is_err() {
+            return Err(QidError::Config {
+                message: "invalid stored session binding or timestamps".into(),
+            });
+        }
+    }
     for (jti, token) in &store.access_tokens {
         if jti != &token.jti || crate::domain::validate_access_token_times(token).is_err() {
             return Err(QidError::Config {

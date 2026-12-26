@@ -41,7 +41,21 @@ async fn assert_session_scope(repo: &impl Repository) {
         created_at: 100,
         cnf: None,
     };
+    let invalid = Session {
+        absolute_expires_at: u64::MAX,
+        ..expected.clone()
+    };
+    assert!(matches!(
+        repo.create_session(&invalid).await,
+        Err(qid_core::QidError::BadRequest { .. })
+    ));
     repo.create_session(&expected).await.unwrap();
+    assert!(matches!(
+        repo.update_session_idle_expiry(&expected.id, u64::MAX, None)
+            .await,
+        Err(qid_core::QidError::BadRequest { .. })
+    ));
+    assert_row(repo, &expected).await;
     for scope in [Some("a"), Some("b"), None] {
         assert!(
             !repo
@@ -103,8 +117,18 @@ async fn assert_row(repo: &impl Repository, expected: &Session) {
 
 #[tokio::test]
 async fn scoped_session_writes_sql() {
-    let sql = support::sql_repo().await;
+    let (sql, url) = support::sql_repo_with_url().await;
     assert_session_scope(&sql).await;
+    let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
+    sqlx::query("UPDATE sessions SET idle_expires_at = -1 WHERE id = 'session-b'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        sql.get_session("session-b").await,
+        Err(qid_core::QidError::Internal { .. })
+    ));
+    pool.close().await;
     sql.close().await;
 }
 

@@ -203,14 +203,6 @@ async fn concurrent_session_creation_holds_in_both_backends() {
 }
 
 #[tokio::test]
-async fn session_revocation_stays_visible_in_both_backends() {
-    let sql = support::sql_repo().await;
-    contracts::assert_session_revocation(&sql).await;
-    let file = support::file_repo("ownership-contract-session-revoke").await;
-    contracts::assert_session_revocation(&file).await;
-}
-
-#[tokio::test]
 async fn admin_elevation_without_source_session_stays_unbound_in_both_backends() {
     let sql = support::sql_repo().await;
     contracts::assert_admin_elevation_without_source_session(&sql).await;

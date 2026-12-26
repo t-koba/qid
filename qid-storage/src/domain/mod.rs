@@ -87,6 +87,26 @@ pub(crate) fn validate_aauth_person_token_consent_audit(
     )
 }
 
+pub(crate) fn validate_session_time(value: u64) -> QidResult<()> {
+    if !timestamp_fits_signed(value) {
+        return Err(QidError::BadRequest {
+            message: "session timestamp out of range".into(),
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_session_times(session: &qid_core::models::Session) -> QidResult<()> {
+    [
+        session.auth_time,
+        session.created_at,
+        session.idle_expires_at,
+        session.absolute_expires_at,
+    ]
+    .into_iter()
+    .try_for_each(validate_session_time)
+}
+
 /// The one refusal for creating a session under an id that already exists.
 pub fn session_creation_conflict(id: &str) -> QidError {
     QidError::BadRequest {

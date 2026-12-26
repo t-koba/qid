@@ -43,6 +43,9 @@ async fn assert_scope(repo: &impl Repository) {
     changed.locked_until = None;
     changed.org = Some("old org".into());
     repo.update_user(&changed, Some("a")).await.unwrap();
+    // Stale profile edits cannot unlock the account.
+    changed.failed_login_attempts = original.failed_login_attempts;
+    changed.locked_until = original.locked_until;
     assert_eq!(
         serde_json::to_value(repo.get_user_by_id("shared").await.unwrap().unwrap()).unwrap(),
         serde_json::to_value(&changed).unwrap()

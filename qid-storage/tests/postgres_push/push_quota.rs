@@ -75,18 +75,23 @@ async fn postgres_push_quota_and_row_lock_invariants() {
         .await
         .unwrap();
     let verified = first.get_password_credential(&user).await.unwrap().unwrap();
+    let selected = first.get_user_by_id(&user).await.unwrap().unwrap();
+    let upgrade = || qid_storage::PasswordAttempt {
+        selected: selected.clone(),
+        credential: Some(verified.clone()),
+        now: now_seconds(),
+        outcome: qid_storage::PasswordOutcome::Verified {
+            rehash: Some("disposable-replacement-hash".into()),
+        },
+    };
     assert!(
         first
-            .rehash_password(&realm, &verified, "disposable-replacement-hash")
+            .finish_password_login(upgrade())
             .await
             .unwrap()
+            .is_some()
     );
-    assert!(
-        !first
-            .rehash_password(&realm, &verified, "stale")
-            .await
-            .unwrap()
-    );
+    assert!(first.finish_password_login(upgrade()).await.is_err());
     let stored_hash: String =
         sqlx::query_scalar("SELECT hash FROM credentials_password WHERE user_id = $1")
             .bind(&user)

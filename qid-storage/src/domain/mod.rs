@@ -12,6 +12,84 @@ use qid_core::{
     },
 };
 
+pub(crate) struct LoginUpdate {
+    pub user: User,
+    pub counters_changed: bool,
+    pub replacement: Option<qid_core::models::PasswordCredential>,
+    pub authenticated: bool,
+}
+
+impl crate::PasswordAttempt {
+    pub(crate) fn decide(
+        self,
+        current: Option<&User>,
+        credential: Option<&qid_core::models::PasswordCredential>,
+    ) -> QidResult<LoginUpdate> {
+        let stale = || QidError::Unauthorized {
+            message: "invalid credentials".into(),
+        };
+        let mut user = current
+            .filter(|u| {
+                u.id == self.selected.id
+                    && u.realm_id == self.selected.realm_id
+                    && u.email == self.selected.email
+                    && credential == self.credential.as_ref()
+            })
+            .ok_or_else(stale)?
+            .clone();
+        if user.locked_until.is_some_and(|until| until > self.now) {
+            return Err(QidError::TooManyRequests {
+                message: "account is temporarily locked".into(),
+            });
+        }
+        let before = (user.failed_login_attempts, user.locked_until);
+        // Expired locks begin a fresh run, including when the first check fails.
+        if user.locked_until.take().is_some() {
+            user.failed_login_attempts = 0;
+        }
+        let (authenticated, replacement) = match self.outcome {
+            crate::PasswordOutcome::Verified { rehash } => {
+                let verified = self
+                    .credential
+                    .filter(|c| c.user_id == user.id)
+                    .ok_or_else(stale)?;
+                user.failed_login_attempts = 0;
+                (
+                    true,
+                    rehash.map(|hash| qid_core::models::PasswordCredential {
+                        user_id: verified.user_id,
+                        hash,
+                        algorithm: qid_core::config::PASSWORD_HASH_ALGORITHM.into(),
+                    }),
+                )
+            }
+            crate::PasswordOutcome::Failed {
+                max_attempts,
+                lockout_seconds,
+            } => {
+                user.failed_login_attempts = user.failed_login_attempts.saturating_add(1);
+                if user.failed_login_attempts >= max_attempts {
+                    user.locked_until = Some(
+                        self.now
+                            .checked_add(lockout_seconds)
+                            .filter(|v| i64::try_from(*v).is_ok())
+                            .ok_or_else(|| QidError::Internal {
+                                message: "password lockout expiry is not representable".into(),
+                            })?,
+                    );
+                }
+                (false, None)
+            }
+        };
+        Ok(LoginUpdate {
+            counters_changed: before != (user.failed_login_attempts, user.locked_until),
+            user,
+            replacement,
+            authenticated,
+        })
+    }
+}
+
 /// Audit actions recorded for the CIAM and aauth transitions below.
 pub(crate) const CIAM_ATTESTATION_PUT: &str = "ciam.attestation.put";
 pub(crate) const CIAM_ATTESTATION_REVOKE: &str = "ciam.attestation.revoke";

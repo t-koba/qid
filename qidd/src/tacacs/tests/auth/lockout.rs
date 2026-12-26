@@ -8,10 +8,18 @@ async fn locked_account_fails_even_with_correct_password() {
         .await
         .unwrap()
         .expect("seeded user exists");
-    let mut locked = user.clone();
-    locked.failed_login_attempts = 1;
-    locked.locked_until = Some(qid_core::util::now_seconds() + 3600);
-    repo.update_user(&locked, Some("corp")).await.unwrap();
+    let credential = repo.get_password_credential(&user.id).await.unwrap();
+    repo.finish_password_login(qid_storage::PasswordAttempt {
+        selected: user,
+        credential,
+        now: qid_core::util::now_seconds(),
+        outcome: qid_storage::PasswordOutcome::Failed {
+            max_attempts: 1,
+            lockout_seconds: 3600,
+        },
+    })
+    .await
+    .unwrap();
     let (addr, _shutdown) = start_tacacs(repo).await;
     let mut stream = tokio::time::timeout(IO_TIMEOUT, TcpStream::connect(addr))
         .await

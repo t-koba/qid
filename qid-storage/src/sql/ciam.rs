@@ -232,7 +232,7 @@ impl CiamRepository for SqlRepository {
             .begin_write("BEGIN ISOLATION LEVEL READ COMMITTED")
             .await?;
         let owner = self
-            .lock_delivery_owner(&mut tx, &challenge.realm_id, &challenge.user_id)
+            .lock_user(&mut tx, &challenge.realm_id, &challenge.user_id)
             .await?;
         let (count, latest, duplicate): (i64, i64, i64) = sqlx::query_as(
             "SELECT COUNT(*), COALESCE(MAX(created_at_epoch_seconds), 0),
@@ -305,7 +305,7 @@ impl CiamRepository for SqlRepository {
         // Lock the current owner through commit, not merely the snapshot in the
         // EXISTS above. SQLite's first write already locks competing writers.
         let user = self
-            .lock_delivery_owner(&mut tx, realm_id.as_str(), &challenge.user_id)
+            .lock_user(&mut tx, realm_id.as_str(), &challenge.user_id)
             .await?;
         let Some(user) = user.filter(|u| {
             crate::domain::delivery_is_sms(purpose)
@@ -439,7 +439,7 @@ impl CiamRepository for SqlRepository {
             .begin_write("BEGIN ISOLATION LEVEL READ COMMITTED")
             .await?;
         let owner = self
-            .lock_delivery_owner(&mut tx, &token.realm_id, &token.user_id)
+            .lock_user(&mut tx, &token.realm_id, &token.user_id)
             .await?;
         let (count, latest, duplicate): (i64, i64, i64) = sqlx::query_as(
             "SELECT COUNT(*), COALESCE(MAX(created_at_epoch_seconds), 0),
@@ -504,7 +504,7 @@ impl CiamRepository for SqlRepository {
         // PostgreSQL locks the account and token until the reset commits.
         let mut tx = self.begin_write("BEGIN").await?;
         let owner = self
-            .lock_delivery_owner(&mut tx, realm_id.as_str(), &credential.user_id)
+            .lock_user(&mut tx, realm_id.as_str(), &credential.user_id)
             .await?;
         let row: PasswordResetTokenRow = sqlx::query_as(match self.database_kind {
             SqlDatabaseKind::Sqlite => "SELECT * FROM password_reset_tokens WHERE id = $1",
@@ -1642,26 +1642,6 @@ impl CiamRepository for SqlRepository {
 }
 
 impl SqlRepository {
-    async fn lock_delivery_owner(
-        &self,
-        connection: &mut sqlx::AnyConnection,
-        realm_id: &str,
-        user_id: &str,
-    ) -> QidResult<Option<User>> {
-        let user: Option<UserRow> = sqlx::query_as(match self.database_kind {
-            SqlDatabaseKind::Sqlite => "SELECT * FROM users WHERE id = $1 AND realm_id = $2",
-            SqlDatabaseKind::Postgres => {
-                "SELECT * FROM users WHERE id = $1 AND realm_id = $2 FOR UPDATE"
-            }
-        })
-        .bind(user_id)
-        .bind(realm_id)
-        .fetch_optional(connection)
-        .await
-        .map_err(storage_to_qid_error)?;
-        Ok(user.map(Into::into))
-    }
-
     /// Build the stored record, rejecting rows that fail current
     /// `AgentEnrollment::validate` as corruption. Puts always validate, so
     /// such a row can only come from an older writer; the file backend

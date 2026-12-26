@@ -1497,7 +1497,9 @@ impl FileRepository {
             };
             let id = token.id.clone();
             store.password_reset_tokens.insert(id.clone(), token);
-            let result = repo.persist_reset_store(save_guard.as_ref(), &store).await;
+            let result = repo
+                .persist_password_store(save_guard.as_ref(), &store)
+                .await;
             if result.is_err() {
                 store.password_reset_tokens.remove(&id);
                 store.password_reset_tokens.extend(retired);
@@ -1516,7 +1518,7 @@ impl FileRepository {
         }
     }
 
-    async fn persist_reset_store(
+    pub(super) async fn persist_password_store(
         &self,
         save_guard: Option<&tokio::sync::MutexGuard<'_, ()>>,
         store: &Store,
@@ -1590,7 +1592,10 @@ impl FileRepository {
                 session_id.clone()
             })
             .collect();
-        if let Err(err) = self.persist_reset_store(save_guard.as_ref(), &store).await {
+        if let Err(err) = self
+            .persist_password_store(save_guard.as_ref(), &store)
+            .await
+        {
             match previous {
                 Some(previous) => {
                     store

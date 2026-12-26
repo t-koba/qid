@@ -27,6 +27,25 @@ pub trait RealmRepository: Send + Sync + 'static {
     async fn delete_realm(&self, id: &RealmId, expected_tenant: &TenantId) -> QidResult<()>;
 }
 
+/// The password check runs outside storage locks. Commit only against the
+/// account, login address and credential that were actually checked.
+pub struct PasswordAttempt {
+    pub selected: User,
+    pub credential: Option<PasswordCredential>,
+    pub now: u64,
+    pub outcome: PasswordOutcome,
+}
+
+pub enum PasswordOutcome {
+    Verified {
+        rehash: Option<String>,
+    },
+    Failed {
+        max_attempts: u32,
+        lockout_seconds: u64,
+    },
+}
+
 #[async_trait]
 pub trait UserRepository: Send + Sync + 'static {
     async fn create_user(&self, user: &User) -> QidResult<()>;
@@ -67,16 +86,12 @@ pub trait UserRepository: Send + Sync + 'static {
     /// A supplied realm must own the current user or this returns NotFound without mutation;
     /// None permits unrestricted, idempotent cleanup, including orphaned state.
     async fn delete_user(&self, id: &str, realm: Option<&str>) -> QidResult<()>;
+    /// Update profile fields only. The incumbent realm and password lockout are preserved.
     async fn update_user(&self, user: &User, realm: Option<&str>) -> QidResult<()>;
     async fn store_password_credential(&self, cred: &PasswordCredential) -> QidResult<()>;
-    /// Upgrade to the current password algorithm only if the verified credential
-    /// and realm still match. False means stale authentication, not a storage error.
-    async fn rehash_password(
-        &self,
-        realm: &str,
-        verified: &PasswordCredential,
-        new_hash: &str,
-    ) -> QidResult<bool>;
+    /// Serialize account lockout and optional rehash. A failed check commits
+    /// its counter and returns None. Only a current, unlocked success returns a user.
+    async fn finish_password_login(&self, attempt: PasswordAttempt) -> QidResult<Option<User>>;
     async fn get_password_credential(&self, user_id: &str)
     -> QidResult<Option<PasswordCredential>>;
 }

@@ -135,61 +135,47 @@ impl<R: Repository> Authenticator<R> {
                 message: "invalid credentials".to_string(),
             })?;
 
-        // Check persistent account lockout
-        let now = qid_core::util::now_seconds();
-        if let Some(locked_until) = user.locked_until {
-            if locked_until > now {
-                return Err(QidError::TooManyRequests {
-                    message: "account is temporarily locked".to_string(),
-                });
-            }
-            // Lockout has expired; reset the counter
-            let mut updated = user.clone();
-            updated.failed_login_attempts = 0;
-            updated.locked_until = None;
-            self.repo.update_user(&updated, Some(&realm_id.0)).await?;
-        }
-        // Capture current user state for potential failure update
-        let mut user = user;
-
-        let cred = match self.repo.get_password_credential(&user.id).await? {
-            Some(c) => c,
-            None => {
-                self.record_failed_attempt(realm_id, &mut user, now).await?;
-                return Err(QidError::Unauthorized {
-                    message: "invalid credentials".to_string(),
-                });
-            }
-        };
-
-        let (valid, rehash_required) = credentials.verify(password, &cred);
-        if !valid {
-            self.record_failed_attempt(realm_id, &mut user, now).await?;
-            return Err(QidError::Unauthorized {
-                message: "invalid credentials".to_string(),
+        // Skip expensive verification during lockout. Storage rechecks under lock.
+        if user
+            .locked_until
+            .is_some_and(|until| until > qid_core::util::now_seconds())
+        {
+            return Err(QidError::TooManyRequests {
+                message: "account is temporarily locked".into(),
             });
         }
-
-        if rehash_required {
-            let hash = credentials.hash(password)?;
-            if !self
-                .repo
-                .rehash_password(realm_id.as_str(), &cred, &hash)
-                .await?
-            {
-                return Err(QidError::Unauthorized {
-                    message: "invalid credentials".into(),
-                });
+        let credential = self.repo.get_password_credential(&user.id).await?;
+        let outcome = match credential
+            .as_ref()
+            .map(|cred| credentials.verify(password, cred))
+        {
+            Some((true, upgrade)) => qid_storage::PasswordOutcome::Verified {
+                rehash: upgrade.then(|| credentials.hash(password)).transpose()?,
+            },
+            _ => {
+                self.failure_budget.record_failure(
+                    realm_id.as_str(),
+                    self.policy.max_failed_attempts_per_realm,
+                    self.policy.lockout_duration_seconds,
+                );
+                qid_storage::PasswordOutcome::Failed {
+                    max_attempts: self.policy.max_failed_attempts,
+                    lockout_seconds: self.policy.lockout_duration_seconds,
+                }
             }
-        }
-
-        // Successful authentication: reset failed attempts
-        if user.failed_login_attempts > 0 || user.locked_until.is_some() {
-            let mut updated = user.clone();
-            updated.failed_login_attempts = 0;
-            updated.locked_until = None;
-            self.repo.update_user(&updated, Some(&realm_id.0)).await?;
-        }
+        };
+        let user = self
+            .repo
+            .finish_password_login(qid_storage::PasswordAttempt {
+                selected: user,
+                credential,
+                now: qid_core::util::now_seconds(),
+                outcome,
+            })
+            .await?
+            .ok_or_else(|| QidError::Unauthorized {
+                message: "invalid credentials".into(),
+            })?;
 
         Ok(AuthResult {
             user,
@@ -197,29 +183,6 @@ impl<R: Repository> Authenticator<R> {
             amr: vec!["pwd".to_string()],
             session_id: None,
         })
-    }
-
-    async fn record_failed_attempt(
-        &self,
-        realm_id: &RealmId,
-        user: &mut User,
-        now: u64,
-    ) -> QidResult<()> {
-        user.failed_login_attempts += 1;
-        if user.failed_login_attempts >= self.policy.max_failed_attempts {
-            user.locked_until = Some(
-                now.checked_add(self.policy.lockout_duration_seconds)
-                    .ok_or_else(|| QidError::Internal {
-                        message: "password lockout expiry is not representable".to_string(),
-                    })?,
-            );
-        }
-        self.failure_budget.record_failure(
-            realm_id.as_str(),
-            self.policy.max_failed_attempts_per_realm,
-            self.policy.lockout_duration_seconds,
-        );
-        self.repo.update_user(user, Some(realm_id.as_str())).await
     }
 }
 

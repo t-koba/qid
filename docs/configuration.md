@@ -1511,7 +1511,7 @@ naming the key.
 `authentication` includes:
 
 - `passkeys.enabled`, `rp_id`, `rp_origin`, `rp_name`, `preferred`, `require_user_verification`, optional `attestation`
-- `password.enabled`, `hash`, `max_failed_attempts`, `lockout_duration_seconds`, `max_failed_attempts_per_realm`, `argon2id`, `pepper`, `screening`
+- `password.enabled`, `hash`, `min_length`, `max_failed_attempts`, `lockout_duration_seconds`, `max_failed_attempts_per_realm`, `argon2id`, `pepper`, `screening`
 - `email_verification.ttl_seconds` (default `600`, positive) and `email_verification.max_attempts` (default `5`, positive): persisted session-bound email challenge policy. `email_verification.max_issuances_per_window` (default `5`, positive) and `email_verification.issuance_window_seconds` (default `3600`, positive) bound issuance per realm/user/purpose independently of magic-link login. All fields may be omitted independently. Admission atomically checks the current stored address and unverified owner and persists before delivery. All records created at or after `server_creation_time - issuance_window_seconds + 1` count, including consumed, expired and failed-delivery records. Backdated issuance is suppressed. At the next second after the boundary an old record stops counting. Changing the stored address does not reset the account budget; suppression sends nothing, and delivery failure does not refund admission.
 - `mfa.totp.enabled`, `mfa.totp.max_failed_attempts` (default `5`, positive), `mfa.totp.failed_attempt_window_seconds` (default `300`, positive): per-account TOTP proof admission policy.
 - `mfa.push.enabled` (default `false`), `mfa.push.ttl_seconds` (default `300`, positive), `mfa.push.max_attempts` (default `5`, positive), `mfa.push.max_issuances_per_window` (default `5`, positive), `mfa.push.issuance_window_seconds` (default `3600`, positive), `mfa.push.resend_cooldown_seconds` (default `30`, positive), `mfa.push.recent_reauth_seconds` (default `300`, positive), `mfa.push.max_destination_bytes` (default `1024`, positive) and `mfa.push.max_proof_bytes` (default `4096`, positive): registered-device push-MFA and enrollment limits. qid does not claim this flow is a NIST SP 800-63B-4-conforming OOB method, AAL2, or phishing-resistant authentication; see the [push assurance boundary](password-push-login.md#assurance-boundary). The login purpose issuance quota counts initial sends and admitted resends together; failures/timeouts consume admission. Resends never reset expiry or signature attempts. Cooldown uses durable last-send admission time.
@@ -1630,7 +1630,25 @@ there is no extra trusted-enrollment endpoint or hosted enrollment UI.
 
 ### Password policy
 
-`password` is the realm's password policy, and every setting in it has an effect. `hash` names the algorithm the product creates credentials with, so any other value is a configuration error naming the key. `max_failed_attempts` and `lockout_duration_seconds` are the limits the realm's password logins enforce: the session API and the OIDC authorization endpoint both lock the account after that many failed attempts and refuse even the correct password until the lockout expires. `max_failed_attempts_per_realm` bounds the failures the realm accepts as a whole: within the lockout window the realm accepts that many failed password logins and refuses further password logins with `429 Too Many Requests` until the window passes, so a spray that tests one guess per account cannot run without bound, and one burst cannot lock every account of a realm. The budget counts failures only, so a successful login never spends it, and a refused login is refused before any credential is verified, so it costs no Argon2id work. The budget is kept in the process that enforces it, so a deployment with several instances applies the limit to each of them. Both password login paths share the budget of the realm, so they enforce the same numbers. Before the credential work, a password login is admitted by an admission count: the submitted email's admission count follows `max_failed_attempts` within `lockout_duration_seconds`, and the realm's admission count follows `max_failed_attempts_per_realm` within the same window. The admission cap counts the logins that reach the credential work, while the budget counts only the logins that failed, so the two answer different questions: the cap bounds the work a spray of guesses can cause, and the budget bounds the failures a realm accepts. A login the cap refuses answers `429 Too Many Requests` before any credential is verified, so it costs no Argon2id work, and the session API and the authorization endpoint share the cap, so both paths refuse the same logins. A successful login gives back the admission it spent on the submitted address and on the realm, so both counts follow the logins that failed and the ones still in flight: a realm whose logins succeed keeps its room, and one success never spends the room of the realm it belongs to. The admission limiter is process-local, so each qidd instance enforces its own counts and restarts clear them. `argon2id` is the cost the product hashes with whenever it creates a credential - a user the CLI creates, a user a seed writes, a password a reset consumes - and the cost every credential of the realm ends up carrying: a credential whose stored parameters differ from the realm's is rehashed with the realm's cost at the next successful login, so an imported credential and a credential created at an older cost both reach it; verification always honours the parameters stored in the hash. The obsolete `pepper_ref` is rejected; use the explicit versioned `pepper` key configuration below.
+Password login enforces two kinds of limits:
+
+- **Account lockout** is shared through the repository. After `max_failed_attempts`
+  consecutive failures, even the correct password is refused for
+  `lockout_duration_seconds`. Concurrent failures count separately. A successful
+  login or expiration of the lock starts a fresh count. Profile edits do not
+  clear lockouts. If the login address or credential changes during verification,
+  retry with the current credentials.
+- **Process-local limits** are shared by the session API and OIDC authorization
+  endpoint, not across daemon instances. Within the same window the realm
+  allows `max_failed_attempts_per_realm` failures. Before credential work,
+  admission counts both failures and in-flight logins against the address limit
+  (`max_failed_attempts`) and realm limit. Success releases its admission.
+  Exhausted limits return `429` without password verification. Restarting the
+  daemon clears these local counts, not the repository's account lockouts.
+
+The realm's `argon2id` cost applies to creation and reset. Login verifies with
+the stored parameters and upgrades an imported or differently costed credential
+on success. Configure pepper keys explicitly as described below.
 
 ### Prospective-password screening
 

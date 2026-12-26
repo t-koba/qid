@@ -58,27 +58,61 @@ impl UserRepository for SqlRepository {
         Ok(())
     }
 
-    async fn rehash_password(
+    async fn finish_password_login(
         &self,
-        realm: &str,
-        verified: &PasswordCredential,
-        new_hash: &str,
-    ) -> QidResult<bool> {
-        let result = sqlx::query(
-            "UPDATE credentials_password SET hash = $1, algorithm = $2
-             WHERE user_id = $3 AND hash = $4 AND algorithm = $5
-             AND EXISTS (SELECT 1 FROM users WHERE id = credentials_password.user_id AND realm_id = $6)",
-        )
-        .bind(new_hash)
-        .bind(qid_core::config::PASSWORD_HASH_ALGORITHM)
-        .bind(&verified.user_id)
-        .bind(&verified.hash)
-        .bind(&verified.algorithm)
-        .bind(realm)
-        .execute(&self.pool)
+        attempt: crate::PasswordAttempt,
+    ) -> QidResult<Option<User>> {
+        // Lock in reset order. Verification and any expensive rehash are already done.
+        let mut tx = self
+            .begin_write("BEGIN ISOLATION LEVEL READ COMMITTED")
+            .await?;
+        let selected = &attempt.selected;
+        let user = self
+            .lock_user(&mut tx, &selected.realm_id, &selected.id)
+            .await?;
+        let row: Option<(String, String)> = sqlx::query_as(match self.database_kind {
+            SqlDatabaseKind::Sqlite => {
+                "SELECT hash, algorithm FROM credentials_password WHERE user_id = $1"
+            }
+            SqlDatabaseKind::Postgres => {
+                "SELECT hash, algorithm FROM credentials_password WHERE user_id = $1 FOR UPDATE"
+            }
+        })
+        .bind(&selected.id)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(storage_to_qid_error)?;
-        Ok(result.rows_affected() == 1)
+        let credential = row.map(|(hash, algorithm)| PasswordCredential {
+            user_id: selected.id.clone(),
+            hash,
+            algorithm,
+        });
+        let update = attempt.decide(user.as_ref(), credential.as_ref())?;
+        let user = update.user;
+        if update.counters_changed {
+            sqlx::query(
+                "UPDATE users SET failed_login_attempts = $1, locked_until = $2 WHERE id = $3",
+            )
+            .bind(i64::from(user.failed_login_attempts))
+            .bind(user.locked_until.map(|v| v as i64))
+            .bind(&user.id)
+            .execute(&mut *tx)
+            .await
+            .map_err(storage_to_qid_error)?;
+        }
+        if let Some(replacement) = update.replacement {
+            sqlx::query(
+                "UPDATE credentials_password SET hash = $1, algorithm = $2 WHERE user_id = $3",
+            )
+            .bind(replacement.hash)
+            .bind(replacement.algorithm)
+            .bind(&user.id)
+            .execute(&mut *tx)
+            .await
+            .map_err(storage_to_qid_error)?;
+        }
+        tx.commit().await.map_err(storage_to_qid_error)?;
+        Ok(update.authenticated.then_some(user))
     }
 
     async fn get_password_credential(
@@ -176,14 +210,12 @@ impl UserRepository for SqlRepository {
             SqlDatabaseKind::Sqlite => "strftime('%s', 'now')",
         };
         let query = AssertSqlSafe(format!(
-            "UPDATE users SET email = $1, email_verified = $2, display_name = $3, failed_login_attempts = $4, locked_until = $5, org = $6, updated_at = {updated_at} WHERE id = $7 AND realm_id = COALESCE($8, realm_id)"
+            "UPDATE users SET email = $1, email_verified = $2, display_name = $3, org = $4, updated_at = {updated_at} WHERE id = $5 AND realm_id = COALESCE($6, realm_id)"
         ));
         let result = sqlx::query(query)
             .bind(&user.email)
             .bind(user.email_verified as i64)
             .bind(&user.display_name)
-            .bind(user.failed_login_attempts as i64)
-            .bind(user.locked_until.map(|v| v as i64))
             .bind(&user.org)
             .bind(&user.id)
             .bind(realm)
@@ -205,6 +237,26 @@ impl UserRepository for SqlRepository {
 }
 
 impl SqlRepository {
+    pub(super) async fn lock_user(
+        &self,
+        connection: &mut sqlx::AnyConnection,
+        realm_id: &str,
+        user_id: &str,
+    ) -> QidResult<Option<User>> {
+        let user: Option<UserRow> = sqlx::query_as(match self.database_kind {
+            SqlDatabaseKind::Sqlite => "SELECT * FROM users WHERE id = $1 AND realm_id = $2",
+            SqlDatabaseKind::Postgres => {
+                "SELECT * FROM users WHERE id = $1 AND realm_id = $2 FOR UPDATE"
+            }
+        })
+        .bind(user_id)
+        .bind(realm_id)
+        .fetch_optional(connection)
+        .await
+        .map_err(storage_to_qid_error)?;
+        Ok(user.map(Into::into))
+    }
+
     pub(super) async fn insert_user(
         connection: &mut sqlx::AnyConnection,
         user: &User,

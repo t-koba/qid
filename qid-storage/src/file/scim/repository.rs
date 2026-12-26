@@ -17,75 +17,33 @@ impl ScimRepository for FileRepository {
         if records.is_empty() {
             return Ok(());
         }
-        let save = if self.flush_mode == FileFlushMode::Immediate {
-            Some(self.save_lock.clone().lock_owned().await)
-        } else {
-            None
-        };
-        let mut store = self.store.clone().write_owned().await;
-        let mut users = Vec::new();
-        let mut groups = Vec::new();
-        for (index, record) in records.iter().enumerate() {
-            let result = match record {
-                ScimCreate::User(user) => insert_new_record(&mut store.scim_users, *user)
-                    .map(|()| users.push(user.id.clone())),
-                ScimCreate::Group(group) => insert_new_record(&mut store.scim_groups, *group)
-                    .map(|()| groups.push(group.id.clone())),
-            };
-            if let Err(error) = result {
-                rollback_scim_creates(&mut store, &users, &groups);
-                return Err(ScimCreateError {
-                    index: Some(index),
-                    error,
-                });
-            }
-        }
-
-        // Keep the store lock through persistence or rollback even if the
-        // caller is cancelled. Interval mode marks the complete batch dirty;
-        // immediate mode writes it while holding the save lock.
-        let repo = self.clone();
-        tokio::spawn(async move {
-            let result = if let Some(save) = save.as_ref() {
-                async {
-                    #[cfg(test)]
-                    repo.before_flush().await?;
-                    let content = encode_store_document(&store)?;
-                    repo.write_store_content_locked(save, &content).await
+        let mut failed = None;
+        self.commit_change(|store| {
+            let mut users = Vec::new();
+            let mut groups = Vec::new();
+            for (index, record) in records.iter().enumerate() {
+                let result = match record {
+                    ScimCreate::User(user) => insert_new_record(&mut store.scim_users, *user)
+                        .map(|()| users.push(user.id.clone())),
+                    ScimCreate::Group(group) => insert_new_record(&mut store.scim_groups, *group)
+                        .map(|()| groups.push(group.id.clone())),
+                };
+                if let Err(error) = result {
+                    rollback_scim_creates(store, &users, &groups);
+                    failed = Some(index);
+                    return Err(error);
                 }
-                .await
-            } else {
-                repo.dirty.store(true, Ordering::Release);
-                Ok(())
-            };
-            if let Err(error) = result {
-                rollback_scim_creates(&mut store, &users, &groups);
-                if let Some(save) = save.as_ref() {
-                    let restore = async {
-                        let content = encode_store_document(&store)?;
-                        repo.write_store_content_locked(save, &content).await
-                    }
-                    .await;
-                    if let Err(restore_error) = restore {
-                        repo.dirty.store(true, Ordering::Release);
-                        return Err(QidError::Internal {
-                            message: format!(
-                                "SCIM batch persistence failed ({error}); restoring prior store failed ({restore_error})"
-                            ),
-                        });
-                    }
-                }
-                return Err(error);
             }
-            Ok(())
+            Ok((
+                (),
+                Some(move |store: &mut Store, ()| rollback_scim_creates(store, &users, &groups)),
+            ))
         })
         .await
-        .unwrap_or_else(|_| {
-            Err(QidError::Internal {
-                message: "SCIM batch storage task failed".into(),
-            })
+        .map_err(|error| ScimCreateError {
+            index: failed,
+            error,
         })
-        .map_err(|error| ScimCreateError { index: None, error })
     }
 
     async fn create_scim_user(&self, user: &ScimUser) -> QidResult<()> {
@@ -349,34 +307,31 @@ impl ScimRepository for FileRepository {
     }
 
     async fn create_scim_device(&self, device: &ScimDeviceRecord) -> QidResult<()> {
-        let mut store = self.store.write().await;
-        if store.scim_devices.contains_key(&device.id) {
-            return Err(QidError::Conflict {
-                message: crate::domain::conflict::scim_device(),
-            });
-        }
-        store
-            .scim_devices
-            .insert_indexed(device.id.clone(), device.clone());
-        drop(store);
-        self.save().await
+        self.put_aux(
+            &device.id,
+            |s| &mut s.scim_devices,
+            |existing| {
+                reject_duplicate_id(existing.is_some(), crate::domain::conflict::scim_device)?;
+                Ok(device.clone())
+            },
+        )
+        .await
     }
 
     async fn upsert_scim_device(&self, device: &ScimDeviceRecord) -> QidResult<()> {
-        let mut store = self.store.write().await;
-        crate::ownership::ensure_same_binding(
-            store
-                .scim_devices
-                .get(&device.id)
-                .map(|existing| &existing.realm_id),
-            &device.realm_id,
-            crate::domain::conflict::scim_device_other_realm,
-        )?;
-        store
-            .scim_devices
-            .insert_indexed(device.id.clone(), device.clone());
-        drop(store);
-        self.save().await
+        self.put_aux(
+            &device.id,
+            |s| &mut s.scim_devices,
+            |existing| {
+                crate::ownership::ensure_same_binding(
+                    existing.map(|r| &r.realm_id),
+                    &device.realm_id,
+                    crate::domain::conflict::scim_device_other_realm,
+                )?;
+                Ok(device.clone())
+            },
+        )
+        .await
     }
 
     async fn get_scim_device(&self, id: &str) -> QidResult<Option<ScimDeviceRecord>> {
@@ -394,15 +349,10 @@ impl ScimRepository for FileRepository {
     }
 
     async fn delete_scim_device(&self, id: &str, realm: Option<&str>) -> QidResult<bool> {
-        let mut store = self.store.write().await;
-        let in_scope =
-            realm.is_none_or(|r| store.scim_devices.get(id).is_some_and(|d| d.realm_id == r));
-        let removed = in_scope && store.scim_devices.remove(id).is_some();
-        drop(store);
-        if removed {
-            self.save().await?;
-        }
-        Ok(removed)
+        Ok(self
+            .delete_scim_device_if(id, realm, Box::new(|_| Ok(())))
+            .await?
+            == crate::ScimDeleteOutcome::Deleted)
     }
 
     async fn mutate_scim_device(
@@ -410,7 +360,7 @@ impl ScimRepository for FileRepository {
         id: &str,
         mutation: ScimMutator<'_, ScimDeviceRecord>,
     ) -> QidResult<Option<ScimMutationResult<ScimDeviceRecord>>> {
-        self.mutate_aux_resource(id, mutation, |store| &mut store.scim_devices)
+        self.mutate_resource(id, mutation, |store| &mut store.scim_devices)
             .await
     }
 
@@ -418,40 +368,41 @@ impl ScimRepository for FileRepository {
         &self,
         subscription: &ScimEventSubscriptionRecord,
     ) -> QidResult<()> {
-        let mut store = self.store.write().await;
-        if store
-            .scim_event_subscriptions
-            .contains_key(&subscription.id)
-        {
-            return Err(QidError::Conflict {
-                message: crate::domain::conflict::scim_event_subscription(),
-            });
-        }
-        store
-            .scim_event_subscriptions
-            .insert_indexed(subscription.id.clone(), subscription.clone());
-        drop(store);
-        self.save().await
+        self.put_aux(
+            &subscription.id,
+            |s| &mut s.scim_event_subscriptions,
+            |existing| {
+                reject_duplicate_id(
+                    existing.is_some(),
+                    crate::domain::conflict::scim_event_subscription,
+                )?;
+                Ok(subscription.clone())
+            },
+        )
+        .await
     }
 
     async fn upsert_scim_event_subscription(
         &self,
         subscription: &ScimEventSubscriptionRecord,
     ) -> QidResult<()> {
-        let mut store = self.store.write().await;
-        let mut subscription = subscription.clone();
-        let existing = store.scim_event_subscriptions.get(&subscription.id);
-        crate::ownership::ensure_same_binding(
-            existing.map(|existing| &existing.realm_id),
-            &subscription.realm_id,
-            crate::domain::conflict::scim_event_subscription_other_realm,
-        )?;
-        subscription.created_at = existing.map_or(subscription.created_at, |s| s.created_at);
-        store
-            .scim_event_subscriptions
-            .insert_indexed(subscription.id.clone(), subscription);
-        drop(store);
-        self.save().await
+        self.put_aux(
+            &subscription.id,
+            |s| &mut s.scim_event_subscriptions,
+            |existing| {
+                crate::ownership::ensure_same_binding(
+                    existing.map(|r| &r.realm_id),
+                    &subscription.realm_id,
+                    crate::domain::conflict::scim_event_subscription_other_realm,
+                )?;
+                let mut row = subscription.clone();
+                if let Some(old) = existing {
+                    row.created_at = old.created_at;
+                }
+                Ok(row)
+            },
+        )
+        .await
     }
 
     async fn get_scim_event_subscription(
@@ -479,15 +430,10 @@ impl ScimRepository for FileRepository {
         id: &str,
         realm: Option<&str>,
     ) -> QidResult<bool> {
-        let mut store = self.store.write().await;
-        let existing = store.scim_event_subscriptions.get(id);
-        let in_scope = realm.is_none_or(|r| existing.is_some_and(|d| d.realm_id == r));
-        let removed = in_scope && store.scim_event_subscriptions.remove(id).is_some();
-        drop(store);
-        if removed {
-            self.save().await?;
-        }
-        Ok(removed)
+        Ok(self
+            .delete_scim_event_subscription_if(id, realm, Box::new(|_| Ok(())))
+            .await?
+            == crate::ScimDeleteOutcome::Deleted)
     }
 
     async fn mutate_scim_event_subscription(
@@ -495,7 +441,7 @@ impl ScimRepository for FileRepository {
         id: &str,
         mutation: ScimMutator<'_, ScimEventSubscriptionRecord>,
     ) -> QidResult<Option<ScimMutationResult<ScimEventSubscriptionRecord>>> {
-        self.mutate_aux_resource(id, mutation, |store| &mut store.scim_event_subscriptions)
+        self.mutate_resource(id, mutation, |store| &mut store.scim_event_subscriptions)
             .await
     }
 
@@ -610,94 +556,118 @@ fn global_resource_page(
     indexed_resource_page(store, ids, sort, offset, after, limit)
 }
 
-impl FileRepository {
-    async fn mutate_aux_resource<T: AuxScimRow>(
-        &self,
-        id: &str,
-        mutation: ScimMutator<'_, T>,
-        resources: fn(&mut Store) -> &mut AuxScimRows<T>,
-    ) -> QidResult<Option<ScimMutationResult<T>>> {
-        let mut store = self.store.write().await;
-        let Some(current) = resources(&mut store).get(id).cloned() else {
-            return Ok(None);
-        };
-        let resource = match mutation(&current)? {
-            ScimMutation::Reject => return Ok(None),
-            ScimMutation::Unchanged => {
-                return Ok(Some(ScimMutationResult {
-                    resource: current,
-                    changed: false,
-                }));
-            }
-            ScimMutation::Replace(replacement) => {
-                current.validate_replacement(&replacement)?;
-                resources(&mut store).insert_indexed(id.to_owned(), replacement.clone());
-                replacement
-            }
-            ScimMutation::Delete => {
-                resources(&mut store)
-                    .remove(id)
-                    .ok_or_else(|| QidError::Internal {
-                        message: "SCIM row disappeared".into(),
-                    })?
-            }
-        };
-        drop(store);
-        self.save().await?;
-        Ok(Some(ScimMutationResult {
-            resource,
-            changed: true,
-        }))
-    }
+trait ResourceRows<T> {
+    fn row(&self, id: &str) -> Option<&T>;
+    fn set(&mut self, id: String, row: Option<T>);
+    fn validate(&self, id: &str, current: &T, replacement: &T) -> QidResult<()>;
+}
 
-    /// Apply the callback under the exclusive store lock and flush applied writes.
-    async fn mutate_resource<T: IndexedScimRow>(
+impl<T: IndexedScimRow> ResourceRows<T> for ScimRows<T> {
+    fn row(&self, id: &str) -> Option<&T> {
+        self.get(id)
+    }
+    fn set(&mut self, id: String, row: Option<T>) {
+        if let Some(row) = row {
+            self.insert_record(id, row);
+        } else {
+            self.remove(&id);
+        }
+    }
+    fn validate(&self, id: &str, current: &T, replacement: &T) -> QidResult<()> {
+        crate::domain::ensure_scim_mutation_keeps_identity(
+            (current.id(), current.identity().map(|(realm, _)| realm)),
+            (
+                replacement.id(),
+                replacement.identity().map(|(realm, _)| realm),
+            ),
+        )?;
+        if self
+            .iter()
+            .any(|(key, stored)| key != id && stored.identity() == replacement.identity())
+        {
+            return Err(QidError::UniqueViolation {
+                message: crate::domain::conflict::scim_identity(),
+            });
+        }
+        Ok(())
+    }
+}
+impl<T: AuxScimRow> ResourceRows<T> for AuxScimRows<T> {
+    fn row(&self, id: &str) -> Option<&T> {
+        self.get(id)
+    }
+    fn set(&mut self, id: String, row: Option<T>) {
+        if let Some(row) = row {
+            self.insert_indexed(id, row);
+        } else {
+            self.remove(&id);
+        }
+    }
+    fn validate(&self, _: &str, current: &T, replacement: &T) -> QidResult<()> {
+        current.validate_replacement(replacement)
+    }
+}
+impl FileRepository {
+    async fn put_aux<T: AuxScimRow + 'static>(
+        &self,
+        id: &str,
+        table: fn(&mut Store) -> &mut AuxScimRows<T>,
+        decide: impl FnOnce(Option<&T>) -> QidResult<T> + Send,
+    ) -> QidResult<()> {
+        self.commit_change(|store| {
+            let rows = table(store);
+            let old = rows.get(id);
+            let next = decide(old)?;
+            let old = old.cloned();
+            let id = id.to_owned();
+            rows.insert_indexed(id.clone(), next);
+            Ok((
+                (),
+                Some(move |store: &mut Store, ()| table(store).set(id, old)),
+            ))
+        })
+        .await
+    }
+    async fn mutate_resource<T: Clone + Send + 'static, R: ResourceRows<T> + 'static>(
         &self,
         id: &str,
         mutation: ScimMutator<'_, T>,
-        resources: fn(&mut Store) -> &mut ScimRows<T>,
+        table: fn(&mut Store) -> &mut R,
     ) -> QidResult<Option<ScimMutationResult<T>>> {
-        let mut store = self.store.write().await;
-        let resources = resources(&mut store);
-        let Some(current) = resources.get(id) else {
-            return Ok(None);
-        };
-        let resource = match mutation(current)? {
-            ScimMutation::Reject => return Ok(None),
-            ScimMutation::Unchanged => {
-                return Ok(Some(ScimMutationResult {
-                    resource: current.clone(),
-                    changed: false,
-                }));
-            }
-            ScimMutation::Replace(replacement) => {
-                crate::domain::ensure_scim_mutation_keeps_identity(
-                    (current.id(), current.identity().map(|(realm, _)| realm)),
-                    (
-                        replacement.id(),
-                        replacement.identity().map(|(realm, _)| realm),
-                    ),
-                )?;
-                if resources
-                    .iter()
-                    .any(|(key, stored)| key != id && stored.identity() == replacement.identity())
-                {
-                    return Err(QidError::UniqueViolation {
-                        message: crate::domain::conflict::scim_identity(),
-                    });
+        self.commit_change(|store| {
+            let rows = table(store);
+            let Some(current) = rows.row(id) else {
+                return Ok((None, None));
+            };
+            let next = match mutation(current)? {
+                ScimMutation::Reject => return Ok((None, None)),
+                ScimMutation::Unchanged => {
+                    return Ok((
+                        Some(ScimMutationResult {
+                            resource: current.clone(),
+                            changed: false,
+                        }),
+                        None,
+                    ));
                 }
-                resources.insert_record(id.to_string(), replacement.clone());
-                replacement
-            }
-            ScimMutation::Delete => resources.remove(id).ok_or_else(|| QidError::Internal {
-                message: "SCIM row disappeared".into(),
-            })?,
-        };
-        drop(store);
-        self.save().await?;
-        Ok(Some(ScimMutationResult {
-            resource,
-            changed: true,
-        }))
+                ScimMutation::Delete => None,
+                ScimMutation::Replace(row) => {
+                    rows.validate(id, current, &row)?;
+                    Some(row)
+                }
+            };
+            let old = current.clone();
+            let resource = next.as_ref().unwrap_or(current).clone();
+            let id = id.to_owned();
+            rows.set(id.clone(), next);
+            Ok((
+                Some(ScimMutationResult {
+                    resource,
+                    changed: true,
+                }),
+                Some(move |store: &mut Store, _| table(store).set(id, Some(old))),
+            ))
+        })
+        .await
     }
 }

@@ -427,10 +427,6 @@ impl<T: AuxScimRow> AuxScimRows<T> {
         }
     }
 
-    pub(super) fn contains_key(&self, id: &str) -> bool {
-        self.rows.contains_key(id)
-    }
-
     pub(super) fn get(&self, id: &str) -> Option<&T> {
         self.rows.get(id)
     }

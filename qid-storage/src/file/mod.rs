@@ -349,23 +349,24 @@ impl FileRepository {
     // the request is cancelled. A read-only outcome has no undo operation.
     async fn commit_change<T, U>(
         &self,
-        change: impl FnOnce(&mut Store) -> QidResult<(T, Option<U>)> + Send + 'static,
+        change: impl FnOnce(&mut Store) -> QidResult<(T, Option<U>)> + Send,
     ) -> QidResult<T>
     where
         T: Send + 'static,
         U: FnOnce(&mut Store, T) + Send + 'static,
     {
+        let guard = match self.flush_mode {
+            FileFlushMode::Immediate => Some(self.save_lock.clone().lock_owned().await),
+            FileFlushMode::Interval(_) => None,
+        };
+        let mut store = self.store.clone().write_owned().await;
+        // The decision may borrow request data. Hand off owned locks and undo
+        // without a cancellation point between the mutation and the spawn.
+        let (result, undo) = change(&mut store)?;
+        let Some(undo) = undo else { return Ok(result) };
         let repo = self.clone();
         tokio::spawn(async move {
-            let guard = match repo.flush_mode {
-                FileFlushMode::Immediate => Some(repo.save_lock.lock().await),
-                FileFlushMode::Interval(_) => None,
-            };
-            let mut store = repo.store.write().await;
-            let (result, undo) = change(&mut store)?;
-            if let Some(undo) = undo
-                && let Err(error) = repo.persist_account_store(guard.as_ref(), &store).await
-            {
+            if let Err(error) = repo.persist_account_store(guard.as_ref(), &store).await {
                 undo(&mut store, result);
                 if let Some(save_guard) = guard.as_ref()
                     && !repo.read_only

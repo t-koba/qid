@@ -1538,9 +1538,9 @@ impl FileRepository {
         }
     }
 
-    pub(super) async fn persist_account_store(
+    pub(super) async fn persist_account_store<G: Sync>(
         &self,
-        save_guard: Option<&tokio::sync::MutexGuard<'_, ()>>,
+        save_guard: Option<&G>,
         store: &Store,
     ) -> QidResult<()> {
         let Some(save_guard) = save_guard else {

@@ -524,30 +524,22 @@ async fn create_and_delete_roll_back_failed_immediate_writes() {
     repo.delete_policy_bundle(&bundle.id).await.unwrap();
     assert!(repo.list_policy_bundles(&realm).await.unwrap().is_empty());
 
-    let (user, group) = scim_batch_pair();
-    let before = tokio::fs::read(&file.0).await.unwrap();
-    let outcome = fail_one_write(&repo, {
-        let repo = repo.clone();
-        let user = user.clone();
-        async move { repo.create_scim_user(&user).await }
-    })
-    .await;
-    assert!(matches!(outcome, Err(QidError::Internal { .. })));
-    assert!(repo.get_scim_user(&user.id).await.unwrap().is_none());
-    assert_eq!(tokio::fs::read(&file.0).await.unwrap(), before);
+    let (user, _) = scim_batch_pair();
     repo.create_scim_user(&user).await.unwrap();
-
     let before = tokio::fs::read(&file.0).await.unwrap();
     let outcome = fail_one_write(&repo, {
         let repo = repo.clone();
-        let group = group.clone();
-        async move { repo.create_scim_group(&group).await }
+        let id = user.id.clone();
+        async move { repo.delete_scim_user(&id, None).await }
     })
     .await;
     assert!(matches!(outcome, Err(QidError::Internal { .. })));
-    assert!(repo.get_scim_group(&group.id).await.unwrap().is_none());
+    let page = repo
+        .list_scim_users_page(&RealmId(user.realm_id), 0, 1)
+        .await
+        .unwrap();
+    assert_eq!(page[0].id, user.id);
     assert_eq!(tokio::fs::read(&file.0).await.unwrap(), before);
-    repo.create_scim_group(&group).await.unwrap();
 }
 
 #[tokio::test]

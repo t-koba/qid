@@ -1939,7 +1939,7 @@ or no trust domain is refused wherever it is named.
 | `GET, POST` | `/iga/v1/access-reviews/:id/decisions` | List/create review decisions. |
 | `GET, POST` | `/iga/v1/certifications` | List/create certifications. |
 | `GET` | `/iga/v1/findings` | List findings. |
-| `POST` | `/iga/v1/findings/detect` | Detect SoD-conflict findings from active grants. |
+| `POST` | `/iga/v1/findings/detect` | Detect SoD conflicts among unrevoked, unexpired grants, including future-dated assignments. |
 | `POST` | `/iga/v1/findings/:id/resolve` | Resolve finding. |
 | `GET` | `/iga/v1/evidence` | Export IGA evidence. |
 | `POST` | `/iga/v1/rebac/check` | ReBAC check. |

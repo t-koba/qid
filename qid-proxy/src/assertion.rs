@@ -475,13 +475,7 @@ fn scim_members_include_user(members: &Value, user: &User) -> bool {
 fn active_entitlements(grants: Vec<IgaAccessGrantRecord>, now: u64) -> Vec<String> {
     grants
         .into_iter()
-        .filter(|grant| !grant.revoked)
-        .filter(|grant| {
-            grant
-                .expires_at_epoch_seconds
-                .map(|expires_at| expires_at > now)
-                .unwrap_or(true)
-        })
+        .filter(|grant| grant.is_active_at(now))
         .map(|grant| grant.entitlement)
         .collect::<BTreeSet<_>>()
         .into_iter()

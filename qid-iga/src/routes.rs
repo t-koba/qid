@@ -26,6 +26,29 @@ use crate::engine::*;
 
 const ADMIN_SESSION_ID_HEADER: &str = "x-qid-admin-session-id";
 
+async fn outstanding_assignments<R: Repository>(
+    state: &SharedState<R>,
+    tenant_id: &str,
+    now: u64,
+) -> QidResult<HashMap<String, Vec<String>>> {
+    let grants = state.repo.list_iga_access_grants(tenant_id, None).await?;
+    let mut assignments: HashMap<String, Vec<String>> = HashMap::new();
+    for grant in grants
+        .into_iter()
+        .filter(|grant| grant.is_outstanding_at(now))
+    {
+        assignments
+            .entry(grant.subject)
+            .or_default()
+            .push(grant.entitlement);
+    }
+    for entitlements in assignments.values_mut() {
+        entitlements.sort();
+        entitlements.dedup();
+    }
+    Ok(assignments)
+}
+
 fn header_string(headers: &HeaderMap, name: &str) -> QidResult<Option<String>> {
     Ok(qid_http::sole_header_value(headers, name)?
         .map(str::trim)

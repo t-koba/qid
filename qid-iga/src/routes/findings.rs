@@ -59,27 +59,11 @@ pub(super) async fn detect_findings<R: Repository>(
         Ok(catalog) => catalog,
         Err(error) => return storage_error_response("list_iga_entitlements", error),
     };
-    let grants = match state.repo.list_iga_access_grants(&tenant_id, None).await {
-        Ok(grants) => grants,
+    let assignments = match outstanding_assignments(&state, &tenant_id, now).await {
+        Ok(assignments) => assignments,
         Err(error) => return storage_error_response("list_iga_access_grants", error),
     };
-    let mut subject_entitlements: HashMap<String, Vec<String>> = HashMap::new();
-    for grant in grants {
-        if grant.revoked
-            || grant
-                .expires_at_epoch_seconds
-                .is_some_and(|expires_at| expires_at <= now)
-        {
-            continue;
-        }
-        subject_entitlements
-            .entry(grant.subject)
-            .or_default()
-            .push(grant.entitlement);
-    }
-    for (subject, entitlements) in &mut subject_entitlements {
-        entitlements.sort();
-        entitlements.dedup();
+    for (subject, entitlements) in &assignments {
         for conflict_key in sod_conflicts(entitlements, &catalog) {
             findings.push(IgaFindingRecord {
                 id: ulid::Ulid::new().to_string(),

@@ -274,12 +274,7 @@ async fn current_entitlements_for_subject<R: Repository>(
         .map_err(|error| Box::new(storage_error_response("list_iga_access_grants", error)))?;
     let mut entitlements = grants
         .into_iter()
-        .filter(|grant| !grant.revoked)
-        .filter(|grant| {
-            grant
-                .expires_at_epoch_seconds
-                .is_none_or(|expires_at| expires_at > now_epoch_seconds)
-        })
+        .filter(|grant| grant.is_outstanding_at(now_epoch_seconds))
         .map(|grant| grant.entitlement)
         .collect::<Vec<_>>();
     entitlements.sort();

@@ -23,7 +23,7 @@ pub(super) async fn create_access_review<R: Repository>(
             Err(response) => return response,
         };
     let now = now_seconds();
-    let assignments = match active_assignments_for_review(&state, &tenant_id, now).await {
+    let assignments = match outstanding_assignments(&state, &tenant_id, now).await {
         Ok(assignments) => assignments,
         Err(error) => return storage_error_response("list_iga_access_grants", error),
     };
@@ -377,33 +377,6 @@ pub(super) async fn create_certification<R: Repository>(
         "revoked_grants": revoked_grants,
     }))
     .into_response()
-}
-
-async fn active_assignments_for_review<R: Repository>(
-    state: &SharedState<R>,
-    tenant_id: &str,
-    now: u64,
-) -> qid_core::error::QidResult<HashMap<String, Vec<String>>> {
-    let grants = state.repo.list_iga_access_grants(tenant_id, None).await?;
-    let mut assignments: HashMap<String, Vec<String>> = HashMap::new();
-    for grant in grants {
-        if grant.revoked
-            || grant
-                .expires_at_epoch_seconds
-                .is_some_and(|expires_at| expires_at <= now)
-        {
-            continue;
-        }
-        assignments
-            .entry(grant.subject)
-            .or_default()
-            .push(grant.entitlement);
-    }
-    for entitlements in assignments.values_mut() {
-        entitlements.sort();
-        entitlements.dedup();
-    }
-    Ok(assignments)
 }
 
 async fn finding_subjects_for_review<R: Repository>(

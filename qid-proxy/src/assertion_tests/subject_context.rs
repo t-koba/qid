@@ -129,10 +129,13 @@ fn assertion_subject_context_helpers_extract_groups_entitlements_and_roles() {
         vec!["email-match".to_string(), "finance".to_string()]
     );
 
+    let mut privileged = grant("grant-2", "role:admin", Some(now + 600), false, now);
+    privileged.granted_at_epoch_seconds = now;
+    assert!(active_entitlements(vec![privileged.clone()], now - 1).is_empty());
     let entitlements = active_entitlements(
         vec![
             grant("grant-1", "app:erp:read", None, false, now),
-            grant("grant-2", "role:admin", Some(now + 600), false, now),
+            privileged,
             grant("grant-3", "app:expired", Some(now), false, now),
             grant("grant-4", "app:revoked", None, true, now),
             grant("grant-5", "app:erp:read", None, false, now),

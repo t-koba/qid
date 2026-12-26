@@ -256,6 +256,20 @@ pub struct IgaAccessGrantRecord {
 }
 
 impl IgaAccessGrantRecord {
+    /// Governance includes outstanding assignments even during clock skew,
+    /// so a future-dated grant cannot be overlooked in conflict checks.
+    pub fn is_outstanding_at(&self, now: u64) -> bool {
+        !self.revoked
+            && self
+                .expires_at_epoch_seconds
+                .is_none_or(|expiry| now < expiry)
+    }
+
+    /// Only issue claims during the grant's half-open lifetime.
+    pub fn is_active_at(&self, now: u64) -> bool {
+        self.granted_at_epoch_seconds <= now && self.is_outstanding_at(now)
+    }
+
     pub fn validate(&self) -> QidResult<()> {
         require_non_empty("IGA access grant id", &self.id)?;
         require_non_empty("IGA access grant tenant_id", &self.tenant_id)?;

@@ -48,10 +48,7 @@ impl SqlRepository {
         code: &AuthorizationCode,
         cimd: bool,
     ) -> QidResult<()> {
-        crate::domain::validate_code_selectors(code)?;
-        if cimd != code.client_registration_id.is_none() {
-            return Err(crate::ownership::incorrect_code_identity());
-        }
+        crate::ownership::validate_code_creation(code, cimd)?;
         // The insert and the registration check form one statement, so a
         // client deleted between authentication and code creation leaves no
         // grant behind under a recycled public client id.
@@ -214,7 +211,6 @@ impl TokenRepository for SqlRepository {
         self.insert_authorization_code(code, false).await
     }
     async fn create_cimd_authorization_code(&self, code: &AuthorizationCode) -> QidResult<()> {
-        crate::ownership::validate_cimd_code(code)?;
         self.insert_authorization_code(code, true).await
     }
     async fn get_authorization_code(
@@ -231,12 +227,10 @@ impl TokenRepository for SqlRepository {
     }
 
     async fn mark_authorization_code_used(&self, code: &AuthorizationCode) -> QidResult<()> {
-        let stored = owned_code(self, code).await?;
-        crate::domain::validate_authz_code_reuse(&stored)?;
         let result =
-            sqlx::query("UPDATE authorization_codes SET used = 1, id_token_verified_claims = NULL, userinfo_verified_claims = NULL WHERE code_hash = $1 AND realm_id = $2 AND client_id = $3 AND user_id = $4 AND used = 0")
+            sqlx::query("UPDATE authorization_codes SET used = 1, id_token_verified_claims = NULL, userinfo_verified_claims = NULL WHERE code_hash = $1 AND realm_id = $2 AND client_id = $3 AND user_id = $4 AND client_registration_id IS NOT DISTINCT FROM $5 AND used = 0")
                 .bind(&code.code_hash).bind(&code.realm_id)
-                .bind(&code.client_id).bind(&code.user_id)
+                .bind(&code.client_id).bind(&code.user_id).bind(&code.client_registration_id)
                 .execute(&self.pool)
                 .await
                 .map_err(storage_to_qid_error)?;

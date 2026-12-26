@@ -155,7 +155,7 @@ impl TryFrom<IgaAccessGrantRow> for IgaAccessGrantRecord {
                 .map(super::stored_time)
                 .transpose()?,
             approval_ids: row.approval_ids_json.0,
-            revoked: super::stored_revoked(row.revoked)?,
+            revoked: super::stored_flag(row.revoked)?,
         };
         grant.validate()?;
         Ok(grant)
@@ -192,7 +192,7 @@ impl TryFrom<IgaJitPrivilegeGrantRow> for IgaJitPrivilegeGrantRecord {
             reason: row.reason,
             issued_at_epoch_seconds: super::stored_time(row.issued_at_epoch_seconds)?,
             expires_at_epoch_seconds: super::stored_time(row.expires_at_epoch_seconds)?,
-            revoked: super::stored_revoked(row.revoked)?,
+            revoked: super::stored_flag(row.revoked)?,
             constraints_json: row.constraints_json.0,
         };
         grant.validate()?;

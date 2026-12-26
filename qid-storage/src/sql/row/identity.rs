@@ -172,7 +172,7 @@ pub(in crate::sql) struct AuthCodeRow {
 impl TryFrom<AuthCodeRow> for AuthorizationCode {
     type Error = QidError;
     fn try_from(row: AuthCodeRow) -> QidResult<Self> {
-        Ok(Self {
+        let code = Self {
             id_token_verified_claims: selector(row.id_token_verified_claims)?,
             userinfo_verified_claims: selector(row.userinfo_verified_claims)?,
             code_hash: row.code_hash,
@@ -183,7 +183,7 @@ impl TryFrom<AuthCodeRow> for AuthorizationCode {
             redirect_uri: row.redirect_uri,
             state: row.state,
             nonce: row.nonce,
-            auth_time: row.auth_time.map(|value| value as u64),
+            auth_time: row.auth_time.map(super::stored_time).transpose()?,
             acr: row.acr,
             amr: row.amr.0,
             code_challenge: row.code_challenge,
@@ -191,12 +191,14 @@ impl TryFrom<AuthCodeRow> for AuthorizationCode {
             scopes: row.scopes.0,
             resource: row.resource.0,
             authorization_details: row.authorization_details.0,
-            expires_at: row.expires_at as u64,
-            used: row.used != 0,
-            created_at: row.created_at as u64,
+            expires_at: super::stored_time(row.expires_at)?,
+            used: super::stored_flag(row.used)?,
+            created_at: super::stored_time(row.created_at)?,
             session_id: row.session_id,
             dpop_jkt: row.dpop_jkt,
-        })
+        };
+        crate::domain::validate_authorization_code(&code)?;
+        Ok(code)
     }
 }
 
@@ -263,7 +265,7 @@ impl TryFrom<TokenFamilyRow> for TokenFamily {
             refresh_expires_at: super::stored_time(row.refresh_expires_at)?,
             session_id: row.session_id,
             pairwise_subject: row.pairwise_subject,
-            revoked: super::stored_revoked(row.revoked)?,
+            revoked: super::stored_flag(row.revoked)?,
         };
         crate::domain::validate_token_family(&family)?;
         Ok(family)
@@ -325,7 +327,7 @@ impl TryFrom<AccessTokenRow> for AccessToken {
             pairwise_subject: row.pairwise_subject,
             token_format: token_format_from_str(row.token_format.as_deref()),
             expires_at: super::stored_time(row.expires_at)?,
-            revoked: super::stored_revoked(row.revoked)?,
+            revoked: super::stored_flag(row.revoked)?,
             issued_at: super::stored_time(row.issued_at)?,
         };
         crate::domain::validate_access_token_times(&token).map_err(|_| QidError::Internal {

@@ -105,8 +105,13 @@ impl FileRepository {
 
 impl Store {
     pub(super) fn index_selectors(&mut self) -> QidResult<()> {
-        for code in self.authorization_codes.values() {
-            crate::domain::validate_code_selectors(code)?;
+        for (hash, code) in &self.authorization_codes {
+            if hash != &code.code_hash {
+                return Err(QidError::Config {
+                    message: "invalid stored authorization code binding".into(),
+                });
+            }
+            crate::domain::validate_authorization_code(code)?;
             self.selectors.add_code(code);
         }
         for family in self.token_families.values() {
@@ -123,11 +128,8 @@ impl FileRepository {
         code: &AuthorizationCode,
         cimd: bool,
     ) -> QidResult<()> {
-        crate::domain::validate_code_selectors(code)?;
+        crate::ownership::validate_code_creation(code, cimd)?;
         let mut store = self.store.write().await;
-        if cimd != code.client_registration_id.is_none() {
-            return Err(crate::ownership::incorrect_code_identity());
-        }
         if cimd {
             if store
                 .clients
@@ -316,7 +318,6 @@ impl TokenRepository for FileRepository {
         self.insert_authorization_code(code, false).await
     }
     async fn create_cimd_authorization_code(&self, code: &AuthorizationCode) -> QidResult<()> {
-        crate::ownership::validate_cimd_code(code)?;
         self.insert_authorization_code(code, true).await
     }
     async fn get_authorization_code(

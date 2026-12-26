@@ -6,12 +6,12 @@ fn stored_time(value: i64) -> QidResult<u64> {
     })
 }
 
-fn stored_revoked(value: i64) -> QidResult<bool> {
+fn stored_flag(value: i64) -> QidResult<bool> {
     match value {
         0 => Ok(false),
         1 => Ok(true),
         _ => Err(QidError::Internal {
-            message: "invalid stored revocation status".into(),
+            message: "invalid stored boolean flag".into(),
         }),
     }
 }

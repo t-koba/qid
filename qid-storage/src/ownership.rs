@@ -30,14 +30,6 @@ pub(super) fn client_registration_conflict(
     }
 }
 
-/// Refuse a code whose stated identity is inconsistent: a code backed by a
-/// registration must name one, and a CIMD code must not.
-pub(super) fn incorrect_code_identity() -> QidError {
-    QidError::Conflict {
-        message: "incorrect code identity".into(),
-    }
-}
-
 /// Refuse a CIMD code for a public client id that is already registered.
 pub(super) fn cimd_client_registered() -> QidError {
     QidError::Conflict {
@@ -106,13 +98,21 @@ pub(super) fn ensure_row_present(
     Ok(())
 }
 
-pub(super) fn validate_cimd_code(code: &qid_core::models::AuthorizationCode) -> QidResult<()> {
-    if code.client_registration_id.is_some()
-        || qid_core::oauth::cimd::identifier(&code.client_id).is_none()
-    {
-        return Err(QidError::Conflict {
-            message: "invalid CIMD client identity".into(),
-        });
+pub(super) fn validate_code_creation(
+    code: &qid_core::models::AuthorizationCode,
+    cimd: bool,
+) -> QidResult<()> {
+    crate::domain::validate_authorization_code(code)?;
+    match (cimd, &code.client_registration_id) {
+        (false, Some(_)) => Ok(()),
+        (true, None) if qid_core::oauth::cimd::identifier(&code.client_id).is_some() => Ok(()),
+        _ => Err(QidError::Conflict {
+            message: if cimd {
+                "invalid CIMD client identity"
+            } else {
+                "incorrect code identity"
+            }
+            .into(),
+        }),
     }
-    Ok(())
 }

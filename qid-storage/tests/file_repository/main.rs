@@ -1,6 +1,6 @@
 #![cfg(test)]
 
-use qid_core::models::{AuthorizationCode, CiamVerificationChallengeRecord, User};
+use qid_core::models::{CiamVerificationChallengeRecord, User};
 use qid_core::tenant::{RealmId, TenantId};
 use qid_storage::{
     AnyRepository, FileFlushMode, FileRepository, SiemDeliveryRecord, SiemDeliveryStatus,
@@ -31,6 +31,5 @@ async fn setup_at(path: std::path::PathBuf) -> Arc<FileRepository> {
 
 use qid_core::test_helpers::sample_cross_realm_client as sample_client;
 
-mod crud;
 mod durability;
 mod lifecycle;

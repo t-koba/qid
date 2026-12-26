@@ -103,11 +103,12 @@ pub fn refresh_token_consumed(family_id: &str) -> QidError {
 }
 
 /// Both storage formats must round-trip the same OAuth timestamps.
+fn valid_oauth_times(start: u64, expires: u64, auth_time: Option<u64>) -> bool {
+    start < expires && timestamp_fits_signed(expires) && auth_time.is_none_or(timestamp_fits_signed)
+}
+
 pub(crate) fn validate_access_token_times(token: &AccessToken) -> QidResult<()> {
-    if token.issued_at >= token.expires_at
-        || !timestamp_fits_signed(token.expires_at)
-        || !token.auth_time.is_none_or(timestamp_fits_signed)
-    {
+    if !valid_oauth_times(token.issued_at, token.expires_at, token.auth_time) {
         return Err(QidError::BadRequest {
             message: "invalid access token timestamps".into(),
         });
@@ -205,7 +206,10 @@ pub(crate) fn validate_device_grant_decision(
 }
 
 pub fn auth_code_owner_matches(cur: &AuthorizationCode, exp: &AuthorizationCode) -> bool {
-    cur.realm_id == exp.realm_id && cur.client_id == exp.client_id && cur.user_id == exp.user_id
+    cur.realm_id == exp.realm_id
+        && cur.client_id == exp.client_id
+        && cur.client_registration_id == exp.client_registration_id
+        && cur.user_id == exp.user_id
 }
 
 /// Validate consent grant state validity (must not be revoked when storing).
@@ -495,22 +499,24 @@ pub(crate) fn audit_retention_stream_id(realm_id: Option<&str>) -> String {
     realm_id.map_or_else(|| "global".into(), |id| format!("realm:{id}"))
 }
 
-pub(crate) fn validate_code_selectors(code: &AuthorizationCode) -> QidResult<()> {
-    if (code.id_token_verified_claims.is_some() || code.userinfo_verified_claims.is_some())
-        && (code.used || i64::try_from(code.expires_at).is_err())
+pub(crate) fn validate_authorization_code(code: &AuthorizationCode) -> QidResult<()> {
+    if !valid_oauth_times(code.created_at, code.expires_at, code.auth_time)
+        || (code.used
+            && (code.id_token_verified_claims.is_some() || code.userinfo_verified_claims.is_some()))
     {
         return Err(QidError::Storage {
-            message: "selectors require an unused code with a finite deadline".into(),
+            message: "invalid authorization code lifetime or selectors".into(),
         });
     }
     Ok(())
 }
 
 pub(crate) fn validate_token_family(family: &TokenFamily) -> QidResult<()> {
-    if family.issued_at >= family.refresh_expires_at
-        || !timestamp_fits_signed(family.refresh_expires_at)
-        || !family.auth_time.is_none_or(timestamp_fits_signed)
-        || (family.revoked && family.userinfo_verified_claims.is_some())
+    if !valid_oauth_times(
+        family.issued_at,
+        family.refresh_expires_at,
+        family.auth_time,
+    ) || (family.revoked && family.userinfo_verified_claims.is_some())
     {
         return Err(QidError::Storage {
             message: "invalid token family lifetime or selector".into(),

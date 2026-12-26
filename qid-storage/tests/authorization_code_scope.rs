@@ -25,7 +25,7 @@ fn auth_code(hash: &str, realm: &str, client: &str, user: &str, now: u64) -> Aut
         amr: vec!["pwd".into()],
         code_challenge: Some("challenge".into()),
         code_challenge_method: Some("S256".into()),
-        scopes: vec!["openid".into()],
+        scopes: vec!["openid".into(), "profile".into()],
         resource: vec!["https://api.example.com".into()],
         authorization_details: Some(serde_json::json!([{"type": "example"}])),
         expires_at: now + 3600,
@@ -84,6 +84,14 @@ async fn assert_scope(repo: &impl Repository) {
     .await
     .unwrap();
     let mut expected = auth_code("code-b", "b", "client-b", "user-b", now);
+    let invalid = AuthorizationCode {
+        expires_at: u64::MAX,
+        ..expected.clone()
+    };
+    assert!(matches!(
+        repo.create_authorization_code(&invalid).await,
+        Err(QidError::Storage { .. })
+    ));
     expected.id_token_verified_claims =
         Some(serde_json::from_str(r#"{"claims":{"private_id":null}}"#).unwrap());
     expected.userinfo_verified_claims =
@@ -102,17 +110,28 @@ async fn assert_scope(repo: &impl Repository) {
     assert_row(repo, &expected).await;
     // A stale owner after the grant's pre-read cannot consume: realm, client
     // and user replacements are all NotFound and leave the row unchanged.
-    for (realm, client, user) in [
-        ("a", "client-b", "user-b"),
-        ("b", "other-client", "user-b"),
-        ("b", "client-b", "other-user"),
-    ] {
-        let foreign = AuthorizationCode {
-            realm_id: realm.into(),
-            client_id: client.into(),
-            user_id: user.into(),
+    for foreign in [
+        AuthorizationCode {
+            realm_id: "a".into(),
             ..expected.clone()
-        };
+        },
+        AuthorizationCode {
+            client_id: "other-client".into(),
+            ..expected.clone()
+        },
+        AuthorizationCode {
+            user_id: "other-user".into(),
+            ..expected.clone()
+        },
+        AuthorizationCode {
+            client_registration_id: Some("replacement".into()),
+            ..expected.clone()
+        },
+        AuthorizationCode {
+            client_registration_id: None,
+            ..expected.clone()
+        },
+    ] {
         assert!(
             matches!(
                 repo.mark_authorization_code_used(&foreign).await,
@@ -160,22 +179,10 @@ async fn assert_scope(repo: &impl Repository) {
         repo.mark_authorization_code_used(&race),
         repo.mark_authorization_code_used(&race)
     );
-    assert!(
-        first.is_ok() || second.is_ok(),
-        "at least one concurrent consume must succeed"
-    );
-    assert!(
-        first.is_err() || second.is_err(),
-        "at least one concurrent consume must be rejected"
-    );
-    for result in [first, second] {
-        if let Err(error) = result {
-            assert!(
-                matches!(error, QidError::BadRequest { .. }),
-                "unexpected concurrent loser error: {error:?}"
-            );
-        }
-    }
+    assert!(matches!(
+        (first, second),
+        (Ok(()), Err(QidError::BadRequest { .. })) | (Err(QidError::BadRequest { .. }), Ok(()))
+    ));
     let mut raced = race.clone();
     raced.used = true;
     assert_row(repo, &raced).await;
@@ -183,8 +190,18 @@ async fn assert_scope(repo: &impl Repository) {
 
 #[tokio::test]
 async fn authorization_code_consumption_is_owner_bound_file_and_sql() {
-    let sql = support::sql_repo().await;
+    let (sql, url) = support::sql_repo_with_url().await;
     assert_scope(&sql).await;
+    let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
+    sqlx::query("UPDATE authorization_codes SET expires_at = -1 WHERE code_hash = 'expired'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        sql.get_authorization_code("expired").await,
+        Err(QidError::Internal { .. })
+    ));
+    pool.close().await;
     sql.close().await;
     let file = support::file_repo("authorization-code-scope").await;
     assert_scope(&file).await;

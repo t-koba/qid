@@ -11,7 +11,7 @@ fn assertion_audience_requires_edge_config_audience() {
         decision: qid_core::config::PepDecisionConfig::default(),
         auth: qid_core::config::PepRegistrationAuthConfig::default(),
     };
-    let err = assertion_audience(&edge, &edge.name).unwrap_err();
+    let err = assertion_audience(&edge).unwrap_err();
     assert!(err.message().contains("must declare audience"));
 
     let edge = qid_core::config::PepRegistrationConfig {
@@ -19,7 +19,7 @@ fn assertion_audience_requires_edge_config_audience() {
         ..edge
     };
     assert_eq!(
-        assertion_audience(&edge, &edge.name).unwrap(),
+        assertion_audience(&edge).unwrap(),
         "urn:qid:pep:qpx:corp/egress-main"
     );
 }

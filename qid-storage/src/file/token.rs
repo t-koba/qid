@@ -169,57 +169,6 @@ impl FileRepository {
         drop(store);
         self.save().await
     }
-
-    async fn decide_device_authorization_grant(
-        &self,
-        user_code: &str,
-        user_id: &str,
-        decided_at: u64,
-        approved: bool,
-    ) -> QidResult<()> {
-        let mut store = self.store.write().await;
-        let snapshot = unique_match(
-            store
-                .device_authorization_grants
-                .values()
-                .filter(|grant| grant.user_code == user_code),
-            "ambiguous device user code",
-        )?
-        .cloned()
-        .ok_or(QidError::NotFound {
-            resource: crate::domain::resource::DEVICE_AUTHORIZATION_GRANT.into(),
-        })?;
-        crate::domain::GrantState::from(&snapshot).require_pending(decided_at)?;
-        if !snapshot
-            .client_registration_id
-            .as_deref()
-            .filter(|id| !id.is_empty())
-            .and_then(|id| store.clients.get(id))
-            .is_some_and(|client| {
-                client.realm_id == snapshot.realm_id && client.client_id == snapshot.client_id
-            })
-        {
-            return Err(crate::ownership::client_registration_conflict(
-                snapshot.client_registration_id.as_deref(),
-                &snapshot.client_id,
-                &snapshot.realm_id,
-            ));
-        }
-        let grant = store
-            .device_authorization_grants
-            .get_mut(&snapshot.device_code_hash)
-            .ok_or_else(|| QidError::Internal {
-                message: "inconsistent device grant key".into(),
-            })?;
-        grant.user_id = Some(user_id.to_string());
-        if approved {
-            grant.approved_at = Some(decided_at);
-        } else {
-            grant.denied_at = Some(decided_at);
-        }
-        drop(store);
-        self.save().await
-    }
 }
 
 #[async_trait]
@@ -625,34 +574,74 @@ impl TokenRepository for FileRepository {
         user_code: &str,
     ) -> QidResult<Option<DeviceAuthorizationGrant>> {
         let store = self.store.read().await;
-        Ok(unique_match(
-            store
+        Ok(store
+            .device_authorization_grants
+            .values()
+            .find(|g| g.user_code == user_code)
+            .cloned())
+    }
+
+    async fn decide_device_authorization_grant(
+        &self,
+        hash: &str,
+        user_code: &str,
+        user_id: &str,
+        decided_at: u64,
+        approved: bool,
+    ) -> QidResult<()> {
+        let repo = self.clone();
+        let hash = hash.to_owned();
+        let code = user_code.to_owned();
+        let user = user_id.to_owned();
+        tokio::spawn(async move {
+            let guard = match repo.flush_mode {
+                FileFlushMode::Immediate => Some(repo.save_lock.lock().await),
+                FileFlushMode::Interval(_) => None,
+            };
+            let mut store = repo.store.write().await;
+            let snapshot = crate::domain::pending_device(
+                store.device_authorization_grants.get(&hash),
+                &code,
+                decided_at,
+            )?;
+            if !snapshot
+                .client_registration_id
+                .as_deref()
+                .filter(|id| !id.is_empty())
+                .and_then(|id| store.clients.get(id))
+                .is_some_and(|client| {
+                    client.realm_id == snapshot.realm_id && client.client_id == snapshot.client_id
+                })
+            {
+                return Err(crate::ownership::client_registration_conflict(
+                    snapshot.client_registration_id.as_deref(),
+                    &snapshot.client_id,
+                    &snapshot.realm_id,
+                ));
+            }
+            let grant = store
                 .device_authorization_grants
-                .values()
-                .filter(|g| g.user_code == user_code),
-            "ambiguous device user code",
-        )?
-        .cloned())
-    }
-
-    async fn approve_device_authorization_grant(
-        &self,
-        user_code: &str,
-        user_id: &str,
-        approved_at: u64,
-    ) -> QidResult<()> {
-        self.decide_device_authorization_grant(user_code, user_id, approved_at, true)
-            .await
-    }
-
-    async fn deny_device_authorization_grant(
-        &self,
-        user_code: &str,
-        user_id: &str,
-        denied_at: u64,
-    ) -> QidResult<()> {
-        self.decide_device_authorization_grant(user_code, user_id, denied_at, false)
-            .await
+                .get_mut(&hash)
+                .ok_or_else(|| QidError::Internal {
+                    message: "inconsistent device grant key".into(),
+                })?;
+            grant.user_id = Some(user);
+            grant.approved_at = approved.then_some(decided_at);
+            grant.denied_at = (!approved).then_some(decided_at);
+            if let Err(error) = repo.persist_account_store(guard.as_ref(), &store).await {
+                if let Some(grant) = store.device_authorization_grants.get_mut(&hash) {
+                    grant.user_id = None;
+                    grant.approved_at = None;
+                    grant.denied_at = None;
+                }
+                return Err(error);
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|error| QidError::Internal {
+            message: format!("device decision persistence failed: {error}"),
+        })?
     }
 
     async fn record_pending_poll(

@@ -228,26 +228,15 @@ pub trait TokenRepository: Send + Sync + 'static {
         &self,
         user_code: &str,
     ) -> QidResult<Option<DeviceAuthorizationGrant>>;
-    /// Approve a pending grant exactly once: the first caller becomes its
-    /// owner. A grant that already has an approver, is consumed, is expired
-    /// at `approved_at`, or whose client registration is not registered is
-    /// refused with `Conflict` and left unchanged; an unknown `user_code` is
-    /// `NotFound`. The check and write form one atomic transition, so a
-    /// later approver cannot replace the first one before the device redeems
-    /// its code.
-    async fn approve_device_authorization_grant(
+    /// Only the reviewed instance of a live, pending, registered grant can
+    /// be approved or denied. A reused user code cannot carry a decision.
+    async fn decide_device_authorization_grant(
         &self,
+        hash: &str,
         user_code: &str,
         user_id: &str,
-        approved_at: u64,
-    ) -> QidResult<()>;
-    /// Deny a pending live grant exactly once. The check and write are one
-    /// atomic transition, so an approval and denial cannot both win.
-    async fn deny_device_authorization_grant(
-        &self,
-        user_code: &str,
-        user_id: &str,
-        denied_at: u64,
+        decided_at: u64,
+        approved: bool,
     ) -> QidResult<()>;
     /// Pace a previously observed pending grant. A concurrent decision leaves
     /// the pending response unchanged and does not update the grant.

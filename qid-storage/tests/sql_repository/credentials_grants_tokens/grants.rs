@@ -34,9 +34,15 @@ async fn test_device_authorization_grant_crud() {
         .await
         .expect("store device grant failed");
 
-    repo.approve_device_authorization_grant("QID-DEVICE", "user-device", 1200)
-        .await
-        .unwrap();
+    repo.decide_device_authorization_grant(
+        "device-code-hash",
+        "QID-DEVICE",
+        "user-device",
+        1200,
+        true,
+    )
+    .await
+    .unwrap();
     let approved = repo
         .get_device_authorization_grant("device-code-hash")
         .await

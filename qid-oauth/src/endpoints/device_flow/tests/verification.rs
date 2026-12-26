@@ -14,6 +14,7 @@ fn verification_submission_serializes_json_without_script_injection() {
         &[hostile.to_string()],
         &[hostile.to_string()],
         hostile,
+        "grant",
     );
     assert_eq!(page.matches("<script>").count(), 1);
     assert_eq!(page.matches("</script>").count(), 1);
@@ -30,7 +31,7 @@ fn verification_submission_serializes_json_without_script_injection() {
     assert_eq!(actual_path, approval_path);
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&body).unwrap(),
-        serde_json::json!({"user_code": hostile})
+        serde_json::json!({"user_code": hostile, "grant_id":"grant"})
     );
 }
 
@@ -159,7 +160,7 @@ async fn verification_payload_approves_authenticated_session_then_redeems_device
     );
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&body).unwrap(),
-        serde_json::json!({"user_code": authorization["user_code"]})
+        serde_json::json!({"grant_id": qid_core::util::sha256_base64url(authorization["device_code"].as_str().unwrap()), "user_code": authorization["user_code"]})
     );
     let sessions = SessionManager::new(repo.clone(), 60, 24);
     let active = sessions

@@ -2380,7 +2380,9 @@ the context to another user, and never changes the grant. It also returns the
 optional `binding_message` stored from CIBA initiation when one was supplied, so
 the user can compare the client's anti-phishing message with the request; the
 field is omitted when no message was stored. The device decision POSTs accept
-`{"user_code":"..."}`; the CIBA decision POSTs accept
+`{"user_code":"...","grant_id":"..."}` from the verification page. The opaque
+`grant_id` binds the decision to the displayed request, even if the short user
+code is later reused. The CIBA decision POSTs accept
 `{"auth_req_id":"...","user_id":"..."}`. Both require the matching live
 browser session in the grant's realm, and the CIBA `user_id` must match its bound
 login hint. Approval and denial are mutually exclusive terminal decisions, and

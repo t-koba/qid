@@ -107,38 +107,25 @@ impl SqlRepository {
         Ok(())
     }
 
-    async fn decide_device_authorization_grant(
+    async fn lock_device(
         &self,
-        user_code: &str,
-        user_id: &str,
-        decided_at: u64,
-        approved: bool,
-    ) -> QidResult<()> {
-        let result = sqlx::query(
-            "UPDATE device_authorization_grants SET user_id = $1, approved_at = CASE WHEN $4 THEN $2 ELSE NULL END, denied_at = CASE WHEN $4 THEN NULL ELSE $2 END WHERE user_code = $3 AND user_id IS NULL AND approved_at IS NULL AND denied_at IS NULL AND consumed = 0 AND created_at <= $2 AND expires_at > $2 AND EXISTS (SELECT 1 FROM clients WHERE id <> '' AND id = device_authorization_grants.client_registration_id AND realm_id = device_authorization_grants.realm_id AND client_id = device_authorization_grants.client_id)",
-        )
-        .bind(user_id)
-        .bind(i64::try_from(decided_at).map_err(|_| QidError::Conflict { message: "grant decision time out of range".into() })?)
-        .bind(user_code)
-        .bind(approved)
-        .execute(&self.pool)
-        .await
-        .map_err(storage_to_qid_error)?;
-        if result.rows_affected() == 1 {
-            return Ok(());
-        }
-        let grant = self
-            .get_device_authorization_grant_by_user_code(user_code)
-            .await?
-            .ok_or(QidError::NotFound {
-                resource: crate::domain::resource::DEVICE_AUTHORIZATION_GRANT.to_string(),
-            })?;
-        crate::domain::GrantState::from(&grant).require_pending(decided_at)?;
-        Err(crate::ownership::client_registration_conflict(
-            grant.client_registration_id.as_deref(),
-            &grant.client_id,
-            &grant.realm_id,
-        ))
+        connection: &mut sqlx::AnyConnection,
+        hash: &str,
+    ) -> QidResult<Option<DeviceAuthorizationGrant>> {
+        let select = match self.database_kind {
+            SqlDatabaseKind::Sqlite => {
+                "SELECT * FROM device_authorization_grants WHERE device_code_hash = $1"
+            }
+            SqlDatabaseKind::Postgres => {
+                "SELECT * FROM device_authorization_grants WHERE device_code_hash = $1 FOR UPDATE"
+            }
+        };
+        let row: Option<DeviceAuthorizationGrantRow> = sqlx::query_as(select)
+            .bind(hash)
+            .fetch_optional(connection)
+            .await
+            .map_err(storage_to_qid_error)?;
+        row.map(TryInto::try_into).transpose()
     }
 
     async fn lock_backchannel(
@@ -692,24 +679,38 @@ impl TokenRepository for SqlRepository {
         row.map(TryInto::try_into).transpose()
     }
 
-    async fn approve_device_authorization_grant(
+    async fn decide_device_authorization_grant(
         &self,
+        hash: &str,
         user_code: &str,
         user_id: &str,
-        approved_at: u64,
+        decided_at: u64,
+        approved: bool,
     ) -> QidResult<()> {
-        self.decide_device_authorization_grant(user_code, user_id, approved_at, true)
-            .await
-    }
-
-    async fn deny_device_authorization_grant(
-        &self,
-        user_code: &str,
-        user_id: &str,
-        denied_at: u64,
-    ) -> QidResult<()> {
-        self.decide_device_authorization_grant(user_code, user_id, denied_at, false)
-            .await
+        let mut tx = self
+            .begin_write("BEGIN ISOLATION LEVEL READ COMMITTED")
+            .await?;
+        let current = self.lock_device(&mut tx, hash).await?;
+        let grant = crate::domain::pending_device(current.as_ref(), user_code, decided_at)?;
+        // The decision precedes the signed-storage expiry.
+        let result=sqlx::query(
+            "UPDATE device_authorization_grants SET user_id=$1, approved_at=$2, denied_at=$3
+             WHERE device_code_hash=$4 AND EXISTS (SELECT 1 FROM clients WHERE id <> ''
+             AND id=device_authorization_grants.client_registration_id
+             AND realm_id=device_authorization_grants.realm_id AND client_id=device_authorization_grants.client_id)",
+        )
+        .bind(user_id)
+        .bind(approved.then_some(decided_at as i64))
+        .bind((!approved).then_some(decided_at as i64))
+        .bind(hash).execute(&mut *tx).await.map_err(storage_to_qid_error)?;
+        if result.rows_affected() != 1 {
+            return Err(crate::ownership::client_registration_conflict(
+                grant.client_registration_id.as_deref(),
+                &grant.client_id,
+                &grant.realm_id,
+            ));
+        }
+        tx.commit().await.map_err(storage_to_qid_error)
     }
 
     async fn record_pending_poll(
@@ -779,21 +780,9 @@ impl TokenRepository for SqlRepository {
         let mut tx = self
             .begin_write("BEGIN ISOLATION LEVEL READ COMMITTED")
             .await?;
-        let lock = match self.database_kind {
-            SqlDatabaseKind::Postgres => " FOR UPDATE",
-            SqlDatabaseKind::Sqlite => "",
-        };
         let (query, hash) = match &target {
             crate::GrantKey::Device(hash) => {
-                let select = AssertSqlSafe(format!(
-                    "SELECT * FROM device_authorization_grants WHERE device_code_hash = $1{lock}"
-                ));
-                let row: Option<DeviceAuthorizationGrantRow> = sqlx::query_as(select)
-                    .bind(hash)
-                    .fetch_optional(&mut *tx)
-                    .await
-                    .map_err(storage_to_qid_error)?;
-                let grant = row.map(DeviceAuthorizationGrant::try_from).transpose()?;
+                let grant = self.lock_device(&mut tx, hash).await?;
                 target.check_redemption(grant.as_ref().map(Into::into), user, now)?;
                 (
                     "UPDATE device_authorization_grants SET consumed = 1 WHERE device_code_hash = $1",

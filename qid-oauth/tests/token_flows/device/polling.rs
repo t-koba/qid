@@ -148,7 +148,7 @@ async fn approval_polling_flow(ciba: bool) {
     let approval = if ciba {
         serde_json::json!({ "auth_req_id": secret, "user_id": user_id })
     } else {
-        serde_json::json!({ "user_code": authorization["user_code"], "user_id": user_id })
+        device_decision(&authorization)
     };
     assert_eq!(
         approve(
@@ -266,14 +266,13 @@ async fn denial_polling_flow(ciba: bool) {
         .as_str()
         .unwrap()
         .to_string();
-    let user_code = authorization["user_code"].as_str().map(ToOwned::to_owned);
 
     let session = create_session(&state, user_id, (15, 1), &[]).await;
     let cookie_name = &state.config.realms[0].sessions.browser.cookie_name;
     let denial = if ciba {
         serde_json::json!({ "auth_req_id": credential, "user_id": user_id })
     } else {
-        serde_json::json!({ "user_code": user_code.unwrap() })
+        device_decision(&authorization)
     };
     let response = deny(
         app.clone(),
@@ -707,7 +706,8 @@ pub(super) async fn resource_bound_polling_flow(ciba: bool, require_proof: bool)
     let approval = if ciba {
         serde_json::json!({"auth_req_id": secret, "user_id": "bound-user", "resource": "https://api.example.com/other", "scope": "admin", "audience": "api://other"})
     } else {
-        serde_json::json!({"user_code": authorization["user_code"], "resource": "https://api.example.com/other", "scope": "admin", "audience": "api://other"})
+        let decision = device_decision(&authorization);
+        serde_json::json!({"grant_id": decision["grant_id"], "user_code": authorization["user_code"], "resource": "https://api.example.com/other", "scope": "admin", "audience": "api://other"})
     };
     let request = Request::builder()
         .method(Method::POST)

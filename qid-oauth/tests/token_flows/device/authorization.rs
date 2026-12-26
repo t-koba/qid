@@ -432,7 +432,7 @@ async fn device_browser_verification_and_approval_use_grant_realm_feature_flag()
         .unwrap();
     let session = create_session(&state, "device-flag-user", (60, 24), &[]).await;
     let cookie_name = &state.config.realms[0].sessions.browser.cookie_name;
-    let approval_body = serde_json::json!({ "user_code": user_code });
+    let approval_body = device_decision(&authorization);
     let disabled_approval = approve(
         disabled_app,
         &state.paths.device_authorization,
@@ -513,7 +513,7 @@ async fn device_approval_from_a_second_same_realm_session_conflicts() {
     assert!(state.repo.get_session(&second.id).await.unwrap().is_some());
 
     let cookie_name = &state.config.realms[0].sessions.browser.cookie_name;
-    let approval_body = serde_json::json!({ "user_code": &user_code });
+    let approval_body = device_decision(&authorization);
 
     let first_response = approve(
         app.clone(),

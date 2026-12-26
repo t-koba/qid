@@ -235,7 +235,7 @@ async fn grant_flow(repo: Arc<SqlRepository>, ciba: bool) {
     let approval = if ciba {
         json!({"auth_req_id": secret, "user_id": user})
     } else {
-        json!({"user_code": authorization["user_code"]})
+        json!({"grant_id": qid_core::util::sha256_base64url(authorization["device_code"].as_str().unwrap()), "user_code": authorization["user_code"]})
     };
     let request = Request::builder()
         .method(Method::POST)

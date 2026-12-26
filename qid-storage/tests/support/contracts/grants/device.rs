@@ -67,9 +67,15 @@ where
         .expect("store initial device grant");
     let target = qid_storage::GrantKey::Device(incumbent.device_code_hash.clone());
     assert_poll_pacing(repo, target.clone()).await;
-    repo.approve_device_authorization_grant(&incumbent.user_code, "user-device-contract", 1200)
-        .await
-        .expect("approve initial device grant");
+    repo.decide_device_authorization_grant(
+        &incumbent.device_code_hash,
+        &incumbent.user_code,
+        "user-device-contract",
+        1200,
+        true,
+    )
+    .await
+    .expect("approve initial device grant");
     // A delayed poll after approval must leave the recorded pacing unchanged.
     repo.record_pending_poll(target.clone(), 1201)
         .await
@@ -249,11 +255,39 @@ where
         .await
         .expect("store pending device grant");
 
-    repo.approve_device_authorization_grant(&grant.user_code, "device-approval-first", 1200)
-        .await
-        .expect("first approval must succeed");
+    for (hash, code) in [
+        ("previous-grant", grant.user_code.as_str()),
+        (grant.device_code_hash.as_str(), "other-code"),
+    ] {
+        assert!(matches!(
+            repo.decide_device_authorization_grant(
+                hash,
+                code,
+                "device-approval-first",
+                1199,
+                false
+            )
+            .await,
+            Err(QidError::NotFound { .. })
+        ));
+    }
+    repo.decide_device_authorization_grant(
+        &grant.device_code_hash,
+        &grant.user_code,
+        "device-approval-first",
+        1200,
+        true,
+    )
+    .await
+    .expect("first approval must succeed");
     let error = repo
-        .approve_device_authorization_grant(&grant.user_code, "device-approval-second", 1300)
+        .decide_device_authorization_grant(
+            &grant.device_code_hash,
+            &grant.user_code,
+            "device-approval-second",
+            1300,
+            true,
+        )
         .await
         .expect_err("second approval must conflict");
     assert!(
@@ -280,9 +314,15 @@ where
     repo.store_device_authorization_grant(&denial_grant)
         .await
         .expect("store pending device denial grant");
-    repo.deny_device_authorization_grant(&denial_grant.user_code, "device-approval-first", 1500)
-        .await
-        .expect("first denial must succeed");
+    repo.decide_device_authorization_grant(
+        &denial_grant.device_code_hash,
+        &denial_grant.user_code,
+        "device-approval-first",
+        1500,
+        false,
+    )
+    .await
+    .expect("first denial must succeed");
     let denied = repo
         .get_device_authorization_grant_by_user_code(&denial_grant.user_code)
         .await
@@ -292,17 +332,21 @@ where
     assert_eq!(denied.approved_at, None);
     assert_eq!(denied.denied_at, Some(1500));
     for error in [
-        repo.approve_device_authorization_grant(
+        repo.decide_device_authorization_grant(
+            &denial_grant.device_code_hash,
             &denial_grant.user_code,
             "device-approval-second",
             1600,
+            true,
         )
         .await
         .expect_err("approval after denial must conflict"),
-        repo.deny_device_authorization_grant(
+        repo.decide_device_authorization_grant(
+            &denial_grant.device_code_hash,
             &denial_grant.user_code,
             "device-approval-second",
             1700,
+            false,
         )
         .await
         .expect_err("second denial must conflict"),
@@ -342,19 +386,23 @@ where
     let (first, second) = tokio::join!(
         async {
             first_barrier.wait().await;
-            repo.approve_device_authorization_grant(
+            repo.decide_device_authorization_grant(
+                &concurrent_grant.device_code_hash,
                 &concurrent_grant.user_code,
                 "device-approval-first",
                 2200,
+                true,
             )
             .await
         },
         async {
             second_barrier.wait().await;
-            repo.deny_device_authorization_grant(
+            repo.decide_device_authorization_grant(
+                &concurrent_grant.device_code_hash,
                 &concurrent_grant.user_code,
                 "device-approval-second",
                 2300,
+                false,
             )
             .await
         },
@@ -385,10 +433,12 @@ where
     assert!(!stored.consumed);
 
     let error = repo
-        .approve_device_authorization_grant(
+        .decide_device_authorization_grant(
+            "DEVICE-APPROVAL-UNKNOWN",
             "DEVICE-APPROVAL-UNKNOWN",
             "device-approval-second",
             1400,
+            true,
         )
         .await
         .expect_err("approval of an unknown user code must fail");
@@ -455,7 +505,13 @@ where
         .await
         .expect("store expired grant");
     let error = repo
-        .approve_device_authorization_grant(&expired.user_code, "device-liveness-user", 1200)
+        .decide_device_authorization_grant(
+            &expired.device_code_hash,
+            &expired.user_code,
+            "device-liveness-user",
+            1200,
+            true,
+        )
         .await
         .expect_err("expired grant must not approve");
     assert!(
@@ -479,14 +535,26 @@ where
             .await,
         Err(qid_core::QidError::Unauthorized { .. })
     ));
-    repo.approve_device_authorization_grant(&consumed.user_code, "device-liveness-user", 1100)
-        .await
-        .unwrap();
+    repo.decide_device_authorization_grant(
+        &consumed.device_code_hash,
+        &consumed.user_code,
+        "device-liveness-user",
+        1100,
+        true,
+    )
+    .await
+    .unwrap();
     repo.consume_approved_grant(key, "device-liveness-user", 1101)
         .await
         .unwrap();
     let error = repo
-        .approve_device_authorization_grant(&consumed.user_code, "device-liveness-user", 1200)
+        .decide_device_authorization_grant(
+            &consumed.device_code_hash,
+            &consumed.user_code,
+            "device-liveness-user",
+            1200,
+            true,
+        )
         .await
         .expect_err("consumed grant must not approve");
     assert!(
@@ -509,7 +577,13 @@ where
         .await
         .expect("delete client");
     let error = repo
-        .approve_device_authorization_grant(&orphan.user_code, "device-liveness-user", 1200)
+        .decide_device_authorization_grant(
+            &orphan.device_code_hash,
+            &orphan.user_code,
+            "device-liveness-user",
+            1200,
+            true,
+        )
         .await
         .expect_err("orphaned grant must not approve");
     assert!(
@@ -530,7 +604,13 @@ where
         .await
         .expect("store unregistered grant");
     let error = repo
-        .approve_device_authorization_grant(&unregistered.user_code, "device-liveness-user", 1200)
+        .decide_device_authorization_grant(
+            &unregistered.device_code_hash,
+            &unregistered.user_code,
+            "device-liveness-user",
+            1200,
+            true,
+        )
         .await
         .expect_err("unregistered grant must not approve");
     match error {

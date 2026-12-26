@@ -6,8 +6,12 @@ use super::*;
 pub(in crate::file) fn index_loaded_store(store: &mut Store) -> QidResult<()> {
     store.dcr_rebuild_index();
     store.index_selectors()?;
+    let mut codes = std::collections::HashSet::new();
     for (id, g) in &store.device_authorization_grants {
-        if id != &g.device_code_hash || crate::domain::GrantState::from(g).validate().is_err() {
+        if !codes.insert(&g.user_code)
+            || id != &g.device_code_hash
+            || crate::domain::GrantState::from(g).validate().is_err()
+        {
             return Err(QidError::Config {
                 message: "invalid stored device grant binding or time".into(),
             });

@@ -49,6 +49,7 @@ pub struct DeviceAuthorizationResponse {
 
 #[derive(Debug, Deserialize)]
 pub struct DeviceAuthorizationApprovalRequest {
+    pub grant_id: String,
     pub user_code: String,
 }
 
@@ -304,6 +305,7 @@ pub async fn device_verification_page<R: Repository>(
             &grant.scopes,
             &grant.resource,
             &grant.user_code,
+            &grant.device_code_hash,
         ),
         None => verification_code_entry_page(&state.paths.device_verification),
     };
@@ -324,13 +326,14 @@ fn verification_page_for_grant(
     scopes: &[String],
     resource: &[String],
     user_code: &str,
+    grant_id: &str,
 ) -> String {
     // JSON supplies JavaScript string escaping; escaping '<' also prevents an
     // embedded value from closing the HTML script element.
     let decision_request = serde_json::json!({
         "approve_path": approval_path,
         "deny_path": denial_path,
-        "body": {"user_code": user_code},
+        "body": {"user_code": user_code, "grant_id": grant_id},
     })
     .to_string()
     .replace('<', "\\u003c")
@@ -393,8 +396,9 @@ async fn decide_device_authorization<R: Repository>(
 ) -> QidResult<()> {
     let grant = state
         .repo
-        .get_device_authorization_grant_by_user_code(&req.user_code)
+        .get_device_authorization_grant(&req.grant_id)
         .await?
+        .filter(|g| g.user_code == req.user_code)
         .ok_or_else(|| QidError::NotFound {
             resource: "device authorization grant".to_string(),
         })?;
@@ -448,25 +452,16 @@ async fn decide_device_authorization<R: Repository>(
         });
     }
 
-    if approved {
-        state
-            .repo
-            .approve_device_authorization_grant(
-                &req.user_code,
-                &user_id,
-                qid_core::util::now_seconds(),
-            )
-            .await?;
-    } else {
-        state
-            .repo
-            .deny_device_authorization_grant(
-                &req.user_code,
-                &user_id,
-                qid_core::util::now_seconds(),
-            )
-            .await?;
-    }
+    state
+        .repo
+        .decide_device_authorization_grant(
+            &req.grant_id,
+            &req.user_code,
+            &user_id,
+            qid_core::util::now_seconds(),
+            approved,
+        )
+        .await?;
     tracing::info!(
         target: "audit",
         event = "device_authorization.decision",

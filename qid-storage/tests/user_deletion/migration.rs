@@ -187,7 +187,7 @@ async fn sql_authentication_ownership_migration_drops_orphans_and_preserves_live
             .is_err()
     );
     assert!(
-        repo.approve_device_authorization_grant("pending", "missing", 200)
+        repo.decide_device_authorization_grant("pending", "pending", "missing", 200, true)
             .await
             .is_err()
     );

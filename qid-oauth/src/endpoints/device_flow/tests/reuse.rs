@@ -339,6 +339,7 @@ async fn reregistered_client_browser_verification_refuses_swept_grant() {
     let stale = approve_device_authorization(
         &state,
         &DeviceAuthorizationApprovalRequest {
+            grant_id: qid_core::util::sha256_base64url("reuse-device-code-stale-page"),
             user_code: "STALE-PAGE".into(),
         },
         &headers,
@@ -352,6 +353,7 @@ async fn reregistered_client_browser_verification_refuses_swept_grant() {
     approve_device_authorization(
         &state,
         &DeviceAuthorizationApprovalRequest {
+            grant_id: qid_core::util::sha256_base64url("reuse-device-code-live-page"),
             user_code: "LIVE-PAGE".into(),
         },
         &headers,

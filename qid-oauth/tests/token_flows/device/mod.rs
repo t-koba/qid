@@ -1,5 +1,12 @@
 use super::common::*;
 
+fn device_decision(authorization: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "grant_id": qid_core::util::sha256_base64url(authorization["device_code"].as_str().unwrap()),
+        "user_code": authorization["user_code"]
+    })
+}
+
 async fn create_session(
     state: &SharedState<SqlRepository>,
     user_id: &str,
@@ -206,7 +213,7 @@ async fn bound_grant_client_mismatch(ciba: bool) {
     let approval = if ciba {
         serde_json::json!({ "auth_req_id": secret, "user_id": user_id })
     } else {
-        serde_json::json!({ "user_code": authorization["user_code"], "user_id": user_id })
+        device_decision(&authorization)
     };
     assert_eq!(
         approve(
@@ -387,7 +394,7 @@ async fn default_scope_tokenization_flow(ciba: bool) {
     let approval = if ciba {
         serde_json::json!({"auth_req_id": secret, "user_id": format!("{client_id}-user")})
     } else {
-        serde_json::json!({"user_code": authorization["user_code"], "user_id": format!("{client_id}-user")})
+        device_decision(&authorization)
     };
     assert_eq!(
         approve(
@@ -501,7 +508,7 @@ async fn mtls_bound_polling_flow(ciba: bool) {
     let approval = if ciba {
         serde_json::json!({"auth_req_id": secret, "user_id": format!("{client_id}-user")})
     } else {
-        serde_json::json!({"user_code": authorization["user_code"], "user_id": format!("{client_id}-user")})
+        device_decision(&authorization)
     };
     assert_eq!(
         approve(

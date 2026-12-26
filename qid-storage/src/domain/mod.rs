@@ -433,6 +433,20 @@ impl crate::GrantKey {
     }
 }
 
+pub(crate) fn pending_device<'a>(
+    current: Option<&'a DeviceAuthorizationGrant>,
+    code: &str,
+    now: u64,
+) -> QidResult<&'a DeviceAuthorizationGrant> {
+    let grant = current
+        .filter(|g| g.user_code == code)
+        .ok_or_else(|| QidError::NotFound {
+            resource: resource::DEVICE_AUTHORIZATION_GRANT.into(),
+        })?;
+    GrantState::from(grant).require_pending(now)?;
+    Ok(grant)
+}
+
 pub(crate) fn decide_backchannel(
     current: Option<&mut BackchannelAuthenticationGrant>,
     user: &str,

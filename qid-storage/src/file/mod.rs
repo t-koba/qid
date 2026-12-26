@@ -290,20 +290,42 @@ impl FileRepository {
         select(&store).cloned()
     }
 
-    /// Create-only ID insert under the exclusive lock, then persist the store.
+    /// Create-only ID insert persisted in one spawned critical section, so a
+    /// failed write rolls the record back instead of publishing it.
     async fn insert_id_if_absent<T>(
         &self,
         select: fn(&mut Store) -> &mut HashMap<String, T>,
         id: String,
         record: T,
         conflict: impl FnOnce() -> String,
-    ) -> QidResult<()> {
-        let mut store = self.store.write().await;
-        let map = select(&mut store);
-        reject_duplicate_id(map.contains_key(&id), conflict)?;
-        map.insert(id, record);
-        drop(store);
-        self.save().await
+    ) -> QidResult<()>
+    where
+        T: Send + 'static,
+    {
+        // The conflict text is pure formatting; computing it here lets the
+        // spawned task own a plain String instead of a borrowed closure.
+        let conflict = conflict();
+        let repo = self.clone();
+        tokio::spawn(async move {
+            let save_guard = match repo.flush_mode {
+                FileFlushMode::Immediate => Some(repo.save_lock.lock().await),
+                FileFlushMode::Interval(_) => None,
+            };
+            let mut store = repo.store.write().await;
+            {
+                let map = select(&mut store);
+                reject_duplicate_id(map.contains_key(&id), || conflict.clone())?;
+                map.insert(id.clone(), record);
+            }
+            repo.persist_after_insert(save_guard.as_ref(), &mut store, move |store| {
+                select(store).remove(&id);
+            })
+            .await
+        })
+        .await
+        .map_err(|error| QidError::Internal {
+            message: format!("record insert task failed: {error}"),
+        })?
     }
 
     /// Refuse creation against a client registration that is gone. Callers

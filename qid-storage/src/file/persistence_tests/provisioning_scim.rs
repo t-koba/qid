@@ -566,3 +566,31 @@ async fn grant_insert_restores_the_file_after_post_rename_failure() {
     assert_eq!(tokio::fs::read(&file.0).await.unwrap(), before);
     repo.store_par_request(&par).await.unwrap();
 }
+
+#[tokio::test]
+async fn device_registration_rolls_back_failed_immediate_write() {
+    let (file, repo) = TestFile::new().await;
+    repo.migrate().await.unwrap();
+    let before = tokio::fs::read(&file.0).await.unwrap();
+    let device = Device {
+        id: "rollback-device-record".into(),
+        user_id: "user".into(),
+        realm_id: "test".into(),
+        device_name: None,
+        device_type: "browser".into(),
+        posture: vec![],
+        registered_at: 100,
+        last_seen_at: 100,
+    };
+    let outcome = fail_one_write(&repo, {
+        let repo = repo.clone();
+        let device = device.clone();
+        async move { repo.register_device(&device).await }
+    })
+    .await;
+    assert!(matches!(outcome, Err(QidError::Internal { .. })));
+    assert!(repo.get_device(&device.id).await.unwrap().is_none());
+    assert_eq!(tokio::fs::read(&file.0).await.unwrap(), before);
+    repo.register_device(&device).await.unwrap();
+    assert!(repo.get_device(&device.id).await.unwrap().is_some());
+}

@@ -77,12 +77,23 @@ impl WorkloadRepository for SqlRepository {
 
     async fn store_workload_certificate(&self, certificate: &WorkloadCertificate) -> QidResult<()> {
         certificate.validate()?;
-        let workload: Option<(String, String)> =
-            sqlx::query_as("SELECT realm_id, spiffe_id FROM workload_identities WHERE id = $1")
-                .bind(&certificate.workload_id)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(storage_to_qid_error)?;
+        // History survives workload deletion, so no foreign key holds this
+        // binding stable between validation and the certificate write.
+        let mut tx = self
+            .begin_write("BEGIN ISOLATION LEVEL READ COMMITTED")
+            .await?;
+        let workload: Option<(String, String)> = sqlx::query_as(match self.database_kind {
+            SqlDatabaseKind::Sqlite => {
+                "SELECT realm_id, spiffe_id FROM workload_identities WHERE id = $1"
+            }
+            SqlDatabaseKind::Postgres => {
+                "SELECT realm_id, spiffe_id FROM workload_identities WHERE id = $1 FOR SHARE"
+            }
+        })
+        .bind(&certificate.workload_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(storage_to_qid_error)?;
         certificate.validate_workload_identity_binding(
             workload
                 .as_ref()
@@ -107,7 +118,7 @@ impl WorkloadRepository for SqlRepository {
         .bind(certificate.not_before as i64)
         .bind(certificate.not_after as i64)
         .bind(certificate.revoked_at.map(|value| value as i64))
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(|error| {
             unique_violation_to_qid_error(error, || QidError::BadRequest {
@@ -117,7 +128,8 @@ impl WorkloadRepository for SqlRepository {
         crate::ownership::ensure_upsert_applied(
             result.rows_affected(),
             crate::domain::conflict::workload_certificate_conflict,
-        )
+        )?;
+        tx.commit().await.map_err(storage_to_qid_error)
     }
 
     async fn list_workload_certificates(

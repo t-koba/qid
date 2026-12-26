@@ -33,6 +33,9 @@ fn fixture(realm: &str) -> Value {
     }
     let mut fixture: Value =
         serde_json::from_str(include_str!("../../../tests/fixtures/realm_store.json")).unwrap();
+    // Unlike string IDs, the raw WebAuthn ID is not rewritten by replace_values.
+    fixture["webauthn_credentials"]["realm-user"][0]["credential_id"] =
+        serde_json::json!(realm.as_bytes());
     for (field, records) in fixture.as_object_mut().unwrap() {
         if let Value::Object(entries) = records {
             *entries = std::mem::take(entries)

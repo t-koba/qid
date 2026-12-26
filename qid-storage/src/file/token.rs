@@ -318,45 +318,43 @@ impl TokenRepository for FileRepository {
 
     async fn create_token_family(&self, family: &TokenFamily) -> QidResult<()> {
         crate::domain::validate_token_family(family)?;
-        // Serialize creation with immediate rotations so a pending rollback
-        // completes before the duplicate check and no incumbent is replaced.
-        let save_guard = if self.flush_mode == FileFlushMode::Immediate {
-            Some(self.save_lock.lock().await)
-        } else {
-            None
-        };
-        let mut store = self.store.write().await;
-        if let Some(session_id) = family.session_id.as_deref()
-            && !store.sessions.get(session_id).is_some_and(|session| {
-                session.realm_id == family.realm_id
-                    && session.user_id == family.user_id
-                    && !session.revoked
-            })
-        {
-            return Err(QidError::Conflict {
-                message: crate::domain::conflict::browser_session_not_active(),
-            });
-        }
-        Self::client_registration_live(
-            &store.clients,
-            family.client_registration_id.as_deref(),
-            &family.realm_id,
-            &family.client_id,
-        )?;
-        if store.token_families.contains_key(&family.id) {
-            return Err(QidError::Storage {
-                message: format!("duplicate family {}", family.id),
-            });
-        }
-        store.selectors.add_family(family);
-        store
-            .token_families
-            .insert(family.id.clone(), family.clone());
-        drop(store);
-        match save_guard {
-            Some(guard) => self.flush_store_locked(&guard).await,
-            None => self.save().await,
-        }
+        let family = family.clone();
+        self.commit_change(move |store| {
+            if let Some(session_id) = family.session_id.as_deref()
+                && !store.sessions.get(session_id).is_some_and(|session| {
+                    session.realm_id == family.realm_id
+                        && session.user_id == family.user_id
+                        && !session.revoked
+                })
+            {
+                return Err(QidError::Conflict {
+                    message: crate::domain::conflict::browser_session_not_active(),
+                });
+            }
+            Self::client_registration_live(
+                &store.clients,
+                family.client_registration_id.as_deref(),
+                &family.realm_id,
+                &family.client_id,
+            )?;
+            if store.token_families.contains_key(&family.id) {
+                return Err(QidError::Storage {
+                    message: format!("duplicate family {}", family.id),
+                });
+            }
+            let id = family.id.clone();
+            store.selectors.add_family(&family);
+            store.token_families.insert(id.clone(), family);
+            Ok((
+                (),
+                Some(move |store: &mut Store, ()| {
+                    if let Some(mut removed) = store.token_families.remove(&id) {
+                        store.selectors.clear_family(&mut removed);
+                    }
+                }),
+            ))
+        })
+        .await
     }
 
     async fn get_token_family(&self, id: &str) -> QidResult<Option<TokenFamily>> {
@@ -370,48 +368,29 @@ impl TokenRepository for FileRepository {
         expected_refresh_hash: &str,
         refresh_hash: &str,
     ) -> QidResult<()> {
-        // Own persistence before validation/mutation, not just before the write:
-        // no other save may snapshot the tentative hash before rollback.
-        let save_guard = if self.flush_mode == FileFlushMode::Immediate {
-            Some(self.save_lock.lock().await)
-        } else {
-            None
-        };
-        let mut store = self.store.write().await;
-        let family = store
-            .token_families
-            .get_mut(id)
-            .filter(|family| family.realm_id == realm_id)
-            .ok_or_else(|| QidError::NotFound {
-                resource: crate::domain::resource::token_family(id),
-            })?;
-        crate::domain::validate_token_family_rotation(family, expected_refresh_hash, refresh_hash)?;
-        let previous_hash =
-            std::mem::replace(&mut family.current_refresh_hash, refresh_hash.to_string());
-        drop(store);
-        #[cfg(test)]
-        {
-            let hook = self.rotation_hook.lock().unwrap().take();
-            if let Some(hook) = hook {
-                hook.run().await;
-            }
-        }
-        let Some(save_guard) = save_guard else {
-            // Interval mode only marks dirty; background flush errors do not
-            // undo an accepted in-memory rotation.
-            return self.save().await;
-        };
-        // Handle returned errors while still owning save_lock. This does not
-        // provide cancellation safety or hide tentative fields from readers.
-        if let Err(save_err) = self.flush_store_locked(&save_guard).await {
-            let mut store = self.store.write().await;
-            if let Some(family) = store.token_families.get_mut(id) {
-                // Preserve concurrent revocation and other unrelated fields.
-                family.current_refresh_hash = previous_hash;
-            }
-            return Err(save_err);
-        }
-        Ok(())
+        let (id, realm_id) = (id.to_owned(), realm_id.to_owned());
+        let expected = expected_refresh_hash.to_owned();
+        let next = refresh_hash.to_owned();
+        self.commit_change(move |store| {
+            let family = store
+                .token_families
+                .get_mut(&id)
+                .filter(|family| family.realm_id == realm_id)
+                .ok_or_else(|| QidError::NotFound {
+                    resource: crate::domain::resource::token_family(&id),
+                })?;
+            crate::domain::validate_token_family_rotation(family, &expected, &next)?;
+            family.current_refresh_hash = next;
+            Ok((
+                (),
+                Some(move |store: &mut Store, ()| {
+                    if let Some(family) = store.token_families.get_mut(&id) {
+                        family.current_refresh_hash = expected;
+                    }
+                }),
+            ))
+        })
+        .await
     }
 
     async fn revoke_token_family(&self, id: &str, realm_id: &str) -> QidResult<()> {

@@ -253,8 +253,6 @@ pub struct FileRepository {
     #[cfg(test)]
     flush_hook: Arc<std::sync::Mutex<Option<persistence_tests::FlushHook>>>,
     #[cfg(test)]
-    rotation_hook: Arc<std::sync::Mutex<Option<persistence_tests::RotationHook>>>,
-    #[cfg(test)]
     write_hook: Arc<std::sync::Mutex<Option<persistence_tests::FlushHook>>>,
     #[cfg(test)]
     admin_elevation_cleanup_visits: Arc<std::sync::atomic::AtomicUsize>,
@@ -452,8 +450,6 @@ impl FileRepository {
             #[cfg(test)]
             flush_hook: Arc::default(),
             #[cfg(test)]
-            rotation_hook: Arc::default(),
-            #[cfg(test)]
             write_hook: Arc::default(),
             #[cfg(test)]
             admin_elevation_cleanup_visits: Arc::default(),
@@ -515,8 +511,6 @@ impl FileRepository {
             save_lock: Arc::new(tokio::sync::Mutex::new(())),
             #[cfg(test)]
             flush_hook: Arc::default(),
-            #[cfg(test)]
-            rotation_hook: Arc::default(),
             #[cfg(test)]
             write_hook: Arc::default(),
             #[cfg(test)]

@@ -99,33 +99,6 @@ pub(crate) fn pause_next_write(
     (reached, resume)
 }
 
-// Separate from the flush failure so an unrelated save can complete before the
-// rotation reaches persistence, even if rotation mutates before owning save_lock.
-#[derive(Debug)]
-pub(crate) struct RotationHook {
-    entered: oneshot::Sender<()>,
-    resume: oneshot::Receiver<()>,
-}
-
-impl RotationHook {
-    pub(crate) async fn run(self) {
-        self.entered.send(()).unwrap();
-        self.resume.await.unwrap();
-    }
-}
-
-pub(crate) fn pause_next_rotation(
-    repo: &FileRepository,
-) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
-    let (entered, reached) = oneshot::channel();
-    let (resume, paused) = oneshot::channel();
-    *repo.rotation_hook.lock().unwrap() = Some(RotationHook {
-        entered,
-        resume: paused,
-    });
-    (reached, resume)
-}
-
 // Poll exactly once to reach a hook or queue behind a held lock.
 // Unlike spawning/yielding, this does not depend on task scheduling.
 pub(crate) async fn assert_pending<F: Future>(mut future: Pin<&mut F>) {

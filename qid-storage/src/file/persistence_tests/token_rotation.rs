@@ -10,117 +10,44 @@ async fn failed_rotation_cannot_leak_into_another_save() {
     repo.create_token_family(&family("unrelated", "other"))
         .await
         .unwrap();
-    repo.create_token_family(&family("saved-first", "first"))
-        .await
-        .unwrap();
-    {
-        let guard = repo.save_lock.lock().await;
-        let (mutated, resume_rotation) = pause_next_rotation(&repo);
-        // Tokio's mutex is FIFO: queue an unrelated writer's save first, then
-        // poll rotation. Correct rotation waits before mutating; the old order
-        // would already mutate and enter the rotation hook while guard is held.
-        let first_save = repo.revoke_token_family("saved-first", "test");
-        tokio::pin!(first_save);
-        assert_pending(first_save.as_mut()).await;
-        let rotation =
-            repo.update_token_family_refresh_hash("rotating", "test", "old", "tentative");
-        tokio::pin!(rotation);
-        assert_pending(rotation.as_mut()).await;
-        drop(guard);
-        complete(first_save).await.unwrap();
-        assert_pending(rotation.as_mut()).await;
-        mutated.await.unwrap();
+    let (reached, resume) = pause_next_write(&repo, true);
+    let mut rotation =
+        Box::pin(repo.update_token_family_refresh_hash("rotating", "test", "old", "tentative"));
+    assert_pending(rotation.as_mut()).await;
+    complete(reached).await.unwrap();
+    drop(rotation);
 
-        // Inspect the file, not live state: with mutation before save_lock the
-        // unrelated save above would have persisted the tentative hash.
-        let persisted = decode_current_store_bytes(&tokio::fs::read(&file.0).await.unwrap());
-        let saved_family = &persisted.token_families["rotating"];
-        assert_eq!(saved_family.current_refresh_hash, "old");
-        assert_eq!(saved_family.refresh_expires_at, 200);
-        assert!(persisted.token_families["saved-first"].revoked);
-
-        // Arm failure only after the unrelated save has completed, so it cannot
-        // consume the one-shot intended for rotation's persistence attempt.
-        let (reached, resume) = fail_next_flush(&repo);
-        resume_rotation.send(()).unwrap();
-        assert_pending(rotation.as_mut()).await;
-        reached.await.unwrap();
-        assert!(repo.save_lock.try_lock().is_err());
-        // Reads are not isolated from tentative state; only persistence is.
-        assert_family(&repo, "rotating", "tentative").await;
-
-        let unrelated = repo.revoke_token_family("unrelated", "test");
-        let revocation = repo.revoke_token_family("rotating", "test");
-        tokio::pin!(unrelated, revocation);
-        assert_pending(unrelated.as_mut()).await;
-        assert_pending(revocation.as_mut()).await;
-        assert!(
-            repo.get_token_family("unrelated")
-                .await
-                .unwrap()
-                .unwrap()
-                .revoked
-        );
-        assert!(
-            repo.get_token_family("rotating")
-                .await
-                .unwrap()
-                .unwrap()
-                .revoked
-        );
-
-        // Force rollback itself to yield: ownership must extend past the failed
-        // flush until it can reacquire store and restore just the hash.
-        let reader = repo.store.read().await;
-        resume.send(()).unwrap();
-        assert_pending(rotation.as_mut()).await;
-        assert!(repo.save_lock.try_lock().is_err());
-        drop(reader);
-        let error = complete(rotation).await.unwrap_err();
-        assert!(error.to_string().contains("injected persistence failure"));
-        // Rollback happens before waiting saves can acquire the lock.
-        assert_family(&repo, "rotating", "old").await;
-        complete(unrelated).await.unwrap();
-        complete(revocation).await.unwrap();
-    }
-    assert_family(&repo, "rotating", "old").await;
-    for id in ["saved-first", "unrelated"] {
-        assert!(repo.get_token_family(id).await.unwrap().unwrap().revoked);
-    }
-    assert!(
-        repo.get_token_family("rotating")
+    // Cancellation must not publish the staged hash to readers or later saves.
+    let mut reader = Box::pin(repo.get_token_family("rotating"));
+    let mut unrelated = Box::pin(repo.revoke_token_family("unrelated", "test"));
+    let mut revoke = Box::pin(repo.revoke_token_family("rotating", "test"));
+    assert_pending(reader.as_mut()).await;
+    assert_pending(unrelated.as_mut()).await;
+    assert_pending(revoke.as_mut()).await;
+    resume.send(()).unwrap();
+    assert_eq!(
+        complete(reader)
             .await
             .unwrap()
             .unwrap()
-            .revoked
+            .current_refresh_hash,
+        "old"
     );
+    complete(unrelated).await.unwrap();
+    complete(revoke).await.unwrap();
     drop(repo);
     let reopened = file.reopen().await;
     assert_family(&reopened, "rotating", "old").await;
-    assert!(
-        reopened
-            .get_token_family("saved-first")
-            .await
-            .unwrap()
-            .unwrap()
-            .revoked
-    );
-    assert!(
-        reopened
-            .get_token_family("rotating")
-            .await
-            .unwrap()
-            .unwrap()
-            .revoked
-    );
-    assert!(
-        reopened
-            .get_token_family("unrelated")
-            .await
-            .unwrap()
-            .unwrap()
-            .revoked
-    );
+    for id in ["rotating", "unrelated"] {
+        assert!(
+            reopened
+                .get_token_family(id)
+                .await
+                .unwrap()
+                .unwrap()
+                .revoked
+        );
+    }
 }
 
 #[tokio::test]
@@ -128,6 +55,13 @@ async fn selector_expiry_survives_reopen_rotation_and_cleanup_failure() {
     let (file, repo) = TestFile::new().await;
     let mut grant = family("selected", "old");
     grant.userinfo_verified_claims = Some(serde_json::from_str("{}").unwrap());
+    let (reached, resume) = fail_next_flush(&repo);
+    let mut create = Box::pin(repo.create_token_family(&grant));
+    assert_pending(create.as_mut()).await;
+    complete(reached).await.unwrap();
+    resume.send(()).unwrap();
+    assert!(complete(create).await.is_err());
+    assert!(repo.get_token_family(&grant.id).await.unwrap().is_none());
     repo.create_token_family(&grant).await.unwrap();
     drop(repo);
     let repo = file.reopen().await;
@@ -206,7 +140,7 @@ async fn same_id_creation_refuses_after_rotation_rollback() {
         let create = repo.create_token_family(&replacement);
         tokio::pin!(create);
         assert_pending(create.as_mut()).await;
-        assert_family(&repo, "same", "tentative").await;
+
         resume.send(()).unwrap();
         assert!(complete(rotation).await.is_err());
         assert_family(&repo, "same", "old").await;

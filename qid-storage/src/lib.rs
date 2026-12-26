@@ -272,7 +272,8 @@ delegate!(TokenRepository {
     revoke_access_token(&self, jti: &str, realm_id: &str) -> QidResult<()>;
     store_par_request(&self, req: &qid_core::models::ParRequest) -> QidResult<()>;
     get_par_request(&self, request_uri: &str) -> QidResult<Option<qid_core::models::ParRequest>>;
-    mark_par_request_used(&self, request_uri: &str) -> QidResult<()>;
+    mark_par_request_used(&self, request_uri: &str, now: u64) -> QidResult<()>;
+    cleanup_expired_par_requests(&self, now:u64, limit:u32) -> QidResult<u64>;
     store_device_authorization_grant(&self, grant: &qid_core::models::DeviceAuthorizationGrant) -> QidResult<()>;
     get_device_authorization_grant(&self, device_code_hash: &str) -> QidResult<Option<qid_core::models::DeviceAuthorizationGrant>>;
     get_device_authorization_grant_by_user_code(&self, user_code: &str) -> QidResult<Option<qid_core::models::DeviceAuthorizationGrant>>;

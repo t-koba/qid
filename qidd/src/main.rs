@@ -301,6 +301,10 @@ async fn cleanup_file_protocol_state(
             .await,
     );
     report(
+        "pushed authorization requests",
+        repo.cleanup_expired_par_requests(now, batch_limit).await,
+    );
+    report(
         "device grants",
         repo.cleanup_expired_device_authorization_grants(now, batch_limit)
             .await,

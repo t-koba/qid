@@ -58,53 +58,6 @@ async fn concurrent_authorization_code_use_detected() {
 }
 
 #[tokio::test]
-async fn concurrent_par_request_use_detected() {
-    let (_state, repo) = setup_state().await;
-    let request_uri = "urn:ietf:params:oauth:request_uri:concurrent-par";
-    let now = util::now_seconds();
-    let client = refresh_test_client(
-        "par-client-record",
-        "par-client",
-        ClientType::Public,
-        "none",
-    );
-    repo.create_client(&client).await.unwrap();
-    let par = ParRequest {
-        client_registration_id: Some(client.id.clone()),
-        request_uri: request_uri.to_string(),
-        client_id: "par-client".to_string(),
-        realm_id: "test".to_string(),
-        params_json: serde_json::json!({ "client_id": "par-client" }),
-        expires_at: now + 3600,
-        used: false,
-        created_at: now,
-    };
-    repo.store_par_request(&par).await.unwrap();
-
-    let r1 = repo.mark_par_request_used(request_uri);
-    let r2 = repo.mark_par_request_used(request_uri);
-    let (r1, r2) = tokio::join!(r1, r2);
-
-    assert!(r1.is_ok() || r2.is_ok(), "at least one call must succeed");
-    assert!(
-        r1.is_err() || r2.is_err(),
-        "at least one call must be rejected"
-    );
-    if let Err(e) = &r1 {
-        assert!(
-            matches!(e, QidError::Conflict { .. }),
-            "failure must be Conflict, got {e:?}"
-        );
-    }
-    if let Err(e) = &r2 {
-        assert!(
-            matches!(e, QidError::Conflict { .. }),
-            "failure must be Conflict, got {e:?}"
-        );
-    }
-}
-
-#[tokio::test]
 async fn concurrent_session_creation_detected() {
     let (_state, repo) = setup_state().await;
     let now = util::now_seconds();

@@ -99,7 +99,10 @@ pub(super) async fn authorize_with_browser_session<R: Repository>(
         return Ok(None);
     }
     if let Some(request_uri) = &resolved.request_uri {
-        state.repo.mark_par_request_used(request_uri).await?;
+        state
+            .repo
+            .mark_par_request_used(request_uri, qid_core::util::now_seconds())
+            .await?;
     }
 
     let auth_result = qid_session::auth::AuthResult {

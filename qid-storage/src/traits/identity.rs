@@ -215,7 +215,8 @@ pub trait TokenRepository: Send + Sync + 'static {
     /// replacing the incumbent or resetting its single-use state.
     async fn store_par_request(&self, req: &ParRequest) -> QidResult<()>;
     async fn get_par_request(&self, request_uri: &str) -> QidResult<Option<ParRequest>>;
-    async fn mark_par_request_used(&self, request_uri: &str) -> QidResult<()>;
+    async fn mark_par_request_used(&self, request_uri: &str, now: u64) -> QidResult<()>;
+    async fn cleanup_expired_par_requests(&self, now: u64, limit: u32) -> QidResult<u64>;
     async fn store_device_authorization_grant(
         &self,
         grant: &DeviceAuthorizationGrant,

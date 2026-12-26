@@ -537,6 +537,7 @@ impl TokenRepository for SqlRepository {
     }
 
     async fn store_par_request(&self, req: &ParRequest) -> QidResult<()> {
+        crate::domain::validate_par(req)?;
         let result = sqlx::query(
             fenced_insert!(self, "INSERT INTO par_requests (request_uri, client_id, client_registration_id, realm_id, params_json, expires_at, used, created_at) SELECT $1, $2, $3, $4, $5, $6, $7, $8", "$3", "$4", "$2", ") ON CONFLICT (request_uri) DO NOTHING"),
         )
@@ -578,24 +579,41 @@ impl TokenRepository for SqlRepository {
                 .fetch_optional(&self.pool)
                 .await
                 .map_err(storage_to_qid_error)?;
-        Ok(row.map(Into::into))
+        row.map(TryInto::try_into).transpose()
     }
 
-    async fn mark_par_request_used(&self, request_uri: &str) -> QidResult<()> {
-        let result =
-            sqlx::query("UPDATE par_requests SET used = 1 WHERE request_uri = $1 AND used = 0")
-                .bind(request_uri)
-                .execute(&self.pool)
-                .await
-                .map_err(storage_to_qid_error)?;
-        let present =
-            result.rows_affected() > 0 || self.get_par_request(request_uri).await?.is_some();
-        crate::ownership::ensure_consumable(
-            present.then_some(()),
-            result.rows_affected() == 0,
-            || crate::domain::resource::par_request(request_uri),
-            crate::domain::conflict::par_request_consumed,
-        )
+    async fn mark_par_request_used(&self, request_uri: &str, now: u64) -> QidResult<()> {
+        let mut tx = self
+            .begin_write("BEGIN ISOLATION LEVEL READ COMMITTED")
+            .await?;
+        let select = match self.database_kind {
+            SqlDatabaseKind::Sqlite => "SELECT * FROM par_requests WHERE request_uri = $1",
+            SqlDatabaseKind::Postgres => {
+                "SELECT * FROM par_requests WHERE request_uri = $1 FOR UPDATE"
+            }
+        };
+        let row: Option<ParRequestRow> = sqlx::query_as(select)
+            .bind(request_uri)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(storage_to_qid_error)?;
+        let mut req = row.map(ParRequest::try_from).transpose()?;
+        crate::domain::consume_par(req.as_mut(), request_uri, now)?;
+        let result = sqlx::query("UPDATE par_requests SET used = 1 WHERE request_uri = $1")
+            .bind(request_uri)
+            .execute(&mut *tx)
+            .await
+            .map_err(storage_to_qid_error)?;
+        if result.rows_affected() != 1 {
+            return Err(QidError::Internal {
+                message: "locked PAR request not updated".into(),
+            });
+        }
+        tx.commit().await.map_err(storage_to_qid_error)
+    }
+
+    async fn cleanup_expired_par_requests(&self, now: u64, limit: u32) -> QidResult<u64> {
+        self.cleanup_expired_rows(now,limit,"DELETE FROM par_requests WHERE request_uri IN (SELECT request_uri FROM par_requests WHERE expires_at >= 0 AND expires_at <= $1 ORDER BY expires_at, request_uri LIMIT $2)").await
     }
 
     async fn cleanup_expired_device_authorization_grants(

@@ -214,18 +214,19 @@ pub(in crate::sql) struct ParRequestRow {
     created_at: i64,
 }
 
-impl From<ParRequestRow> for ParRequest {
-    fn from(row: ParRequestRow) -> Self {
-        Self {
+impl TryFrom<ParRequestRow> for ParRequest {
+    type Error = qid_core::QidError;
+    fn try_from(row: ParRequestRow) -> qid_core::QidResult<Self> {
+        Ok(Self {
             request_uri: row.request_uri,
             client_id: row.client_id,
             client_registration_id: row.client_registration_id,
             realm_id: row.realm_id,
             params_json: row.params_json.0,
-            expires_at: row.expires_at as u64,
-            used: row.used != 0,
-            created_at: row.created_at as u64,
-        }
+            expires_at: super::stored_time(row.expires_at)?,
+            used: super::stored_flag(row.used)?,
+            created_at: super::stored_time(row.created_at)?,
+        })
     }
 }
 

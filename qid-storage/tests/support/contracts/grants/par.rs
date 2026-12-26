@@ -33,7 +33,7 @@ where
         created_at: 1,
     };
     let error = repo
-        .mark_par_request_used(&expected.request_uri)
+        .mark_par_request_used(&expected.request_uri, 1)
         .await
         .expect_err("missing PAR request must return NotFound");
     assert!(matches!(
@@ -49,9 +49,18 @@ where
     );
 
     repo.store_par_request(&expected).await.unwrap();
-    repo.mark_par_request_used(&expected.request_uri)
-        .await
-        .expect("first consumption must succeed");
+    let spend = |at| repo.mark_par_request_used(&expected.request_uri, at);
+    for at in [0, 3000] {
+        assert!(matches!(
+            spend(at).await,
+            Err(QidError::Unauthorized { .. })
+        ));
+    }
+    let results = tokio::join!(spend(1), spend(1));
+    assert!(matches!(
+        results,
+        (Ok(()), Err(QidError::Conflict { .. })) | (Err(QidError::Conflict { .. }), Ok(()))
+    ));
     expected.used = true;
     let consumed = repo
         .get_par_request(&expected.request_uri)
@@ -65,7 +74,7 @@ where
     );
 
     let error = repo
-        .mark_par_request_used(&expected.request_uri)
+        .mark_par_request_used(&expected.request_uri, 1)
         .await
         .expect_err("replay must conflict");
     assert!(matches!(
@@ -77,6 +86,28 @@ where
         serde_json::to_value(&after_replay).unwrap(),
         serde_json::to_value(Some(&consumed)).unwrap(),
         "replay must preserve the entire incumbent"
+    );
+    let older = ParRequest {
+        request_uri: "urn:par:older".into(),
+        expires_at: 2999,
+        used: false,
+        ..expected.clone()
+    };
+    repo.store_par_request(&older).await.unwrap();
+    assert_eq!(repo.cleanup_expired_par_requests(2998, 1).await.unwrap(), 0);
+    assert_eq!(repo.cleanup_expired_par_requests(3000, 1).await.unwrap(), 1);
+    assert!(
+        repo.get_par_request(&older.request_uri)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(repo.cleanup_expired_par_requests(3000, 1).await.unwrap(), 1);
+    assert!(
+        repo.get_par_request(&expected.request_uri)
+            .await
+            .unwrap()
+            .is_none()
     );
 }
 
@@ -112,7 +143,7 @@ where
     repo.store_par_request(&initial)
         .await
         .expect("store initial PAR request");
-    repo.mark_par_request_used(&initial.request_uri)
+    repo.mark_par_request_used(&initial.request_uri, 1)
         .await
         .expect("consume initial PAR request");
 

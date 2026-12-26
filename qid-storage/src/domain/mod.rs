@@ -8,7 +8,7 @@ use qid_core::{
     models::{
         AccessToken, AppCatalogEntry, AuditEvent, AuthorizationCode,
         BackchannelAuthenticationGrant, CiamConsentGrant, CiamIdentityLink,
-        DeviceAuthorizationGrant, MarketplaceConnectorType, TokenFamily, User,
+        DeviceAuthorizationGrant, MarketplaceConnectorType, ParRequest, TokenFamily, User,
     },
 };
 
@@ -431,6 +431,32 @@ impl crate::GrantKey {
         }
         Ok(())
     }
+}
+
+pub(crate) fn validate_par(req: &ParRequest) -> QidResult<()> {
+    if !timestamp_fits_signed(req.created_at) || !timestamp_fits_signed(req.expires_at) {
+        return Err(QidError::BadRequest {
+            message: "invalid PAR timestamps".into(),
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn consume_par(current: Option<&mut ParRequest>, uri: &str, now: u64) -> QidResult<()> {
+    let used = current.as_ref().is_some_and(|req| req.used);
+    let req = crate::ownership::ensure_consumable(
+        current,
+        used,
+        || resource::par_request(uri),
+        conflict::par_request_consumed,
+    )?;
+    if !req.is_live_at(now) {
+        return Err(QidError::Unauthorized {
+            message: "request_uri expired or not yet valid".into(),
+        });
+    }
+    req.used = true;
+    Ok(())
 }
 
 pub(crate) fn pending_device<'a>(

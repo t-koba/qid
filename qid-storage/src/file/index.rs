@@ -6,6 +6,13 @@ use super::*;
 pub(in crate::file) fn index_loaded_store(store: &mut Store) -> QidResult<()> {
     store.dcr_rebuild_index();
     store.index_selectors()?;
+    for (uri, req) in &store.par_requests {
+        if uri != &req.request_uri || crate::domain::validate_par(req).is_err() {
+            return Err(QidError::Config {
+                message: "invalid stored PAR binding or time".into(),
+            });
+        }
+    }
     let mut codes = std::collections::HashSet::new();
     for (id, g) in &store.device_authorization_grants {
         if !codes.insert(&g.user_code)

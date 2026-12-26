@@ -64,6 +64,10 @@ async fn push_cleanup_command_is_bounded_and_independent_of_audit() {
     stored["store"]["aauth_agent_enrollments"]["1:22:23:rhttps://ps.example.comaauth:alice@example.com"] = serde_json::json!({"realm_id":"r", "person_server_issuer":"https://ps.example.com", "agent_id":"aauth:alice@example.com", "user_id":"u", "public_key_jwk":{"kty":"OKP","crv":"Ed25519","x":"abc"}, "created_at_epoch_seconds":1, "expires_at_epoch_seconds":2, "revoked_at_epoch_seconds":null});
     stored["store"]["dcr_iat_uses"] =
         serde_json::json!({"fixture-fingerprint": {"expires_at": 1, "registrations": 1}});
+    stored["store"]["par_requests"]["expired-par"] = serde_json::json!({
+        "request_uri":"expired-par", "client_id":"client", "client_registration_id":null,
+        "realm_id":"r", "params_json":{}, "expires_at":2, "created_at":1, "used":false
+    });
     stored["store"]["backchannel_authentication_grants"]["expired-ciba"] = serde_json::json!({
         "auth_req_id_hash": "expired-ciba",
         "client_id": "ciba-client",
@@ -226,7 +230,8 @@ async fn push_cleanup_command_is_bounded_and_independent_of_audit() {
     let result = run(args).await.unwrap();
     assert_eq!(result["command"], "push_cleanup");
     assert_eq!(result["access_tokens_deleted"], 1);
-    assert_eq!(result["deleted"], 9);
+    assert_eq!(result["deleted"], 10);
+    assert_eq!(result["par_requests_deleted"], 1);
     assert_eq!(result["device_authorization_grants_deleted"], 1);
     assert_eq!(result["ciba_grants_deleted"], 1);
     assert_eq!(result["selector_rows_cleared"], 0);

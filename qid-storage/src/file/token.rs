@@ -496,6 +496,7 @@ impl TokenRepository for FileRepository {
     }
 
     async fn store_par_request(&self, req: &ParRequest) -> QidResult<()> {
+        crate::domain::validate_par(req)?;
         let mut store = self.store.write().await;
         Self::client_registration_live(
             &store.clients,
@@ -514,19 +515,38 @@ impl TokenRepository for FileRepository {
             .await)
     }
 
-    async fn mark_par_request_used(&self, request_uri: &str) -> QidResult<()> {
-        let mut store = self.store.write().await;
-        let req = store.par_requests.get_mut(request_uri);
-        let consumed = req.as_ref().is_some_and(|req| req.used);
-        let req = crate::ownership::ensure_consumable(
-            req,
-            consumed,
-            || crate::domain::resource::par_request(request_uri),
-            crate::domain::conflict::par_request_consumed,
-        )?;
-        req.used = true;
-        drop(store);
-        self.save().await
+    async fn mark_par_request_used(&self, request_uri: &str, now: u64) -> QidResult<()> {
+        let repo = self.clone();
+        let uri = request_uri.to_owned();
+        tokio::spawn(async move {
+            let guard = match repo.flush_mode {
+                FileFlushMode::Immediate => Some(repo.save_lock.lock().await),
+                FileFlushMode::Interval(_) => None,
+            };
+            let mut store = repo.store.write().await;
+            crate::domain::consume_par(store.par_requests.get_mut(&uri), &uri, now)?;
+            if let Err(error) = repo.persist_account_store(guard.as_ref(), &store).await {
+                if let Some(req) = store.par_requests.get_mut(&uri) {
+                    req.used = false;
+                }
+                return Err(error);
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|error| QidError::Internal {
+            message: format!("PAR consumption persistence failed: {error}"),
+        })?
+    }
+
+    async fn cleanup_expired_par_requests(&self, now: u64, limit: u32) -> QidResult<u64> {
+        self.cleanup_expired_rows(
+            now,
+            limit,
+            |store| &mut store.par_requests,
+            |_, row| Ok(row.expires_at),
+        )
+        .await
     }
 
     async fn cleanup_expired_device_authorization_grants(

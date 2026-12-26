@@ -607,13 +607,13 @@ never authoritative and must never be promoted as a backup.
 external scheduler to invoke it repeatedly with the current QID configuration;
 QID does not schedule the command. Each invocation deletes up to `--limit`
 expired records independently for push, authorization codes, access tokens, sessions, refresh families, OIDC authorization continuations,
-device authorization grants, CIBA grants, CIAM attestations, AAuth agent
+pushed authorization requests, device authorization grants, CIBA grants, CIAM attestations, AAuth agent
 enrollments, AAuth person-token interactions and grants, admin elevations, and
 DCR initial access token usage
 (default `100`, range `1..=1000`). With file storage, the worker can open the
 store only when the server or another process does not hold its exclusive lock.
 While qidd owns the file store, it removes expired push records, authorization codes, access tokens, sessions, refresh families,
-OIDC continuations, device authorization grants and CIBA grants every
+OIDC continuations, pushed authorization requests, device authorization grants and CIBA grants every
 `ops.cleanup.file_protocol_state_interval_seconds`, up to
 `ops.cleanup.file_protocol_state_batch_limit` records of each type per pass.
 Schedule the worker for SQL stores and for other categories while qidd is
@@ -638,6 +638,8 @@ its selectors immediately but retains the row for reuse detection until expiry.
 Both maintenance paths separately clear UserInfo selectors on a bounded batch of expired
 refresh families (`selector_rows_cleared`); revocation clears them immediately.
 
+PAR payloads, spent or not, are removed at or after `expires_at`
+(`par_requests_deleted` in the worker total).
 Removing expired CIBA grants also deletes unconsumed Ping notification credentials.
 
 Pending push records remain available through the largest effective quota-history

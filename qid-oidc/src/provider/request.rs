@@ -75,7 +75,7 @@ pub(super) async fn resolve_authorize_request<R: Repository>(
     if par.used {
         return Err(unauthorized("request_uri already used"));
     }
-    if par.expires_at <= now {
+    if !par.is_live_at(now) {
         return Err(unauthorized("request_uri expired"));
     }
     let par_params: AuthorizeRequest = serde_json::from_value(par.params_json)
@@ -98,7 +98,10 @@ pub(super) async fn resolve_authorize_request<R: Repository>(
         return Err(unauthorized("request_uri client mismatch"));
     }
     if consume_par {
-        state.repo.mark_par_request_used(request_uri).await?;
+        state
+            .repo
+            .mark_par_request_used(request_uri, qid_core::util::now_seconds())
+            .await?;
     }
     Ok((merged, client))
 }

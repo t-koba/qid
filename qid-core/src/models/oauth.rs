@@ -278,6 +278,12 @@ pub struct ParRequest {
     pub created_at: u64,
 }
 
+impl ParRequest {
+    pub fn is_live_at(&self, now: u64) -> bool {
+        self.created_at <= now && now < self.expires_at
+    }
+}
+
 /// An OAuth 2.0 Device Authorization Grant record.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeviceAuthorizationGrant {

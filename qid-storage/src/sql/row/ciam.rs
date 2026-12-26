@@ -164,8 +164,7 @@ pub(in crate::sql) struct PasswordResetTokenRow {
     user_id: String,
     token_hash: String,
     device_id: Option<String>,
-    #[sqlx(try_from = "String")]
-    risk_json: StoredJson,
+    recipient_hash: Option<String>,
     expires_at_epoch_seconds: i64,
     consumed_at_epoch_seconds: Option<i64>,
     created_at_epoch_seconds: i64,
@@ -180,7 +179,7 @@ impl TryFrom<PasswordResetTokenRow> for PasswordResetToken {
             user_id: row.user_id,
             token_hash: row.token_hash,
             device_id: row.device_id,
-            risk_json: row.risk_json.0,
+            recipient_hash: row.recipient_hash,
             expires_at_epoch_seconds: super::stored_time(row.expires_at_epoch_seconds)?,
             consumed_at_epoch_seconds: row
                 .consumed_at_epoch_seconds

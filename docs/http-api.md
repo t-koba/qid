@@ -1682,10 +1682,13 @@ and caller-selected time/expiry/accounting, are rejected with `400`.
 The realm's `authentication.password_reset` policy sets `ttl_seconds` (default
 900, positive), `max_issuances_per_window` (default 5, positive u32), and
 `issuance_window_seconds` (default 3600, positive). Creation and expiry are
-server-derived. No trusted risk signal exists in this flow, so the persisted
-`risk_json` is always `{}`. A stored email and both `server.notification` and
+server-derived. A stored email and both `server.notification` and
 a composed transport are required. The reset mail contains the one-time token;
-only its SHA-256 hash and realm/user/device/empty-risk/expiry context are persisted.
+the record holds SHA-256 digests of the secret and exact delivery address,
+not the plaintext values. The account's current email must match at admission
+and again when replacing the password. A contact change can race delivery,
+but a proof sent to a different mailbox cannot authorize a reset. Successful
+consumption clears the address digest without refunding the issuance budget.
 
 For every well-formed request the route returns the same `202` response:
 `{"message":"If the account is eligible, password reset instructions may be sent."}`

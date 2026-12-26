@@ -177,7 +177,7 @@ pub struct CiamProgressiveProfile {
     pub updated_at: u64,
 }
 
-/// A single-use password reset token constrained by device and risk context.
+/// A single-use password reset token constrained by device and delivery mailbox.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PasswordResetToken {
     pub id: String,
@@ -185,13 +185,25 @@ pub struct PasswordResetToken {
     pub user_id: String,
     pub token_hash: String,
     pub device_id: Option<String>,
-    pub risk_json: serde_json::Value,
+    /// Digest of the exact delivery address. None means accounting only.
+    pub recipient_hash: Option<String>,
     pub expires_at_epoch_seconds: u64,
     pub consumed_at_epoch_seconds: Option<u64>,
     pub created_at_epoch_seconds: u64,
 }
 
 impl PasswordResetToken {
+    pub fn matches_recipient(&self, user: Option<&super::User>) -> bool {
+        let Some(user) = user else { return false };
+        self.realm_id == user.realm_id
+            && self.user_id == user.id
+            && user.email.as_deref().is_some_and(|address| {
+                !address.trim().is_empty()
+                    && self.recipient_hash.as_deref()
+                        == Some(crate::util::sha256_base64url(address).as_str())
+            })
+    }
+
     /// Check a presented proof before password screening and again under the
     /// storage lock. Only the latter check authorizes credential replacement.
     pub fn verify_reset(
@@ -212,7 +224,9 @@ impl PasswordResetToken {
                 message: "password reset token already consumed".into(),
             });
         }
-        let message = if now < self.created_at_epoch_seconds || now > self.expires_at_epoch_seconds
+        let message = if self.recipient_hash.is_none()
+            || now < self.created_at_epoch_seconds
+            || now > self.expires_at_epoch_seconds
         {
             Some("expired")
         } else if self.device_id.as_deref() != device_id {
@@ -244,11 +258,6 @@ impl PasswordResetToken {
         require_non_empty("password reset realm_id", &self.realm_id)?;
         require_non_empty("password reset user_id", &self.user_id)?;
         require_non_empty("password reset token_hash", &self.token_hash)?;
-        if !self.risk_json.is_object() {
-            return Err(QidError::BadRequest {
-                message: "password reset risk_json must be an object".to_string(),
-            });
-        }
         if self.created_at_epoch_seconds == 0
             || self.expires_at_epoch_seconds <= self.created_at_epoch_seconds
         {

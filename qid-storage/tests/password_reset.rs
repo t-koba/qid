@@ -28,7 +28,7 @@ async fn seed(repo: &impl Repository) {
         repo.create_user(&User {
             id: id.into(),
             realm_id: "realm".into(),
-            email: None,
+            email: Some(format!("{id}@example.com")),
             email_verified: false,
             display_name: None,
             failed_login_attempts: 0,
@@ -68,7 +68,7 @@ async fn seed(repo: &impl Repository) {
         user_id: "owner".into(),
         token_hash: "presented-digest".into(),
         device_id: Some("device".into()),
-        risk_json: serde_json::json!({}),
+        recipient_hash: Some(qid_core::util::sha256_base64url("owner@example.com")),
         expires_at_epoch_seconds: 200,
         consumed_at_epoch_seconds: None,
         created_at_epoch_seconds: 100,
@@ -124,6 +124,32 @@ async fn assert_state(
 async fn reset_regressions(repo: &impl Repository) {
     seed(repo).await;
     let realm: RealmId = "realm".into();
+    // A delayed issue or a valid proof delivered before a contact change
+    // must not authorize the new mailbox's account.
+    let mut owner = repo.get_user_by_id("owner").await.unwrap().unwrap();
+    let original = owner.email.replace("replacement@example.com".into());
+    repo.update_user(&owner, None).await.unwrap();
+    assert!(
+        !repo
+            .try_issue_password_reset_token(&issuance_token("stale", "realm", "owner", 150), 5, 200)
+            .await
+            .unwrap()
+    );
+    assert!(
+        repo.replace_password_with_reset_token(
+            "reset",
+            &realm,
+            "presented-digest",
+            Some("device"),
+            &credential("owner", "rejected"),
+            150
+        )
+        .await
+        .is_err()
+    );
+    assert_state(repo, "previous", None, false).await;
+    owner.email = original;
+    repo.update_user(&owner, None).await.unwrap();
     // Every rejection leaves both owners' credentials and the unused token intact.
     for (id, realm, hash, device, user, now, expected) in [
         (
@@ -288,6 +314,7 @@ async fn reset_regressions(repo: &impl Repository) {
     unbound.id = "unbound".into();
     unbound.device_id = None;
     unbound.consumed_at_epoch_seconds = None;
+    unbound.recipient_hash = Some(qid_core::util::sha256_base64url("owner@example.com"));
     repo.store_password_reset_token(&unbound).await.unwrap();
     assert!(
         matches!(repo.replace_password_with_reset_token("unbound", &realm, "presented-digest", Some("device"), &credential("owner", "unbound"), 150).await,
@@ -409,7 +436,9 @@ fn issuance_token(id: &str, realm: &str, user: &str, now: u64) -> PasswordResetT
         user_id: user.into(),
         token_hash: "digest".into(),
         device_id: None,
-        risk_json: serde_json::json!({}),
+        recipient_hash: Some(qid_core::util::sha256_base64url(format!(
+            "{user}@example.com"
+        ))),
         created_at_epoch_seconds: now,
         expires_at_epoch_seconds: now + 50,
         consumed_at_epoch_seconds: None,
@@ -478,15 +507,16 @@ async fn issuance_boundaries(repo: &impl Repository) {
             .user_id,
         "owner"
     );
-    // Realm and user are both accounting keys.
+    // A different user has a separate budget; a foreign realm cannot issue for this owner.
     for (id, realm, user) in [
         ("other-user", "realm", "other"),
         ("other-realm", "elsewhere", "owner"),
     ] {
-        assert!(
+        assert_eq!(
             repo.try_issue_password_reset_token(&issuance_token(id, realm, user, 300), 1, 200)
                 .await
-                .unwrap()
+                .unwrap(),
+            realm == "realm"
         );
     }
     // An older task cannot ignore newer records already inserted by another task.
@@ -566,7 +596,7 @@ async fn issuance_concurrency<R: Repository + 'static>(repo: std::sync::Arc<R>) 
     repo.create_user(&User {
         id: "parallel".into(),
         realm_id: "realm".into(),
-        email: None,
+        email: Some("parallel@example.com".into()),
         email_verified: false,
         display_name: None,
         failed_login_attempts: 0,

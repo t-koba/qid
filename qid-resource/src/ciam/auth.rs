@@ -7,7 +7,7 @@ use axum::{
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use qid_core::web::JsonObject;
 use qid_core::{
-    QidError, QidResult,
+    QidError,
     models::{AuditEvent, PasswordCredential, PasswordResetToken},
     notification::{NotificationChannel, NotificationRequest},
     state::SharedState,
@@ -24,22 +24,6 @@ use std::sync::Arc;
 pub struct PasswordResetIssueRequest {
     pub user_id: String,
     pub device_id: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct PasswordResetChallenge {
-    pub id: String,
-    pub user_id: String,
-    pub expires_at_epoch_seconds: u64,
-    pub delivery_ref: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IssuedPasswordResetChallenge {
-    pub challenge: PasswordResetChallenge,
-    pub token_hash: String,
-    pub delivery_secret: String,
-    pub created_at_epoch_seconds: u64,
 }
 
 #[derive(Clone, Deserialize, PartialEq, Eq)]
@@ -145,27 +129,33 @@ pub async fn password_reset_issue<R: Repository + 'static>(
         return password_reset_accepted();
     };
     let policy = realm_config.authentication.password_reset.clone();
-    let issued = match issue_password_reset(&realm, &req, policy.ttl_seconds) {
-        Ok(issued) => issued,
-        Err(error) => return qid_http::error_response(error),
+    let now = util::now_seconds();
+    let Some(expiry) = now
+        .checked_add(policy.ttl_seconds)
+        .filter(|expiry| i64::try_from(*expiry).is_ok())
+    else {
+        return qid_http::error_response(QidError::BadRequest {
+            message: "password reset expiry is out of range".into(),
+        });
     };
+    let secret = generate_password_reset_token();
     let record = PasswordResetToken {
-        id: issued.challenge.id.clone(),
+        id: format!("pwdreset_{}", ulid::Ulid::new()),
         realm_id: realm.clone(),
         user_id: user.id,
-        token_hash: issued.token_hash,
-        device_id: req.device_id.clone(),
-        risk_json: serde_json::json!({}),
-        expires_at_epoch_seconds: issued.challenge.expires_at_epoch_seconds,
+        token_hash: util::sha256_base64url(&secret),
+        device_id: req.device_id,
+        recipient_hash: Some(util::sha256_base64url(&address)),
+        expires_at_epoch_seconds: expiry,
         consumed_at_epoch_seconds: None,
-        created_at_epoch_seconds: issued.created_at_epoch_seconds,
+        created_at_epoch_seconds: now,
     };
     let body = serde_json::json!({
         "instructions": "Submit this one-time token to the password-reset consume endpoint and provide a new password. Server time is authoritative.",
         "realm": realm,
         "token_id": record.id,
-        "token": issued.delivery_secret,
-        "device_id": req.device_id,
+        "token": secret,
+        "device_id": record.device_id,
         "new_password": "<your new password>",
         "expires_at_epoch_seconds": record.expires_at_epoch_seconds
     })
@@ -333,44 +323,6 @@ pub async fn protection_evaluate<R: Repository>(
         "audit_event_id": event.id,
     }))
     .into_response()
-}
-
-pub fn issue_password_reset(
-    realm: &str,
-    req: &PasswordResetIssueRequest,
-    ttl_seconds: u64,
-) -> QidResult<IssuedPasswordResetChallenge> {
-    if realm.trim().is_empty() || req.user_id.trim().is_empty() {
-        return Err(QidError::BadRequest {
-            message: "password reset realm and user_id must not be empty".to_string(),
-        });
-    }
-    if ttl_seconds == 0 {
-        return Err(QidError::BadRequest {
-            message: "password reset ttl_seconds must be positive".to_string(),
-        });
-    }
-    let id = format!("pwdreset_{}", ulid::Ulid::new());
-    let token = generate_password_reset_token();
-    let now = util::now_seconds();
-    let expires_at_epoch_seconds = now
-        .checked_add(ttl_seconds)
-        .filter(|expiry| i64::try_from(*expiry).is_ok())
-        .ok_or_else(|| QidError::BadRequest {
-            message: "password reset expiry is out of range".to_string(),
-        })?;
-    let challenge = PasswordResetChallenge {
-        id,
-        user_id: req.user_id.clone(),
-        expires_at_epoch_seconds,
-        delivery_ref: format!("pwdreset_delivery_{}", ulid::Ulid::new()),
-    };
-    Ok(IssuedPasswordResetChallenge {
-        token_hash: util::sha256_base64url(&token),
-        delivery_secret: token,
-        challenge,
-        created_at_epoch_seconds: now,
-    })
 }
 
 pub fn evaluate_ciam_protection(

@@ -23,7 +23,7 @@
   "ciam_consent_grants": {"realm-record": {"id": "realm-record", "realm_id": "realm", "user_id": "realm-user", "client_registration_id": "realm-record", "client_id": "realm-client", "granted_claims": [], "granted_at_epoch_seconds": 1, "revoked": false}},
   "ciam_verification_challenges": {"realm-record": {"id": "realm-record", "realm_id": "realm", "user_id": "realm-user", "channel": "email", "address": "test@example.com", "purpose": "verify", "code_hash": "realm-hash", "expires_at_epoch_seconds": 900, "created_at_epoch_seconds": 1}},
   "ciam_identity_links": {"realm-record": {"id": "realm-record", "realm_id": "realm", "user_id": "realm-user", "provider": "test", "external_subject": "realm-user", "profile_json": {}, "linked_at_epoch_seconds": 1, "verified": true}},
-  "password_reset_tokens": {"realm-record": {"id": "realm-record", "realm_id": "realm", "user_id": "realm-user", "token_hash": "realm-reset", "risk_json": {}, "expires_at_epoch_seconds": 900, "created_at_epoch_seconds": 1}},
+  "password_reset_tokens": {"realm-record": {"id": "realm-record", "realm_id": "realm", "user_id": "realm-user", "token_hash": "realm-reset", "recipient_hash": null, "expires_at_epoch_seconds": 900, "created_at_epoch_seconds": 1}},
   "ciam_attestations": {"realm-user": {"realm_id":"realm", "user_id":"realm-user", "trust_framework":"test", "verified_at_epoch_seconds":1, "expires_at_epoch_seconds":2, "claims":{}}},
   "ciam_profiles": {"5:realmrealm-user": {"id": "realm-record", "realm_id": "realm", "user_id": "realm-user", "profile_json": {}, "created_at": 1, "updated_at": 1}},
   "workload_identities": {"realm-record": {"id": "realm-record", "realm_id": "realm", "spiffe_id": "spiffe://example.com/realm", "trust_domain": "example.com", "authorities_json": []}},

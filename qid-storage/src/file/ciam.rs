@@ -1469,6 +1469,9 @@ impl FileRepository {
                 crate::domain::conflict::password_reset_token(&token.id)
             })?;
             if let Some((start, max_issuances)) = budget {
+                if !token.matches_recipient(store.users.get(&token.user_id)) {
+                    return Ok(false);
+                }
                 let count = store
                     .password_reset_tokens
                     .values()
@@ -1535,8 +1538,12 @@ impl FileRepository {
             None
         };
         let mut store = self.store.write().await;
-        let token = store
-            .password_reset_tokens
+        let Store {
+            users,
+            password_reset_tokens,
+            ..
+        } = &mut *store;
+        let token = password_reset_tokens
             .get_mut(id)
             .ok_or_else(|| QidError::NotFound {
                 resource: crate::domain::resource::PASSWORD_RESET_TOKEN.into(),
@@ -1548,7 +1555,13 @@ impl FileRepository {
             device_id,
             consumed_at,
         )?;
+        if !token.matches_recipient(users.get(&token.user_id)) {
+            return Err(QidError::BadRequest {
+                message: "owner_mismatch".into(),
+            });
+        }
         let previous_token = token.clone();
+        token.recipient_hash = None;
         token.consumed_at_epoch_seconds = Some(consumed_at);
         let previous = store
             .credentials_password

@@ -220,31 +220,17 @@ impl CiamRepository for SqlRepository {
                 message: crate::domain::conflict::ciam_verification_challenge(),
             });
         }
-        let current_owner: Option<(String, Option<String>, i64)> =
-            sqlx::query_as(match self.database_kind {
-                SqlDatabaseKind::Sqlite => {
-                    "SELECT realm_id, email, CAST(email_verified AS BIGINT) FROM users WHERE id = $1 AND realm_id = $2"
-                }
-                SqlDatabaseKind::Postgres => {
-                    "SELECT realm_id, email, CAST(email_verified AS BIGINT) FROM users WHERE id = $1 AND realm_id = $2 FOR UPDATE"
-                }
-            })
-            .bind(&challenge.user_id)
-            .bind(&challenge.realm_id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(storage_to_qid_error)?;
-        let Some((owner_realm_id, owner_email, owner_email_verified)) = current_owner else {
-            tx.rollback().await.map_err(storage_to_qid_error)?;
-            return Ok(false);
-        };
-        if !crate::domain::delivery_issue_owner_matches(
-            challenge,
-            &owner_realm_id,
-            owner_email.as_deref(),
-            owner_email_verified != 0,
-        ) {
-            tx.rollback().await.map_err(storage_to_qid_error)?;
+        let owner = self
+            .lock_delivery_owner(&mut tx, &challenge.realm_id, &challenge.user_id)
+            .await?;
+        if !owner.is_some_and(|user| {
+            crate::domain::delivery_issue_owner_matches(
+                challenge,
+                &user.realm_id,
+                user.email.as_deref(),
+                user.email_verified,
+            )
+        }) {
             return Ok(false);
         }
         // No upsert can overwrite identity or reset attempts/consumption.
@@ -299,18 +285,9 @@ impl CiamRepository for SqlRepository {
         let challenge: CiamVerificationChallengeRecord = row.into();
         // Lock the current owner through commit, not merely the snapshot in the
         // EXISTS above. SQLite's first write already locks competing writers.
-        let user: Option<UserRow> = sqlx::query_as(match self.database_kind {
-            SqlDatabaseKind::Sqlite => "SELECT * FROM users WHERE id = $1 AND realm_id = $2",
-            SqlDatabaseKind::Postgres => {
-                "SELECT * FROM users WHERE id = $1 AND realm_id = $2 FOR UPDATE"
-            }
-        })
-        .bind(&challenge.user_id)
-        .bind(realm_id.as_str())
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(storage_to_qid_error)?;
-        let user: Option<User> = user.map(Into::into);
+        let user = self
+            .lock_delivery_owner(&mut tx, realm_id.as_str(), &challenge.user_id)
+            .await?;
         let Some(user) = user.filter(|u| {
             crate::domain::delivery_is_sms(purpose)
                 || u.email_verified && u.email.as_deref() == Some(challenge.address.as_str())
@@ -428,14 +405,14 @@ impl CiamRepository for SqlRepository {
     async fn store_password_reset_token(&self, token: &PasswordResetToken) -> QidResult<()> {
         token.validate()?;
         let result = sqlx::query(
-            "INSERT INTO password_reset_tokens (id, realm_id, user_id, token_hash, device_id, risk_json, expires_at_epoch_seconds, consumed_at_epoch_seconds, created_at_epoch_seconds) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT(id) DO NOTHING",
+            "INSERT INTO password_reset_tokens (id, realm_id, user_id, token_hash, device_id, recipient_hash, expires_at_epoch_seconds, consumed_at_epoch_seconds, created_at_epoch_seconds) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT(id) DO NOTHING",
         )
         .bind(&token.id)
         .bind(&token.realm_id)
         .bind(&token.user_id)
         .bind(&token.token_hash)
         .bind(&token.device_id)
-        .bind(token.risk_json.to_string())
+        .bind(&token.recipient_hash)
         .bind(token.expires_at_epoch_seconds as i64)
         .bind(token.consumed_at_epoch_seconds.map(|value| value as i64))
         .bind(token.created_at_epoch_seconds as i64)
@@ -455,33 +432,32 @@ impl CiamRepository for SqlRepository {
     ) -> QidResult<bool> {
         let start =
             crate::domain::password_reset_window_start(token, max_issuances, window_seconds)?;
-        let mut tx = self.begin_write("BEGIN").await?;
-        if self.database_kind == SqlDatabaseKind::Postgres {
-            // Transaction-scoped per-account serialization across connections/processes.
-            // Hash collisions only serialize unrelated accounts; they cannot bypass a budget.
-            sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-                .bind(serde_json::json!([token.realm_id, token.user_id]).to_string())
-                .execute(&mut *tx)
-                .await
-                .map_err(storage_to_qid_error)?;
-        }
+        let mut tx = self
+            .begin_write("BEGIN ISOLATION LEVEL READ COMMITTED")
+            .await?;
+        // The account row also serializes budget decisions across connections.
+        let owner = self
+            .lock_delivery_owner(&mut tx, &token.realm_id, &token.user_id)
+            .await?;
         // Shared validation above proves every u64 timestamp fits i64. Deliberately
         // attempt duplicate IDs even over budget, so collisions remain storage errors.
         let result = sqlx::query(
-            "INSERT INTO password_reset_tokens (id, realm_id, user_id, token_hash, device_id, risk_json, expires_at_epoch_seconds, consumed_at_epoch_seconds, created_at_epoch_seconds) SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9 WHERE EXISTS (SELECT 1 FROM password_reset_tokens WHERE id = $1) OR (SELECT COUNT(*) FROM password_reset_tokens WHERE realm_id = $2 AND user_id = $3 AND created_at_epoch_seconds >= $10) < $11",
+            "INSERT INTO password_reset_tokens (id, realm_id, user_id, token_hash, device_id, recipient_hash, expires_at_epoch_seconds, consumed_at_epoch_seconds, created_at_epoch_seconds) SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9 WHERE EXISTS (SELECT 1 FROM password_reset_tokens WHERE id = $1) OR (SELECT COUNT(*) FROM password_reset_tokens WHERE realm_id = $2 AND user_id = $3 AND created_at_epoch_seconds >= $10) < $11",
         )
         .bind(&token.id)
         .bind(&token.realm_id)
         .bind(&token.user_id)
         .bind(&token.token_hash)
         .bind(&token.device_id)
-        .bind(token.risk_json.to_string())
+        .bind(&token.recipient_hash)
         .bind(token.expires_at_epoch_seconds as i64)
         .bind(token.consumed_at_epoch_seconds.map(|value| value as i64))
         .bind(token.created_at_epoch_seconds as i64)
         .bind(start as i64)
-        .bind(i64::from(max_issuances))
-        .execute(&mut *tx).await.map_err(storage_to_qid_error)?;
+        // No admission slots for an absent or changed recipient. Duplicate
+        // IDs still take the conflict path, as they do in File.
+        .bind(if token.matches_recipient(owner.as_ref()) { i64::from(max_issuances) } else { 0 })
+        .execute(&mut *tx).await.map_err(|error| unique_violation_to_qid_error(error, || QidError::Conflict {message: crate::domain::conflict::password_reset_token(&token.id)}))?;
         tx.commit().await.map_err(storage_to_qid_error)?;
         Ok(result.rows_affected() == 1)
     }
@@ -506,8 +482,11 @@ impl CiamRepository for SqlRepository {
         consumed_at: u64,
     ) -> QidResult<()> {
         // Serialize validation with consumption: SQLite begins IMMEDIATE;
-        // PostgreSQL locks just this token until the reset commits.
+        // PostgreSQL locks the account and token until the reset commits.
         let mut tx = self.begin_write("BEGIN").await?;
+        let owner = self
+            .lock_delivery_owner(&mut tx, realm_id.as_str(), &credential.user_id)
+            .await?;
         let row: PasswordResetTokenRow = sqlx::query_as(match self.database_kind {
             SqlDatabaseKind::Sqlite => "SELECT * FROM password_reset_tokens WHERE id = $1",
             SqlDatabaseKind::Postgres => {
@@ -529,7 +508,12 @@ impl CiamRepository for SqlRepository {
             device_id,
             consumed_at,
         )?;
-        let result = sqlx::query("UPDATE password_reset_tokens SET consumed_at_epoch_seconds = $1 WHERE id = $2 AND consumed_at_epoch_seconds IS NULL")
+        if !token.matches_recipient(owner.as_ref()) {
+            return Err(QidError::BadRequest {
+                message: "owner_mismatch".into(),
+            });
+        }
+        let result = sqlx::query("UPDATE password_reset_tokens SET consumed_at_epoch_seconds = $1, recipient_hash = NULL WHERE id = $2 AND consumed_at_epoch_seconds IS NULL")
             .bind(consumed_at as i64).bind(id).execute(&mut *tx).await.map_err(storage_to_qid_error)?;
         if result.rows_affected() != 1 {
             return Err(QidError::Internal {
@@ -1639,6 +1623,26 @@ impl CiamRepository for SqlRepository {
 }
 
 impl SqlRepository {
+    async fn lock_delivery_owner(
+        &self,
+        connection: &mut sqlx::AnyConnection,
+        realm_id: &str,
+        user_id: &str,
+    ) -> QidResult<Option<User>> {
+        let user: Option<UserRow> = sqlx::query_as(match self.database_kind {
+            SqlDatabaseKind::Sqlite => "SELECT * FROM users WHERE id = $1 AND realm_id = $2",
+            SqlDatabaseKind::Postgres => {
+                "SELECT * FROM users WHERE id = $1 AND realm_id = $2 FOR UPDATE"
+            }
+        })
+        .bind(user_id)
+        .bind(realm_id)
+        .fetch_optional(connection)
+        .await
+        .map_err(storage_to_qid_error)?;
+        Ok(user.map(Into::into))
+    }
+
     /// Build the stored record, rejecting rows that fail current
     /// `AgentEnrollment::validate` as corruption. Puts always validate, so
     /// such a row can only come from an older writer; the file backend

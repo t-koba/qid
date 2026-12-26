@@ -10,7 +10,23 @@ fn reset_credential(hash: &str) -> PasswordCredential {
     }
 }
 
+async fn reset_owner(repo: &FileRepository) {
+    repo.create_user(&User {
+        id: "user".into(),
+        realm_id: "test".into(),
+        email: Some("user@example.com".into()),
+        email_verified: false,
+        display_name: None,
+        failed_login_attempts: 0,
+        locked_until: None,
+        org: None,
+    })
+    .await
+    .unwrap();
+}
+
 async fn seed_reset(repo: &FileRepository) {
+    reset_owner(repo).await;
     repo.store_password_credential(&reset_credential("previous"))
         .await
         .unwrap();
@@ -41,7 +57,7 @@ fn reset_token() -> PasswordResetToken {
         user_id: "user".into(),
         token_hash: "digest".into(),
         device_id: None,
-        risk_json: serde_json::json!({}),
+        recipient_hash: Some(qid_core::util::sha256_base64url("user@example.com")),
         expires_at_epoch_seconds: 200,
         consumed_at_epoch_seconds: None,
         created_at_epoch_seconds: 100,
@@ -220,6 +236,7 @@ async fn cancelled_immediate_password_reset_token_writes_finish_or_roll_back() {
 async fn interval_password_reset_token_writes_keep_dirty_state_and_classifications() {
     let (file, mut repo) = TestFile::new().await;
     repo.migrate().await.unwrap();
+    reset_owner(&repo).await;
     repo.flush_mode = FileFlushMode::Interval(Duration::from_secs(3600));
     let persisted = tokio::fs::read(&file.0).await.unwrap();
     let token = reset_token();

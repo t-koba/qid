@@ -364,7 +364,8 @@ pub trait CiamRepository: Send + Sync + 'static {
     /// Reusing an ID returns `Conflict` and leaves the original token, including
     /// its consumption state, unchanged.
     async fn store_password_reset_token(&self, token: &PasswordResetToken) -> QidResult<()>;
-    /// Atomically insert under a rolling per-(realm,user) issuance budget.
+    /// Atomically check the current realm, user and delivery mailbox and
+    /// insert under a rolling per-(realm,user) issuance budget.
     /// `true` means inserted; `false` means suppressed with no write. Duplicate
     /// IDs and storage errors are errors, never suppression. Count every record
     /// (including consumed/expired/failed delivery) created at or after created-window+1. Newer records also count if
@@ -377,7 +378,7 @@ pub trait CiamRepository: Send + Sync + 'static {
         window_seconds: u64,
     ) -> QidResult<bool>;
     async fn get_password_reset_token(&self, id: &str) -> QidResult<Option<PasswordResetToken>>;
-    /// Validate an unused, unexpired, owner/device/hash-bound reset token,
+    /// Validate an unused, unexpired, owner/mailbox/device/hash-bound reset token,
     /// replace its owner's credential and revoke that owner's active sessions
     /// in the same atomic storage operation. Session-revoked events are
     /// published only after commit. `token_hash` is the presented token's

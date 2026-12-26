@@ -67,7 +67,9 @@ impl CiamDeletionFixture {
                 user_id: id.into(),
                 token_hash: "reset-hash".into(),
                 device_id: Some("device".into()),
-                risk_json: serde_json::json!({"score": 20}),
+                recipient_hash: Some(qid_core::util::sha256_base64url(format!(
+                    "{id}@example.com"
+                ))),
                 expires_at_epoch_seconds: 900,
                 consumed_at_epoch_seconds: None,
                 created_at_epoch_seconds: 100,

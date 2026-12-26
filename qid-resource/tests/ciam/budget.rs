@@ -385,7 +385,7 @@ async fn password_screening_refusals_preserve_reset_proof_and_old_credential_for
             user_id: "user-ciam".into(),
             token_hash: qid_core::util::sha256_base64url("reset-proof"),
             device_id: None,
-            risk_json: serde_json::json!({}),
+            recipient_hash: Some(qid_core::util::sha256_base64url("ciam@example.com")),
             expires_at_epoch_seconds: now + 60,
             consumed_at_epoch_seconds: None,
             created_at_epoch_seconds: now,

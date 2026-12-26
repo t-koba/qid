@@ -571,6 +571,15 @@ ops:
 
 `ops.cluster.multi_region_active_active` is a declared topology label, not validated active-active HA or leader election. It records deployment intent alongside `cluster_id`, `region`, and `node_id`; qid does not prove multi-region replication or elect a global leader from this flag.
 
+## Password reset mailbox binding
+
+When introducing recipient binding, retire all outstanding reset links. SQL
+migration `20261226000003` does this automatically. For File, stop writers,
+back up the document and replace `risk_json` in every password reset token
+with `"recipient_hash": null` before reopening it. Never infer the delivery
+address from today's account. Keep the rows for issuance accounting and the
+original consumption timestamps for history. Users need to request new links.
+
 ## File store write recovery
 
 Reserve `<store>.stage` beside the main store. Store files cannot live inside

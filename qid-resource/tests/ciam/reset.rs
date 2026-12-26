@@ -62,7 +62,10 @@ async fn ciam_password_reset_issue_is_generic_and_delivery_is_nonblocking() {
     assert_eq!(record.realm_id, "test");
     assert_eq!(record.user_id, "user-ciam");
     assert_eq!(record.device_id.as_deref(), Some("device-1"));
-    assert_eq!(record.risk_json, serde_json::json!({}));
+    assert_eq!(
+        record.recipient_hash,
+        Some(qid_core::util::sha256_base64url(&request.recipient))
+    );
     assert_eq!(record.token_hash, qid_core::util::sha256_base64url(secret));
     assert_eq!(
         record.expires_at_epoch_seconds - record.created_at_epoch_seconds,
@@ -229,7 +232,7 @@ async fn assert_atomic_password_reset(config: QidConfig) {
         user_id: "user-ciam".to_string(),
         token_hash: qid_core::util::sha256_base64url(expected_token),
         device_id: Some("device-1".to_string()),
-        risk_json: serde_json::json!({"score":10}),
+        recipient_hash: Some(qid_core::util::sha256_base64url("ciam@example.com")),
         expires_at_epoch_seconds: now + 900,
         consumed_at_epoch_seconds: None,
         created_at_epoch_seconds: now,

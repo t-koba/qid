@@ -55,7 +55,7 @@ where
         user_id: user.id.clone(),
         token_hash: "incumbent-token-hash".to_string(),
         device_id: Some("device-owner".to_string()),
-        risk_json: serde_json::json!({"score": 4}),
+        recipient_hash: Some(qid_core::util::sha256_base64url("owner@example.com")),
         expires_at_epoch_seconds: 1_700_000_100,
         consumed_at_epoch_seconds: None,
         created_at_epoch_seconds: 1_700_000_000,
@@ -118,6 +118,7 @@ where
         stored,
         PasswordResetToken {
             consumed_at_epoch_seconds: Some(1_700_000_050),
+            recipient_hash: None,
             ..token
         }
     );

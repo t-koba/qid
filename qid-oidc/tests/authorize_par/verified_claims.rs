@@ -63,7 +63,23 @@ async fn verified_claims_handoff_is_explicit_and_rechecks_policy() {
         &state,
         "ida",
         "ida-key",
-        HashMap::from([("claims".into(), serde_json::from_str(raw).unwrap())]),
+        HashMap::from([
+            ("client_id".into(), serde_json::json!("par-client")),
+            ("response_type".into(), serde_json::json!("code")),
+            (
+                "redirect_uri".into(),
+                serde_json::json!("https://app.example.com/callback"),
+            ),
+            ("scope".into(), serde_json::json!("openid")),
+            ("state".into(), serde_json::json!("s")),
+            ("nonce".into(), serde_json::json!("n")),
+            (
+                "code_challenge".into(),
+                serde_json::json!(util::sha256_base64url(PKCE_VERIFIER)),
+            ),
+            ("code_challenge_method".into(), serde_json::json!("S256")),
+            ("claims".into(), serde_json::from_str(raw).unwrap()),
+        ]),
     )
     .await;
     let uri = "urn:ietf:params:oauth:request_uri:ida";

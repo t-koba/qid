@@ -218,6 +218,11 @@ pub async fn push_authorization_request<R: Repository>(
             message: "signed request object is required for PAR".to_string(),
         });
     }
+    // With JAR, authorization parameters belong in the signed object
+    // (RFC 9126 §3). A separate DPoP proof header remains possible.
+    if req.authorization.request.is_some() && req.authorization.dpop_jkt.is_some() {
+        return qid_http::error_response(invalid_par_body("put dpop_jkt in the request object"));
+    }
     if req
         .authorization
         .dpop_jkt

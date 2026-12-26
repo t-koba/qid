@@ -3,12 +3,10 @@
 use super::*;
 use qid_crypto::{Jwk, jwk::matching_jwk_candidates, jwt::verify_jwt_signature_with_jwk};
 
-pub(super) async fn merge_request_object<R: Repository>(
+pub(super) async fn verify_request_object<R: Repository>(
     state: &SharedState<R>,
-    merged: &mut AuthorizeParameters,
     request_object: &str,
-    known_client: Option<&Client>,
-) -> QidResult<Client> {
+) -> QidResult<(AuthorizeRequest, Client)> {
     qid_core::jwt::check_jwt_header(request_object)
         .map_err(|e| unauthorized(format!("invalid request object header: {e}")))?;
     let header = jsonwebtoken::decode_header(request_object)
@@ -27,106 +25,30 @@ pub(super) async fn merge_request_object<R: Repository>(
         jsonwebtoken::Algorithm::PS512 => "PS512",
         jsonwebtoken::Algorithm::EdDSA => "EdDSA",
     };
-    let payload = parse_request_object_payload(request_object)?;
-    // The request object names the client that signed it. A request that
-    // already resolved its client resolves no further.
-    let identity = request_object_string(&payload, "client_id")
-        .or_else(|| request_object_string(&payload, "sub"))
-        .or_else(|| request_object_string(&payload, "iss"));
-    let client = match known_client {
-        Some(client) if identity.as_deref() == Some(client.client_id.as_str()) => client.clone(),
-        _ => find_request_object_client(state, &payload).await?,
-    };
+    let mut payload = parse_request_object_payload(request_object)?;
+    let client = find_request_object_client(state, &payload).await?;
     enforce_allowed_request_object_alg(state, &client.realm_id, alg_name)?;
     verify_request_object_signature(request_object, &header, &client, alg_name)?;
     validate_request_object_audience(state, &client.realm_id, &payload)?;
     validate_request_object_registered_claims(&payload, &client.client_id)?;
     validate_request_object_time(&payload)?;
-    if let Some(client_id) = request_object_string(&payload, "client_id")
-        .or_else(|| request_object_string(&payload, "sub"))
-        .or_else(|| request_object_string(&payload, "iss"))
-    {
-        merge_authorize_param(&mut merged.client_id, Some(client_id), "client_id")?;
+    if payload.get("request").is_some() || payload.get("request_uri").is_some() {
+        return Err(bad_request("nested request object"));
     }
-    merge_authorize_param(
-        &mut merged.response_type,
-        request_object_string(&payload, "response_type"),
-        "response_type",
-    )?;
-    merge_authorize_param(
-        &mut merged.redirect_uri,
-        request_object_string(&payload, "redirect_uri"),
-        "redirect_uri",
-    )?;
-    merge_optional_authorize_param(
-        &mut merged.scope,
-        request_object_string(&payload, "scope"),
-        "scope",
-    )?;
-    merge_optional_authorize_param(
-        &mut merged.state,
-        request_object_string(&payload, "state"),
-        "state",
-    )?;
-    merge_optional_authorize_param(
-        &mut merged.response_mode,
-        request_object_string(&payload, "response_mode"),
-        "response_mode",
-    )?;
-    merge_optional_authorize_param(
-        &mut merged.code_challenge,
-        request_object_string(&payload, "code_challenge"),
-        "code_challenge",
-    )?;
-    merge_optional_authorize_param(
-        &mut merged.code_challenge_method,
-        request_object_string(&payload, "code_challenge_method"),
-        "code_challenge_method",
-    )?;
-    merge_optional_authorize_param(
-        &mut merged.resource,
-        request_object_string(&payload, "resource"),
-        "resource",
-    )?;
-    merge_optional_authorize_param(
-        &mut merged.authorization_details,
-        payload.get("authorization_details").cloned(),
-        "authorization_details",
-    )?;
-    merge_optional_authorize_param(
-        &mut merged.nonce,
-        request_object_string(&payload, "nonce"),
-        "nonce",
-    )?;
-    merge_optional_authorize_param(
-        &mut merged.prompt,
-        request_object_string(&payload, "prompt"),
-        "prompt",
-    )?;
-    merge_max_age_param(
-        &mut merged.max_age,
-        payload.get("max_age").and_then(|v| v.as_u64()),
-    )?;
-    merge_optional_authorize_param(
-        &mut merged.acr_values,
-        request_object_string(&payload, "acr_values"),
-        "acr_values",
-    )?;
-    merge_claims_param(
-        &mut merged.claims,
-        payload.get("claims").map(|value| value.to_string()),
-    )?;
-    let request_dpop_jkt = match payload.get("dpop_jkt") {
-        Some(value) => Some(
-            value
-                .as_str()
-                .ok_or_else(|| bad_request("request object dpop_jkt must be a string"))?
-                .to_string(),
-        ),
-        None => None,
-    };
-    merge_optional_authorize_param(&mut merged.dpop_jkt, request_dpop_jkt, "dpop_jkt")?;
-    Ok(client)
+    // The JWT `claims` member carries the JSON document directly, not its query encoding.
+    if let Some(claims) = payload.get_mut("claims") {
+        *claims = serde_json::Value::String(claims.to_string());
+    }
+    if payload
+        .get("dpop_jkt")
+        .is_some_and(|value| !value.is_string())
+    {
+        return Err(bad_request("request object dpop_jkt must be a string"));
+    }
+    let mut params: AuthorizeRequest = serde_json::from_value(payload)
+        .map_err(|_| bad_request("invalid request object parameters"))?;
+    params.client_id = Some(client.client_id.clone());
+    Ok((params, client))
 }
 
 fn request_object_string(claims: &serde_json::Value, name: &str) -> Option<String> {

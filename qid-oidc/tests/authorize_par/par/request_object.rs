@@ -30,6 +30,15 @@ async fn authorize_accepts_signed_request_object() {
     );
     let request_object = signed_request_object(&state, "jar-test", "jar-test-key", extra).await;
 
+    let augmented = format!(
+        "{}?request={}&max_age=900",
+        state.paths.authorize,
+        urlencoding::encode(&request_object)
+    );
+    assert_eq!(
+        get_uri(app.clone(), augmented, None).await.status(),
+        StatusCode::BAD_REQUEST
+    );
     let get_response = get_uri(
         app.clone(),
         format!(

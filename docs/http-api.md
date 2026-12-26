@@ -286,7 +286,12 @@ JSON parameters must not use `null` (omit optional parameters instead).
 
 PAR preserves the supported authorization parameters for the authorization
 endpoint and rejects unsupported names. Use the returned `request_uri` at the
-authorization endpoint; do not include it in a push. Body credentials
+authorization endpoint; do not include it in a push. Send the matching `client_id`
+and `request_uri` in the browser. Browser parameters may repeat, but cannot
+add to or change, the pushed authorization parameters. A signed `request`
+object must contain the authorization parameters itself; push it rather than
+sending both `request` and `request_uri` in the browser. With a signed request,
+put `dpop_jkt` inside the object or bind the key through a DPoP proof header. Body credentials
 (`client_secret`, `client_assertion`, and `client_assertion_type`) are used only
 for PAR client authentication and are not stored with the request parameters.
 

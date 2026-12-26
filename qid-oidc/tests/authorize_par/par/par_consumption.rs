@@ -26,6 +26,12 @@ async fn authorize_consumes_par_request_uri_once_after_successful_login() {
     )
     .await;
 
+    // An unsigned addition cannot change the request or spend the reference.
+    let augmented = format!("{}&nonce=extra", par_authorize_url(&state, request_uri));
+    assert_eq!(
+        post_form(app.clone(), augmented, LOGIN_FORM).await.status(),
+        StatusCode::BAD_REQUEST
+    );
     let challenge = get_json(app.clone(), par_authorize_url(&state, request_uri), None).await;
     assert_eq!(challenge["client_id"], "par-client");
     assert_eq!(challenge["state"], "state-from-par");

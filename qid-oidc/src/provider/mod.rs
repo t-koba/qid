@@ -34,8 +34,8 @@ mod request_object;
 #[cfg(test)]
 use request_object::parse_request_object_payload;
 use request_object::{
-    merge_request_object, realm_requires_pushed_authorization_request,
-    realm_requires_signed_request_object,
+    realm_requires_pushed_authorization_request, realm_requires_signed_request_object,
+    verify_request_object,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -126,82 +126,40 @@ fn claims_documents_conflict(first: &str, second: &str) -> bool {
     }
 }
 
-/// Merge a `claims` document: absent takes it, equal keeps it, else fail.
-fn merge_claims_param(target: &mut Option<String>, source: Option<String>) -> QidResult<()> {
-    let Some(source) = source else {
-        return Ok(());
-    };
-    match target.as_deref() {
-        None => *target = Some(source),
-        Some(current) if !claims_documents_conflict(current, &source) => {}
-        Some(_) => {
-            return Err(bad_request("claims conflicts with request_uri payload"));
-        }
+/// Outer parameters may repeat protected values, never supply missing ones.
+/// `request` and `request_uri` are transport, not authorization parameters.
+fn check_repetitions(outer: &AuthorizeRequest, protected: &AuthorizeRequest) -> QidResult<()> {
+    macro_rules! check {
+        ($($field:ident),+ $(,)?) => {$(
+            if outer.$field.is_some() && outer.$field != protected.$field {
+                return Err(bad_request(concat!(stringify!($field), " conflicts with protected request")));
+            }
+        )+};
     }
-    Ok(())
-}
-
-/// Merge a `max_age` value: absent takes it, equal keeps it, else fail.
-fn merge_max_age_param(target: &mut Option<u64>, source: Option<u64>) -> QidResult<()> {
-    let Some(source) = source else {
-        return Ok(());
-    };
-    if target.is_none_or(|existing| existing == source) {
-        *target = Some(source);
-        Ok(())
-    } else {
-        Err(bad_request("max_age conflicts with request_uri payload"))
-    }
-}
-
-fn merge_par_parameters(
-    merged: &mut AuthorizeParameters,
-    par_params: AuthorizeRequest,
-    par_client_id: &str,
-) -> QidResult<()> {
-    merge_authorize_param(&mut merged.client_id, par_params.client_id, "client_id")?;
-    merge_authorize_param(
-        &mut merged.response_type,
-        par_params.response_type,
-        "response_type",
-    )?;
-    merge_authorize_param(
-        &mut merged.redirect_uri,
-        par_params.redirect_uri,
-        "redirect_uri",
-    )?;
-    merge_optional_authorize_param(&mut merged.scope, par_params.scope, "scope")?;
-    merge_optional_authorize_param(&mut merged.state, par_params.state, "state")?;
-    merge_optional_authorize_param(
-        &mut merged.response_mode,
-        par_params.response_mode,
-        "response_mode",
-    )?;
-    merge_optional_authorize_param(
-        &mut merged.code_challenge,
-        par_params.code_challenge,
-        "code_challenge",
-    )?;
-    merge_optional_authorize_param(
-        &mut merged.code_challenge_method,
-        par_params.code_challenge_method,
-        "code_challenge_method",
-    )?;
-    merge_optional_authorize_param(&mut merged.resource, par_params.resource, "resource")?;
-    merge_optional_authorize_param(
-        &mut merged.authorization_details,
-        par_params.authorization_details,
-        "authorization_details",
-    )?;
-    merge_optional_authorize_param(&mut merged.nonce, par_params.nonce, "nonce")?;
-    merge_optional_authorize_param(&mut merged.prompt, par_params.prompt, "prompt")?;
-    merge_optional_authorize_param(&mut merged.acr_values, par_params.acr_values, "acr_values")?;
-    merge_claims_param(&mut merged.claims, par_params.claims)?;
-    merge_max_age_param(&mut merged.max_age, par_params.max_age)?;
-    merge_optional_authorize_param(&mut merged.dpop_jkt, par_params.dpop_jkt, "dpop_jkt")?;
-
-    if merged.client_id != par_client_id {
-        return Err(unauthorized("request_uri client mismatch"));
+    check!(
+        client_id,
+        response_type,
+        redirect_uri,
+        scope,
+        state,
+        response_mode,
+        code_challenge,
+        code_challenge_method,
+        resource,
+        authorization_details,
+        nonce,
+        prompt,
+        acr_values,
+        max_age,
+        dpop_jkt
+    );
+    if let Some(claims) = &outer.claims
+        && protected
+            .claims
+            .as_deref()
+            .is_none_or(|value| claims_documents_conflict(claims, value))
+    {
+        return Err(bad_request("claims conflicts with protected request"));
     }
     Ok(())
 }
@@ -217,42 +175,6 @@ fn require_authorize_fields(req: &AuthorizeParameters) -> QidResult<()> {
         return Err(bad_request("redirect_uri required"));
     }
     Ok(())
-}
-
-fn merge_authorize_param(target: &mut String, source: Option<String>, name: &str) -> QidResult<()> {
-    let Some(source) = source else {
-        return Ok(());
-    };
-    if target.is_empty() {
-        *target = source;
-        return Ok(());
-    }
-    if target != &source {
-        return Err(bad_request(format!(
-            "{name} conflicts with request_uri payload"
-        )));
-    }
-    Ok(())
-}
-
-fn merge_optional_authorize_param<T: PartialEq>(
-    target: &mut Option<T>,
-    source: Option<T>,
-    name: &str,
-) -> QidResult<()> {
-    let Some(source) = source else {
-        return Ok(());
-    };
-    match target {
-        Some(current) if current != &source => Err(bad_request(format!(
-            "{name} conflicts with request_uri payload"
-        ))),
-        Some(_) => Ok(()),
-        None => {
-            *target = Some(source);
-            Ok(())
-        }
-    }
 }
 
 impl AuthorizeParameters {

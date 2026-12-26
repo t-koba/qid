@@ -62,13 +62,6 @@ impl OidcContinuationRepository for SqlRepository {
 
     async fn cleanup_expired_oidc_continuations(&self, now: u64, limit: u32) -> QidResult<u64> {
         state::validate_cleanup(now, limit)?;
-        let deleted = sqlx::query("DELETE FROM oidc_authorization_continuations WHERE id IN (SELECT id FROM oidc_authorization_continuations WHERE expires_at <= $1 ORDER BY expires_at, id LIMIT $2)")
-            .bind(now as i64)
-            .bind(i64::from(limit))
-            .execute(&self.pool)
-            .await
-            .map_err(storage_to_qid_error)?
-            .rows_affected();
-        Ok(deleted)
+        self.cleanup_expired_rows(now, limit, "DELETE FROM oidc_authorization_continuations WHERE id IN (SELECT id FROM oidc_authorization_continuations WHERE expires_at <= $1 ORDER BY expires_at, id LIMIT $2)").await
     }
 }

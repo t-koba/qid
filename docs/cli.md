@@ -267,7 +267,7 @@ SIEM and notification delivery send HTTPS requests by default. Add `--dry-run` t
 | `audit-siem-deliver` | Send a SIEM webhook to an HTTPS endpoint; `--dry-run` records without sending. |
 | `audit-siem-redrive` | Redrive a persistent SIEM delivery queue entry. |
 | `notification-deliver` | Send email or push notification to an HTTPS endpoint, or send email via SMTP when `--provider` is `smtp(s)://`; `--dry-run` records without sending. |
-| `push-cleanup` | Delete bounded batches of expired push records, OIDC authorization continuations, CIBA grants, CIAM attestations, AAuth agent enrollments and person-token records, admin elevations, and DCR initial access token usage; clear expired verified_claims selectors; schedule repeated invocations externally. |
+| `push-cleanup` | Delete bounded batches of expired push records, access tokens, device grants, OIDC authorization continuations, CIBA grants, CIAM attestations, AAuth agent enrollments and person-token records, admin elevations, and DCR initial access token usage; clear expired verified_claims selectors; schedule repeated invocations externally. |
 | `directory-sync` | Synchronize a configured directory provider. |
 | `scim-outbound-sync` | Reconcile realm SCIM users and groups to HTTPS; dry-run by default, `--apply` enables writes. |
 | `key-rotation-plan` | Plan key rotation and optionally record an audit event. |
@@ -309,13 +309,13 @@ cargo run --bin qid-worker -- --config /etc/qid/qid.yaml push-cleanup --limit 10
 ```
 
 `push-cleanup` is a one-shot command; configure an external scheduler to run
-it repeatedly. `--limit` bounds each push, device authorization grant, OIDC
+it repeatedly. `--limit` bounds each push, access token, device authorization grant, OIDC
 continuation, CIBA grant, CIAM attestation, AAuth agent enrollment, AAuth
 person-token record, admin elevation, and DCR initial access token usage batch
 independently (default `100`, allowed `1..=1000`). The same limit separately
 bounds selector clearing for expired authorization codes and token families
 (`selector_rows_cleared`). While qidd owns a file store, it also reclaims expired
-device, OIDC continuation and CIBA grants on its configured protocol-state
+push records, access tokens, device grants, OIDC continuations and CIBA grants on its configured protocol-state
 cleanup interval.
 
 ### SCIM outbound

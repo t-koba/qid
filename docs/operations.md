@@ -588,23 +588,24 @@ never authoritative and must never be promoted as a backup.
 `qid-worker push-cleanup` is a one-shot, bounded cleanup operation. Configure an
 external scheduler to invoke it repeatedly with the current QID configuration;
 QID does not schedule the command. Each invocation deletes up to `--limit`
-expired records independently for push, OIDC authorization continuations,
+expired records independently for push, access tokens, OIDC authorization continuations,
 device authorization grants, CIBA grants, CIAM attestations, AAuth agent
 enrollments, AAuth person-token interactions and grants, admin elevations, and
 DCR initial access token usage
 (default `100`, range `1..=1000`). With file storage, the worker can open the
 store only when the server or another process does not hold its exclusive lock.
-While qidd is running with a file store, it removes expired OIDC authorization
-continuations, device authorization grants and CIBA grants at the configured
+While qidd owns the file store, it removes expired push records, access tokens,
+OIDC continuations, device authorization grants and CIBA grants every
 `ops.cleanup.file_protocol_state_interval_seconds`, up to
 `ops.cleanup.file_protocol_state_batch_limit` records of each type per pass.
-This keeps abandoned continuation state and Ping notification credentials on
-the live repository without a second process acquiring the file lock. Keep the
-worker schedule for the other cleanup categories and for periods when qidd is
-stopped; SQL-backed cleanup also uses the worker schedule. The live file store
-additionally reclaims up to 100 expired DCR counters inside each successful
-metered registration, within the already-open repository and its single
-serialization.
+Schedule the worker for SQL stores and for other categories while qidd is
+stopped on file stores. The live file store also reclaims up to 100 expired
+DCR counters per successful metered registration.
+
+Access tokens (JWT and opaque, revoked or not) become eligible at `expires_at`.
+The worker includes `access_tokens_deleted` in `deleted`. Cleanup leaves refresh
+families and reuse detection intact. Size each batch and interval to keep up
+with issuance, including refreshes.
 
 The same command clears server-only `verified_claims` request selectors from
 up to `--limit` expired authorization codes and independently up to `--limit`
@@ -613,11 +614,7 @@ reports `selector_rows_cleared` separately from `deleted`. Spending a code or
 revoking a family clears its selectors immediately. Issuance does not yet
 populate these fields.
 
-Expired CIBA grants are removed in their own bounded batch. This also deletes
-any unconsumed Ping notification credential. Expired OIDC continuations and
-device authorization grants are removed under the same live file-store policy.
-These in-daemon cleanups apply only to file-backed storage; the worker cleans
-SQL stores and can clean file stores while qidd is stopped.
+Removing expired CIBA grants also deletes unconsumed Ping notification credentials.
 
 Pending push records remain available through the largest effective quota-history
 horizon across realms: each realm uses the greater of its issuance window and
@@ -627,9 +624,7 @@ pending registrations must also be expired and have original issuance strictly
 older than the horizon. Enrolled and revoked authenticator records are retained.
 Expired OIDC continuations, including consumed records, CIAM attestations, AAuth
 agent enrollments (revoked or not), AAuth person-token interactions and grants,
-and DCR usage counters become eligible for removal at their expiry. The external
-worker cleans these categories; while running, qidd also reclaims push records,
-OIDC continuations, device grants and CIBA grants from file-backed storage.
+and DCR usage counters become eligible for removal at their expiry.
 
 ```sh
 cargo run --bin qid-worker -- --config /etc/qid/qid.yaml push-cleanup --limit 100

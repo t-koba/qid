@@ -266,50 +266,37 @@ async fn cleanup_file_protocol_state(
     batch_limit: u32,
     push_retention_seconds: u64,
 ) {
-    match repo
-        .cleanup_expired_push_records(now, batch_limit, push_retention_seconds)
-        .await
-    {
+    let report = |category: &str, result: qid_core::QidResult<u64>| match result {
         Ok(deleted) if deleted > 0 => {
-            info!(deleted, "removed expired file-backed push records");
+            info!(category, deleted, "removed expired file-backed records")
         }
         Ok(_) => {}
-        Err(error) => warn!(%error, "failed to clean expired file-backed push records"),
-    }
-    match repo
-        .cleanup_expired_device_authorization_grants(now, batch_limit)
-        .await
-    {
-        Ok(deleted) if deleted > 0 => {
-            info!(deleted, "removed expired file-backed device grants");
-        }
-        Ok(_) => {}
-        Err(error) => {
-            warn!(%error, "failed to clean expired file-backed device grants");
-        }
-    }
-    match repo
-        .cleanup_expired_oidc_continuations(now, batch_limit)
-        .await
-    {
-        Ok(deleted) if deleted > 0 => {
-            info!(deleted, "removed expired file-backed OIDC continuations");
-        }
-        Ok(_) => {}
-        Err(error) => warn!(%error, "failed to clean expired file-backed OIDC continuations"),
-    }
-    match repo
-        .cleanup_expired_backchannel_authentication_grants(now, batch_limit)
-        .await
-    {
-        Ok(deleted) if deleted > 0 => {
-            info!(deleted, "removed expired file-backed CIBA grants");
-        }
-        Ok(_) => {}
-        Err(error) => {
-            warn!(%error, "failed to clean expired file-backed CIBA grants");
-        }
-    }
+        Err(error) => warn!(category, %error, "failed to clean expired file-backed records"),
+    };
+    report(
+        "push",
+        repo.cleanup_expired_push_records(now, batch_limit, push_retention_seconds)
+            .await,
+    );
+    report(
+        "access tokens",
+        repo.cleanup_expired_access_tokens(now, batch_limit).await,
+    );
+    report(
+        "device grants",
+        repo.cleanup_expired_device_authorization_grants(now, batch_limit)
+            .await,
+    );
+    report(
+        "OIDC continuations",
+        repo.cleanup_expired_oidc_continuations(now, batch_limit)
+            .await,
+    );
+    report(
+        "CIBA grants",
+        repo.cleanup_expired_backchannel_authentication_grants(now, batch_limit)
+            .await,
+    );
 }
 
 fn start_file_protocol_cleanup_worker(

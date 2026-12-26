@@ -50,6 +50,10 @@ async fn push_cleanup_command_is_bounded_and_independent_of_audit() {
     let mut stored: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&store).unwrap()).unwrap();
     stored["store"]["realm_issuers"]["r"] = serde_json::json!("https://r.example.org");
+    stored["store"]["access_tokens"]["expired"] = serde_json::json!({
+        "jti":"expired", "user_id":"u", "client_id":"client", "client_registration_id":null,
+        "realm_id":"r", "scopes":[], "token_format":"opaque", "revoked":true, "issued_at":1, "expires_at":2
+    });
     stored["store"]["users"]["u"] = serde_json::json!({
         "id": "u",
         "realm_id": "r",
@@ -218,7 +222,8 @@ async fn push_cleanup_command_is_bounded_and_independent_of_audit() {
     .unwrap();
     let result = run(args).await.unwrap();
     assert_eq!(result["command"], "push_cleanup");
-    assert_eq!(result["deleted"], 8);
+    assert_eq!(result["access_tokens_deleted"], 1);
+    assert_eq!(result["deleted"], 9);
     assert_eq!(result["device_authorization_grants_deleted"], 1);
     assert_eq!(result["ciba_grants_deleted"], 1);
     assert_eq!(result["selector_rows_cleared"], 0);

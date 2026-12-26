@@ -116,46 +116,18 @@ impl OidcContinuationRepository for FileRepository {
 
     async fn cleanup_expired_oidc_continuations(&self, now: u64, limit: u32) -> QidResult<u64> {
         state::validate_cleanup(now, limit)?;
-        let repo = self.clone();
-        tokio::spawn(async move {
-            let save_guard = repo.save_lock.lock().await;
-            let mut store = repo.store.write().await;
-            let expired = super::token::bounded_expired_keys(
-                store.oidc_continuations.iter(),
-                now,
-                limit,
-                |id, row| {
-                    state::validate(&row.record)?;
-                    if row.record.id != *id {
-                        return Err(state::invalid());
-                    }
-                    Ok(row.record.expires_at)
-                },
-            )?;
-            let removed: Vec<_> = expired
-                .into_iter()
-                .filter_map(|id| store.oidc_continuations.remove(&id).map(|row| (id, row)))
-                .collect();
-            let deleted = removed.len() as u64;
-            if deleted == 0 {
-                return Ok(0);
-            }
-            let written = async {
-                let content = encode_store_document(&store)?;
-                repo.write_store_content_locked(&save_guard, &content).await
-            }
-            .await;
-            if let Err(error) = written {
-                for (id, row) in removed {
-                    store.oidc_continuations.insert(id, row);
+        self.cleanup_expired_rows(
+            now,
+            limit,
+            |store| &mut store.oidc_continuations,
+            |id, row| {
+                state::validate(&row.record)?;
+                if row.record.id != *id {
+                    return Err(state::invalid());
                 }
-                return Err(error);
-            }
-            Ok(deleted)
-        })
+                Ok(row.record.expires_at)
+            },
+        )
         .await
-        .map_err(|_| QidError::Internal {
-            message: "OIDC continuation cleanup task failed".into(),
-        })?
     }
 }

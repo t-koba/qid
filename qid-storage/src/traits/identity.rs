@@ -150,6 +150,9 @@ pub trait TokenRepository: Send + Sync + 'static {
     ) -> QidResult<Vec<TokenFamily>>;
     async fn create_access_token(&self, token: &AccessToken) -> QidResult<()>;
     async fn get_access_token(&self, jti: &str) -> QidResult<Option<AccessToken>>;
+    /// Delete up to `limit` access tokens with expiry <= now, including revoked
+    /// records. Never delete their refresh families or rotation evidence.
+    async fn cleanup_expired_access_tokens(&self, now: u64, limit: u32) -> QidResult<u64>;
     async fn revoke_access_token(&self, jti: &str, realm_id: &str) -> QidResult<()>;
     /// Store a unique `request_uri`; duplicates return `Conflict` without
     /// replacing the incumbent or resetting its single-use state.

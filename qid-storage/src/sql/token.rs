@@ -3,6 +3,26 @@ use async_trait::async_trait;
 
 use super::*;
 
+impl SqlRepository {
+    pub(super) async fn cleanup_expired_rows(
+        &self,
+        now: u64,
+        limit: u32,
+        statement: &'static str,
+    ) -> QidResult<u64> {
+        if !crate::domain::validate_cleanup_bound(now, limit)? {
+            return Ok(0);
+        }
+        sqlx::query(statement)
+            .bind(now as i64)
+            .bind(i64::from(limit))
+            .execute(&self.pool)
+            .await
+            .map(|result| result.rows_affected())
+            .map_err(storage_to_qid_error)
+    }
+}
+
 fn encode_selector(value: &Option<VerifiedClaimsSelector>) -> QidResult<Option<String>> {
     value
         .as_ref()
@@ -469,6 +489,10 @@ impl TokenRepository for SqlRepository {
         Ok(row.map(Into::into))
     }
 
+    async fn cleanup_expired_access_tokens(&self, now: u64, limit: u32) -> QidResult<u64> {
+        self.cleanup_expired_rows(now, limit, "DELETE FROM access_tokens WHERE jti IN (SELECT jti FROM access_tokens WHERE expires_at BETWEEN 0 AND $1 ORDER BY expires_at, jti LIMIT $2)").await
+    }
+
     async fn revoke_access_token(&self, jti: &str, realm_id: &str) -> QidResult<()> {
         sqlx::query("UPDATE access_tokens SET revoked = 1 WHERE jti = $1 AND realm_id = $2")
             .bind(jti)
@@ -546,19 +570,7 @@ impl TokenRepository for SqlRepository {
         now: u64,
         limit: u32,
     ) -> QidResult<u64> {
-        if !crate::domain::validate_cleanup_bound(now, limit)? {
-            return Ok(0);
-        }
-        let deleted = sqlx::query(
-            "DELETE FROM device_authorization_grants WHERE device_code_hash IN (SELECT device_code_hash FROM device_authorization_grants WHERE expires_at <= $1 ORDER BY expires_at, device_code_hash LIMIT $2)",
-        )
-        .bind(now as i64)
-        .bind(i64::from(limit))
-        .execute(&self.pool)
-        .await
-        .map_err(storage_to_qid_error)?
-        .rows_affected();
-        Ok(deleted)
+        self.cleanup_expired_rows(now, limit, "DELETE FROM device_authorization_grants WHERE device_code_hash IN (SELECT device_code_hash FROM device_authorization_grants WHERE expires_at <= $1 ORDER BY expires_at, device_code_hash LIMIT $2)").await
     }
 
     async fn store_device_authorization_grant(
@@ -824,18 +836,6 @@ impl TokenRepository for SqlRepository {
         now: u64,
         limit: u32,
     ) -> QidResult<u64> {
-        if !crate::domain::validate_cleanup_bound(now, limit)? {
-            return Ok(0);
-        }
-        let deleted = sqlx::query(
-            "DELETE FROM backchannel_authentication_grants WHERE auth_req_id_hash IN (SELECT auth_req_id_hash FROM backchannel_authentication_grants WHERE expires_at <= $1 ORDER BY expires_at, auth_req_id_hash LIMIT $2)",
-        )
-        .bind(now as i64)
-        .bind(i64::from(limit))
-        .execute(&self.pool)
-        .await
-        .map_err(storage_to_qid_error)?
-        .rows_affected();
-        Ok(deleted)
+        self.cleanup_expired_rows(now, limit, "DELETE FROM backchannel_authentication_grants WHERE auth_req_id_hash IN (SELECT auth_req_id_hash FROM backchannel_authentication_grants WHERE expires_at <= $1 ORDER BY expires_at, auth_req_id_hash LIMIT $2)").await
     }
 }

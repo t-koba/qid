@@ -62,6 +62,7 @@ pub(crate) async fn run_push_cleanup(
             .iter()
             .map(|realm| &realm.authentication.mfa.push),
     );
+    let access_tokens_deleted = repo.cleanup_expired_access_tokens(now, limit).await?;
     let push_deleted = repo
         .cleanup_expired_push_records(now, limit, retention_seconds)
         .await?;
@@ -91,7 +92,8 @@ pub(crate) async fn run_push_cleanup(
         "ciam_attestations_deleted": ciam_attestations_deleted,
         "aauth_agent_enrollments_deleted": aauth_agent_enrollments_deleted,
         "aauth_person_token_records_deleted": aauth_person_token_records_deleted,
-        "deleted": ciam_attestations_deleted + aauth_agent_enrollments_deleted + aauth_person_token_records_deleted + push_deleted + oidc_continuations_deleted + device_authorization_grants_deleted + admin_elevations_deleted + dcr_iat_uses_deleted + ciba_grants_deleted,
+        "access_tokens_deleted": access_tokens_deleted,
+        "deleted": access_tokens_deleted + ciam_attestations_deleted + aauth_agent_enrollments_deleted + aauth_person_token_records_deleted + push_deleted + oidc_continuations_deleted + device_authorization_grants_deleted + admin_elevations_deleted + dcr_iat_uses_deleted + ciba_grants_deleted,
         "push_deleted": push_deleted,
         "oidc_continuations_deleted": oidc_continuations_deleted,
         "device_authorization_grants_deleted": device_authorization_grants_deleted,

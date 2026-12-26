@@ -79,6 +79,23 @@ async fn assert_scope(repo: &impl Repository) {
         repo.revoke_access_token(&expected.jti, "a").await.unwrap();
         assert_row(repo, &expected).await;
     }
+    // Revocation evidence lasts until expiry; cleanup is independently bounded.
+    for (id, expiry) in [("older", 198), ("boundary", 199)] {
+        repo.create_access_token(&AccessToken {
+            jti: id.into(),
+            expires_at: expiry,
+            revoked: false,
+            ..expected.clone()
+        })
+        .await
+        .unwrap();
+    }
+    assert_eq!(repo.cleanup_expired_access_tokens(199, 1).await.unwrap(), 1);
+    assert!(repo.get_access_token("older").await.unwrap().is_none());
+    assert!(repo.get_access_token("boundary").await.unwrap().is_some());
+    assert_eq!(repo.cleanup_expired_access_tokens(199, 1).await.unwrap(), 1);
+    assert_eq!(repo.cleanup_expired_access_tokens(199, 1).await.unwrap(), 0);
+    assert_row(repo, &expected).await;
 }
 
 async fn assert_row(repo: &impl Repository, expected: &AccessToken) {
@@ -102,6 +119,13 @@ async fn access_token_revocation_is_realm_bound_file_and_sql() {
     reopened.migrate().await.unwrap();
     let stored = reopened.get_access_token("token-b").await.unwrap().unwrap();
     assert_eq!(stored.pairwise_subject.as_deref(), Some("pairwise-user-a"));
+    assert!(
+        reopened
+            .get_access_token("boundary")
+            .await
+            .unwrap()
+            .is_none()
+    );
     drop(reopened);
     std::fs::remove_file(&path).unwrap();
     std::fs::remove_file(path.with_extension("lock")).unwrap();

@@ -1526,6 +1526,7 @@ Validation rules:
 - If `passwordless_only` is true, passkeys must be enabled.
 - Otherwise, at least one of passkeys or password must be enabled.
 - A realm that disables password authentication, or that is passwordless, refuses every password login: the session API and the OIDC authorization endpoint both refuse it.
+- `password.min_length` (positive, default `15`) counts Unicode code points, not UTF-8 bytes, before screening or hashing a new password. It applies to password resets, `qidc user create` and `qid-dev` seeding or replacement, not login or rehash of an existing credential. The default follows [NIST SP 800-63B-4 §3.1.1.2](https://pages.nist.gov/800-63-4/sp800-63b.html#passwordver). For realms following that guidance, use a minimum below 15 only if every password sign-in requires MFA, and never below 8.
 - `password.hash` must be `argon2id`: it names the one algorithm the product creates.
 - `password.max_failed_attempts`, `password.max_failed_attempts_per_realm` and `password.lockout_duration_seconds` must be at least 1.
 - `password.argon2id` must be a usable cost: `time_cost` and `parallelism` at least 1, and `memory_kib` at least 8 KiB per lane.

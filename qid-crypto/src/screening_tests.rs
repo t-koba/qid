@@ -112,7 +112,10 @@ fn range_parser_preserves_line_and_count_validation() {
 #[tokio::test]
 async fn local_screening_uses_exact_utf8_bytes_and_never_changes_hash_or_verify() {
     let password = " é\n";
-    let mut cfg = PasswordConfig::default();
+    let mut cfg = PasswordConfig {
+        min_length: 1,
+        ..Default::default()
+    };
     cfg.argon2id.memory_kib = 8;
     cfg.argon2id.time_cost = 1;
     cfg.screening = Some(

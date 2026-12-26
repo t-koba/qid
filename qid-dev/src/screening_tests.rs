@@ -25,7 +25,7 @@ async fn seed_screening_precedes_new_user_and_replacement_writes_but_not_existin
     let mut yaml = std::fs::read_to_string(&config_path).unwrap();
     yaml = yaml.replace(
         "      password:\n",
-        "      password:\n        argon2id: {memory_kib: 8, time_cost: 1, parallelism: 1}\n",
+        "      password:\n        min_length: 13\n        argon2id: {memory_kib: 8, time_cost: 1, parallelism: 1}\n",
     );
     let screened_yaml = yaml.replace("      password:\n", "      password:\n        screening:\n          sha256_hex: [\"c638833f69bbfb3c267afa0a74434812436b8f08a81fd263c6be6871de4f1265\"]\n");
     std::fs::write(&config_path, &screened_yaml).unwrap();

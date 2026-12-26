@@ -115,7 +115,7 @@ info "bootstrapping test subject"
 USER_OUT=$("${CARGO_RUN[@]}" --quiet --bin qidc -- -c "${QID_CONFIG}" user create \
     --realm e2e \
     --email alice@example.com \
-    --password hunter2 \
+    --password qid-e2e-example-password \
     --display-name Alice)
 USER_ID=$(echo "${USER_OUT}" | awk '{print $3}')
 info "created user ${USER_ID}"

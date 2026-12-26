@@ -20,6 +20,7 @@ use crate::password::{
 /// One resolved owner for creation, verification and progressive migration.
 /// Deliberately has no Debug/Serialize implementation: secret bytes stay private.
 pub struct CredentialContext {
+    min_length: usize,
     screening: Option<crate::screening::PasswordScreening>,
     cost: Argon2idParams,
     active: Option<String>,
@@ -57,6 +58,7 @@ impl CredentialContext {
         )
         .map_err(|_| config_error())?;
         let mut context = Self::unpeppered(Argon2idParams::from_cost(&config.argon2id));
+        context.min_length = config.min_length;
         context.screening = config
             .screening
             .as_ref()
@@ -86,6 +88,7 @@ impl CredentialContext {
     /// Low-level unconfigured operations; tagged credentials still fail closed.
     pub fn unpeppered(cost: Argon2idParams) -> Self {
         Self {
+            min_length: PasswordConfig::default().min_length,
             screening: None,
             cost,
             active: None,
@@ -97,6 +100,11 @@ impl CredentialContext {
 #[async_trait::async_trait]
 impl PasswordCredentials for CredentialContext {
     async fn prepare(&self, plaintext: &str) -> QidResult<String> {
+        if plaintext.chars().count() < self.min_length {
+            return Err(QidError::BadRequest {
+                message: "password_too_short".into(),
+            });
+        }
         if let Some(screening) = &self.screening {
             screening.check(plaintext).await?;
         }

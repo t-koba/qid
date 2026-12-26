@@ -17,6 +17,7 @@ async fn create_uses_realm_pepper_and_missing_source_leaves_no_account() {
         "server":{"listen":"127.0.0.1:0", "public_base_url":"https://id.example.com"},
         "storage":{"primary":{"type":"file", "url":store}},
         "realms":[{"id":"corp", "issuer":"https://id.example.com/realms/corp", "authentication":{"password":{
+            "min_length":13,
             "argon2id":{"memory_kib":8,"time_cost":1,"parallelism":1},
             "pepper":{"active":"key1", "keys":{"key1":{"env":"TEST_CLI_PEPPER"}}}
         }}}]

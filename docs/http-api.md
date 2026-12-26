@@ -1731,8 +1731,10 @@ expiry or delivery reference.
 `POST /api/v1/:realm/ciam/password-reset/consume` takes `token_id`, `token`,
 `new_password` and the matching `device_id` if one was bound at issuance.
 The server checks the realm, device, token proof and single-use state before
-screening and hashing the new password with the realm's password context.
-It repeats these checks under lock, using server time from issuance through
+applying the realm's password policy. A password shorter than
+`authentication.password.min_length` (default 15 Unicode code points) returns
+`400 password_too_short` without screening, hashing or consuming the proof.
+The server repeats the proof checks under lock, using server time from issuance through
 expiry inclusive, and atomically replaces the credential and consumes the token. It
 also revokes every non-revoked browser session for that user in the same realm,
 so previously signed-in browsers must authenticate again. Issuance does not mark

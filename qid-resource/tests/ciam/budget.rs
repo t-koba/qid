@@ -406,6 +406,11 @@ async fn password_screening_refusals_preserve_reset_proof_and_old_credential_for
                 ))
                 .unwrap()
         };
+        // Fourteen Unicode scalars exceed the old byte threshold. Reject locally
+        // even when screening is unavailable; the same proof remains usable.
+        let short = app.clone().oneshot(request(&"é".repeat(14))).await.unwrap();
+        assert_eq!(short.status(), StatusCode::BAD_REQUEST);
+        assert!(json(short).await.to_string().contains("password_too_short"));
         let response = app
             .clone()
             .oneshot(request(if source_unavailable {

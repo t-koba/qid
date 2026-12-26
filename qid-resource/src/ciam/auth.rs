@@ -268,11 +268,6 @@ pub async fn password_reset_consume<R: Repository>(
             other => other,
         });
     }
-    if req.new_password.len() < 12 {
-        return qid_http::error_response(QidError::BadRequest {
-            message: "password_too_short".into(),
-        });
-    }
     let credentials = match qid_crypto::realm_password_context(&state, &realm) {
         Ok(credentials) => credentials,
         Err(error) => return qid_http::error_response(error),

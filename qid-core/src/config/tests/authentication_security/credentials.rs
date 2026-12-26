@@ -159,97 +159,43 @@ fn a_realm_password_hash_the_product_cannot_create_is_rejected() {
     );
 }
 #[test]
-fn a_realm_password_lockout_limit_of_zero_is_rejected() {
-    // A realm that locks the account after zero failed attempts would
-    // lock every account on the first login, so the limit must be a
-    // usable number.
-    let mut config = minimal_config();
-    config.realms[0].authentication.password.max_failed_attempts = 0;
-    let err = config
-        .validate()
-        .expect_err("a zero failed-attempt limit is rejected");
-    let message = err.message();
-    assert!(
-        message.contains("max_failed_attempts"),
-        "the error names the key: {message}"
-    );
-
-    let mut config = minimal_config();
-    config.realms[0]
-        .authentication
-        .password
-        .lockout_duration_seconds = 0;
-    let err = config
-        .validate()
-        .expect_err("a zero lockout duration is rejected");
-    assert!(
-        err.message().contains("lockout_duration_seconds"),
-        "the error names the key: {}",
-        err.message()
-    );
-}
-#[test]
-fn a_realm_password_budget_of_zero_is_rejected() {
-    // A realm that accepts no failed login at all would refuse every
-    // password login, so the budget must be a usable number.
-    let mut config = minimal_config();
-    config.realms[0]
-        .authentication
-        .password
-        .max_failed_attempts_per_realm = 0;
-    let err = config
-        .validate()
-        .expect_err("a zero realm failure budget is rejected");
-    assert!(
-        err.message().contains("max_failed_attempts_per_realm"),
-        "the error names the key: {}",
-        err.message()
-    );
-}
-#[test]
-fn a_realm_password_argon2id_cost_the_product_cannot_use_is_rejected() {
-    // The cost is the calibration the product hashes with, so a cost the
-    // Argon2id parameters cannot express must fail at load time rather
-    // than at the first password the realm creates.
-    let mut config = minimal_config();
-    config.realms[0].authentication.password.argon2id.time_cost = 0;
-    let err = config.validate().expect_err("a zero time cost is rejected");
-    assert!(
-        err.message().contains("time_cost"),
-        "the error names the key: {}",
-        err.message()
-    );
-
-    let mut config = minimal_config();
-    config.realms[0]
-        .authentication
-        .password
-        .argon2id
-        .parallelism = 0;
-    let err = config
-        .validate()
-        .expect_err("a zero parallelism is rejected");
-    assert!(
-        err.message().contains("parallelism"),
-        "the error names the key: {}",
-        err.message()
-    );
-
-    let mut config = minimal_config();
-    config.realms[0].authentication.password.argon2id.memory_kib = 8;
-    config.realms[0]
-        .authentication
-        .password
-        .argon2id
-        .parallelism = 2;
-    let err = config
-        .validate()
-        .expect_err("a memory cost below 8 KiB per lane is rejected");
-    assert!(
-        err.message().contains("memory_kib"),
-        "the error names the key: {}",
-        err.message()
-    );
+fn realm_password_policy_rejects_unusable_limits_by_name() {
+    for (key, value) in [
+        ("min_length", serde_json::json!({"min_length":0})),
+        (
+            "max_failed_attempts",
+            serde_json::json!({"max_failed_attempts":0}),
+        ),
+        (
+            "lockout_duration_seconds",
+            serde_json::json!({"lockout_duration_seconds":0}),
+        ),
+        (
+            "max_failed_attempts_per_realm",
+            serde_json::json!({"max_failed_attempts_per_realm":0}),
+        ),
+        (
+            "argon2id.time_cost",
+            serde_json::json!({"argon2id":{"time_cost":0}}),
+        ),
+        (
+            "argon2id.parallelism",
+            serde_json::json!({"argon2id":{"parallelism":0}}),
+        ),
+        (
+            "argon2id.memory_kib",
+            serde_json::json!({"argon2id":{"memory_kib":8,"parallelism":2}}),
+        ),
+    ] {
+        let mut config = minimal_config();
+        config.realms[0].authentication.password = serde_json::from_value(value).unwrap();
+        let err = config.validate().unwrap_err();
+        assert!(
+            err.message().contains(key),
+            "expected {key}: {}",
+            err.message()
+        );
+    }
 }
 #[test]
 fn realm_password_pepper_sources_are_explicit_and_validated() {

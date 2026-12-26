@@ -15,6 +15,9 @@ pub struct PasswordConfig {
     /// the product does not have and is a configuration error.
     #[serde(default = "default_password_hash")]
     pub hash: String,
+    /// Unicode scalar values required for newly chosen passwords only.
+    #[serde(default = "default_min_length")]
+    pub min_length: usize,
     /// How many failed password logins lock the account.
     #[serde(default = "default_max_failed_attempts")]
     pub max_failed_attempts: u32,
@@ -88,6 +91,7 @@ impl Default for PasswordConfig {
         Self {
             enabled: default_true(),
             hash: default_password_hash(),
+            min_length: default_min_length(),
             max_failed_attempts: default_max_failed_attempts(),
             lockout_duration_seconds: default_lockout_duration_seconds(),
             max_failed_attempts_per_realm: default_max_failed_attempts_per_realm(),
@@ -119,44 +123,27 @@ impl PasswordConfig {
                 ),
             });
         }
-        if self.max_failed_attempts == 0 {
-            return Err(QidError::Config {
-                message: format!(
-                    "realm {realm_id} authentication.password.max_failed_attempts must be at least 1"
-                ),
-            });
-        }
-        if self.lockout_duration_seconds == 0 {
-            return Err(QidError::Config {
-                message: format!(
-                    "realm {realm_id} authentication.password.lockout_duration_seconds must be \
-                     at least 1"
-                ),
-            });
-        }
-        if self.max_failed_attempts_per_realm == 0 {
-            return Err(QidError::Config {
-                message: format!(
-                    "realm {realm_id} authentication.password.max_failed_attempts_per_realm \
-                     must be at least 1"
-                ),
-            });
-        }
-        if self.argon2id.time_cost == 0 {
-            return Err(QidError::Config {
-                message: format!(
-                    "realm {realm_id} authentication.password.argon2id.time_cost must be at \
-                     least 1"
-                ),
-            });
-        }
-        if self.argon2id.parallelism == 0 {
-            return Err(QidError::Config {
-                message: format!(
-                    "realm {realm_id} authentication.password.argon2id.parallelism must be at \
-                     least 1"
-                ),
-            });
+        for (key, zero) in [
+            ("min_length", self.min_length == 0),
+            ("max_failed_attempts", self.max_failed_attempts == 0),
+            (
+                "lockout_duration_seconds",
+                self.lockout_duration_seconds == 0,
+            ),
+            (
+                "max_failed_attempts_per_realm",
+                self.max_failed_attempts_per_realm == 0,
+            ),
+            ("argon2id.time_cost", self.argon2id.time_cost == 0),
+            ("argon2id.parallelism", self.argon2id.parallelism == 0),
+        ] {
+            if zero {
+                return Err(QidError::Config {
+                    message: format!(
+                        "realm {realm_id} authentication.password.{key} must be at least 1"
+                    ),
+                });
+            }
         }
         if u64::from(self.argon2id.memory_kib) < 8 * u64::from(self.argon2id.parallelism) {
             return Err(QidError::Config {
@@ -201,6 +188,10 @@ fn default_argon2id_time_cost() -> u32 {
 
 fn default_argon2id_parallelism() -> u32 {
     1
+}
+
+fn default_min_length() -> usize {
+    15
 }
 
 fn default_password_hash() -> String {

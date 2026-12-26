@@ -23,7 +23,7 @@ pub const AAUTH_SUBJECT_SECRET_MAX_BYTES: usize = 4096;
 /// The returned pair is (valid, rehash required).
 #[async_trait::async_trait]
 pub trait PasswordCredentials: Send + Sync {
-    /// Screen a prospective password, then hash it. Never used for verified rehash.
+    /// Enforce length and screening on a prospective password, then hash it. Never used for verified rehash.
     async fn prepare(&self, plaintext: &str) -> QidResult<String>;
     fn hash(&self, plaintext: &str) -> QidResult<String>;
     fn verify(

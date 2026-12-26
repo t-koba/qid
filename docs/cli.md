@@ -95,7 +95,7 @@ A realm the configuration declares belongs to the configuration: the daemon serv
 | `get` | `--id` |
 | `delete` | `--id` |
 
-`create` writes the user and its password credential to the repository. The credential is hashed with the Argon2id calibration of the realm, so `--realm` must name a realm the configuration declares; a realm the configuration does not declare is refused by name rather than hashed with a cost the product chose on the operator's behalf. The realm is written to the repository when it is not there yet, with the issuer the configuration names, so the user belongs to a realm the daemon serves.
+`create` writes the user and its password credential to the repository. The new password must meet `authentication.password.min_length` (default 15 Unicode code points) and pass any configured screening. The credential is hashed with the Argon2id calibration of the realm, so `--realm` must name a realm the configuration declares; a realm the configuration does not declare is refused by name rather than hashed with a cost the product chose on the operator's behalf. The realm is written to the repository when it is not there yet, with the issuer the configuration names, so the user belongs to a realm the daemon serves.
 
 ### qidc admin
 

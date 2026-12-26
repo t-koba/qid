@@ -130,6 +130,7 @@ async fn rfc9701_introspection_signs_only_claims_for_the_selected_resource_serve
     record.cnf = None;
     record.jti = "introspection-expired".into();
     record.expires_at = now - 1;
+    record.issued_at = record.expires_at - 300;
     state.repo.create_access_token(&record).await.unwrap();
 
     let send = |token: &str, credentials: &str, params: &str| {

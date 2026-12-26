@@ -137,7 +137,7 @@ async fn challenge_max_age_uses_stored_auth_time() {
             false,
             now + 300,
         ),
-        ("challenge-expired", Some(now), false, now.saturating_sub(1)),
+        ("challenge-expired", Some(now - 301), false, now - 1),
         ("challenge-revoked", Some(now), true, now + 300),
     ] {
         state
@@ -163,7 +163,7 @@ async fn challenge_max_age_uses_stored_auth_time() {
                 token_format: TokenFormat::Opaque,
                 expires_at,
                 revoked,
-                issued_at: now,
+                issued_at: expires_at - 300,
             })
             .await
             .unwrap();

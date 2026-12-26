@@ -7,39 +7,63 @@ pub async fn refresh_token_grant<R: Repository>(
     cnf: Option<&serde_json::Value>,
 ) -> QidResult<TokenResponse> {
     let refresh_token = required_refresh_token(req)?;
-    let mut claims = decode_refresh_token(state, refresh_token)?;
-    check_refresh_audience(&claims, authenticated_client)?;
-    let refresh_jti = take_refresh_jti(&mut claims)?;
-    let family_id = refresh_family_id(&claims)?;
-    let family = load_refresh_family(state, family_id).await?;
+    let claims = state
+        .signer
+        .decode_signature_only(refresh_token)
+        .map_err(|_| invalid_refresh())?
+        .claims;
+    let realm = crate::endpoints::token::oauth_realm_config(state, &authenticated_client.realm_id)?;
+    if claims.iss.as_deref() != Some(realm.issuer.as_str())
+        || !matches!(&claims.aud, Some(qid_core::jwt::Audience::Single(id)) if id == &authenticated_client.client_id)
+    {
+        return Err(invalid_refresh());
+    }
+    let refresh_jti = claims.jti.as_deref().ok_or_else(invalid_refresh)?;
+    let family_id = claims
+        .extra
+        .get("family_id")
+        .and_then(|value| value.as_str())
+        .ok_or_else(invalid_refresh)?;
+    let family = state
+        .repo
+        .get_token_family(family_id)
+        .await?
+        .ok_or_else(invalid_refresh)?;
     check_refresh_family_client(&family, authenticated_client)?;
-    check_refresh_family_revoked(&family)?;
-
     let now = qid_core::util::now_seconds();
     let refresh_deadline = family.refresh_expires_at;
-    if now >= refresh_deadline {
-        return Err(QidError::Unauthorized {
-            message: "refresh token family expired".into(),
-        });
+    // The signer's clock leeway must not extend the advertised idle timeout.
+    // Check the signed principal before a stale hash can trigger revocation.
+    if family.revoked
+        || now >= refresh_deadline
+        || claims.exp.is_none_or(|exp| exp as u64 <= now)
+        || claims.sub.as_deref() != Some(family.user_id.as_str())
+        || family.id != family_id
+    {
+        return Err(invalid_refresh());
     }
     check_refresh_family_session(state, &family, now).await?;
-    let expected_hash = verify_refresh_reuse(state, &family, &refresh_jti).await?;
-
-    let pairwise_subject = resolve_refresh_pairwise_subject(state, authenticated_client, &family)?;
-    let user = load_refresh_user(state, &family).await?;
-    check_refresh_user_realm(&user, &family)?;
-    let realm = find_refresh_realm(state, &family)?;
-    let issuer = realm.issuer.clone();
-
+    let expected_hash = verify_refresh_reuse(state, &family, refresh_jti).await?;
+    state
+        .repo
+        .get_user_by_id_in_realm(&RealmId::from(family.realm_id.as_str()), &family.user_id)
+        .await?
+        .ok_or_else(invalid_refresh)?;
+    let pairwise_subject = crate::endpoints::token::issued_pairwise_subject(
+        realm,
+        authenticated_client,
+        &family.user_id,
+        family.pairwise_subject.as_deref(),
+    )?;
     check_refresh_scopes_established(&family)?;
     let scopes = resolve_refresh_scopes(req, &family)?;
     check_refresh_mtls_binding(&family, cnf)?;
     check_refresh_dpop_binding(state, &family, cnf).await?;
     let family_audience = resolve_refresh_audience(realm, &family, cnf)?;
 
-    let ttl = token_ttl(state, &family.realm_id);
+    let ttl = &realm.protocols.oauth.tokens;
     let (access_expires_at, signed_refresh_exp) =
-        capped_refresh_expiries(now, refresh_deadline, &ttl)?;
+        capped_refresh_expiries(now, refresh_deadline, ttl)?;
     let new_refresh_jti = generate_jti();
     let new_hash = qid_core::util::sha256_base64url(&new_refresh_jti);
     rotate_refresh_hash(
@@ -57,24 +81,23 @@ pub async fn refresh_token_grant<R: Repository>(
         pairwise_subject,
         &scopes,
         &family_audience,
-        &ttl,
+        ttl,
         access_expires_at,
         now,
     );
     state.repo.create_access_token(&access_token).await?;
     let access = format_refresh_access_token(
         state,
-        &issuer,
+        &realm.issuer,
         &access_token,
         &family,
         cnf,
         &family_audience,
     )?;
-    let refresh = sign_refresh(
+    let refresh = sign_refresh_token(
         state,
-        &issuer,
+        &realm.issuer,
         &new_refresh_jti,
-        &user,
         &family,
         now,
         signed_refresh_exp,
@@ -100,69 +123,10 @@ fn required_refresh_token(req: &TokenRequest) -> QidResult<&str> {
         })
 }
 
-fn decode_refresh_token<R: Repository>(
-    state: &SharedState<R>,
-    refresh_token: &str,
-) -> QidResult<qid_core::jwt::JwtClaims> {
-    state
-        .signer
-        .decode_signature_only(refresh_token)
-        .map(|data| data.claims)
-        .map_err(|e| QidError::Crypto {
-            message: format!("failed to decode refresh token: {e}"),
-        })
-}
-
-fn check_refresh_audience(
-    claims: &qid_core::jwt::JwtClaims,
-    authenticated_client: &Client,
-) -> QidResult<()> {
-    // RFC 6749 section 6 and RFC 9700 section 4.13: the refresh token must
-    // have been issued to the authenticated caller. The `aud` claim carries
-    // the original client_id; it must match the caller before any mutation
-    // so foreign attempts cannot consume or revoke the owner's family.
-    let refresh_aud = claims
-        .aud
-        .as_ref()
-        .and_then(qid_core::jwt::Audience::primary)
-        .ok_or_else(|| QidError::Unauthorized {
-            message: "refresh token missing aud claim".to_string(),
-        })?;
-    if refresh_aud != authenticated_client.client_id {
-        return Err(QidError::Unauthorized {
-            message: "refresh token was not issued to authenticated client".to_string(),
-        });
+fn invalid_refresh() -> QidError {
+    QidError::Unauthorized {
+        message: "invalid refresh token".into(),
     }
-    Ok(())
-}
-
-fn take_refresh_jti(claims: &mut qid_core::jwt::JwtClaims) -> QidResult<String> {
-    claims.jti.take().ok_or_else(|| QidError::Crypto {
-        message: "refresh token missing jti".to_string(),
-    })
-}
-
-fn refresh_family_id(claims: &qid_core::jwt::JwtClaims) -> QidResult<&str> {
-    claims
-        .extra
-        .get("family_id")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| QidError::BadRequest {
-            message: "refresh token missing family_id".to_string(),
-        })
-}
-
-async fn load_refresh_family<R: Repository>(
-    state: &SharedState<R>,
-    family_id: &str,
-) -> QidResult<TokenFamily> {
-    state
-        .repo
-        .get_token_family(family_id)
-        .await?
-        .ok_or_else(|| QidError::Unauthorized {
-            message: "invalid refresh token".to_string(),
-        })
 }
 
 fn check_refresh_family_client(
@@ -183,15 +147,6 @@ fn check_refresh_family_client(
     Ok(())
 }
 
-fn check_refresh_family_revoked(family: &TokenFamily) -> QidResult<()> {
-    if family.revoked {
-        return Err(QidError::Unauthorized {
-            message: "refresh token family revoked".to_string(),
-        });
-    }
-    Ok(())
-}
-
 async fn check_refresh_family_session<R: Repository>(
     state: &SharedState<R>,
     family: &TokenFamily,
@@ -206,7 +161,10 @@ async fn check_refresh_family_session<R: Repository>(
             .get_session(session_id)
             .await?
             .is_some_and(|session| {
-                session.realm_id == family.realm_id && session_is_active(&session, now)
+                session.id == *session_id
+                    && session.realm_id == family.realm_id
+                    && session.user_id == family.user_id
+                    && session.is_active(now)
             })
     {
         return Err(QidError::Unauthorized {
@@ -227,56 +185,6 @@ async fn verify_refresh_reuse<R: Repository>(
         return Err(revoke_reused_family(&*state.repo, family).await);
     }
     Ok(expected_hash)
-}
-
-fn resolve_refresh_pairwise_subject<R: Repository>(
-    state: &SharedState<R>,
-    authenticated_client: &Client,
-    family: &TokenFamily,
-) -> QidResult<Option<String>> {
-    let realm_config = crate::endpoints::token::oauth_realm_config(state, &family.realm_id)?;
-    crate::endpoints::token::issued_pairwise_subject(
-        realm_config,
-        authenticated_client,
-        &family.user_id,
-        family.pairwise_subject.as_deref(),
-    )
-}
-
-async fn load_refresh_user<R: Repository>(
-    state: &SharedState<R>,
-    family: &TokenFamily,
-) -> QidResult<User> {
-    state
-        .repo
-        .get_user_by_id(&family.user_id)
-        .await?
-        .ok_or_else(|| QidError::NotFound {
-            resource: "user".to_string(),
-        })
-}
-
-fn check_refresh_user_realm(user: &User, family: &TokenFamily) -> QidResult<()> {
-    if user.realm_id != family.realm_id {
-        return Err(QidError::Unauthorized {
-            message: "refresh token user realm mismatch".to_string(),
-        });
-    }
-    Ok(())
-}
-
-fn find_refresh_realm<'a, R: Repository>(
-    state: &'a SharedState<R>,
-    family: &TokenFamily,
-) -> QidResult<&'a qid_core::config::RealmConfig> {
-    state
-        .config
-        .realms
-        .iter()
-        .find(|r| r.id == family.realm_id)
-        .ok_or_else(|| QidError::NotFound {
-            resource: format!("realm {}", family.realm_id),
-        })
 }
 
 fn check_refresh_scopes_established(family: &TokenFamily) -> QidResult<()> {
@@ -460,9 +368,7 @@ async fn rotate_refresh_hash<R: Repository>(
     {
         match rotate_err {
             QidError::NotFound { .. } => {
-                return Err(QidError::Unauthorized {
-                    message: "invalid refresh token".to_string(),
-                });
+                return Err(invalid_refresh());
             }
             QidError::Conflict { .. } => {
                 return Err(revoke_reused_family(&*state.repo, family).await);
@@ -531,27 +437,6 @@ fn format_refresh_access_token<R: Repository>(
             amr: Some(&family.amr),
             ..Default::default()
         },
-    )
-}
-
-fn sign_refresh<R: Repository>(
-    state: &SharedState<R>,
-    issuer: &str,
-    new_refresh_jti: &str,
-    user: &User,
-    family: &TokenFamily,
-    now: u64,
-    signed_refresh_exp: u64,
-) -> QidResult<String> {
-    sign_refresh_token(
-        state,
-        issuer,
-        new_refresh_jti,
-        user,
-        &family.client_id,
-        Some(&family.id),
-        now,
-        signed_refresh_exp,
     )
 }
 

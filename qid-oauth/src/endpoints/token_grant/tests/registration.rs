@@ -124,7 +124,7 @@ async fn reregistered_client_cannot_refresh_deleted_client_family() {
     );
     family.session_id = None;
     repo.create_token_family(&family).await.unwrap();
-    let token = signed_refresh(&state, &family, "reuse-jti-1").await;
+    let token = signed_refresh(&state, &family, "reuse-jti-1");
 
     repo.delete_client(&RealmId::from("test"), "reg-a")
         .await

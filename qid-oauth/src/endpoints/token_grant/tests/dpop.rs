@@ -39,7 +39,7 @@ async fn dpop_bound_public_refresh_requires_same_key_proof() {
     repo.create_token_family(&family).await.unwrap();
 
     // No DPoP proof must fail closed.
-    let token = signed_refresh(&state, &family, "dpop-good-jti").await;
+    let token = signed_refresh(&state, &family, "dpop-good-jti");
     let err = grant_refresh(&state, token, &public_client, None, None)
         .await
         .unwrap_err();
@@ -50,7 +50,7 @@ async fn dpop_bound_public_refresh_requires_same_key_proof() {
 
     // Wrong-key proof must fail closed.
     let wrong = serde_json::json!({ "jkt": "different-key" });
-    let token = signed_refresh(&state, &family, "dpop-good-jti").await;
+    let token = signed_refresh(&state, &family, "dpop-good-jti");
     let err = grant_refresh(&state, token, &public_client, None, Some(&wrong))
         .await
         .unwrap_err();
@@ -61,7 +61,7 @@ async fn dpop_bound_public_refresh_requires_same_key_proof() {
 
     // Same-key proof must succeed and rotate.
     let same = serde_json::json!({ "jkt": bound_jkt });
-    let token = signed_refresh(&state, &family, "dpop-good-jti").await;
+    let token = signed_refresh(&state, &family, "dpop-good-jti");
     let ok = grant_refresh(&state, token, &public_client, None, Some(&same)).await;
     assert!(ok.is_ok(), "same-key refresh must succeed: {ok:?}");
 
@@ -79,7 +79,7 @@ async fn dpop_bound_public_refresh_requires_same_key_proof() {
     );
     conf_family.sender_constraint = Some(conf_binding.clone());
     repo.create_token_family(&conf_family).await.unwrap();
-    let token = signed_refresh(&state, &conf_family, "dpop-conf-jti").await;
+    let token = signed_refresh(&state, &conf_family, "dpop-conf-jti");
     let ok = grant_refresh(&state, token, &confidential_client, None, None).await;
     assert!(ok.is_ok(), "confidential refresh must succeed: {ok:?}");
     assert_eq!(

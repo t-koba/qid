@@ -84,8 +84,8 @@ async fn refresh_dies_with_revoked_session_but_spares_other_family() {
     );
     second.session_id = Some("s2-session".to_string());
     repo.create_token_family(&second).await.unwrap();
-    let token_1 = signed_refresh(&state, &first, "s1-jti").await;
-    let token_2 = signed_refresh(&state, &second, "s2-jti").await;
+    let token_1 = signed_refresh(&state, &first, "s1-jti");
+    let token_2 = signed_refresh(&state, &second, "s2-jti");
 
     repo.revoke_session("s1-session", None).await.unwrap();
     let err = grant_refresh(&state, token_1, &client, None, None)

@@ -129,7 +129,7 @@ pub async fn issue_token_pair<R: Repository>(
 
     let access_token = AccessToken {
         jti: access_jti.clone(),
-        family_id: Some(family_id.clone()),
+        family_id: Some(family_id),
         user_id: user.id.clone(),
         client_id: client_id.to_string(),
         client_registration_id: family.client_registration_id.clone(),
@@ -157,9 +157,7 @@ pub async fn issue_token_pair<R: Repository>(
         state,
         issuer,
         &refresh_jti,
-        user,
-        client_id,
-        Some(&family_id),
+        &family,
         now,
         refresh_expires_at,
     )?;
@@ -367,36 +365,26 @@ pub fn decode_opaque_access_token(token: &str) -> Option<&str> {
     token.strip_prefix("oat_")
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "refresh signing keeps protocol context explicit at call sites"
-)]
 pub fn sign_refresh_token<R: Repository>(
     state: &SharedState<R>,
     issuer: &str,
     jti: &str,
-    user: &User,
-    client_id: &str,
-    family_id: Option<&str>,
+    family: &TokenFamily,
     now: u64,
     expires_at: u64,
 ) -> QidResult<String> {
-    let mut extra = HashMap::new();
-    if let Some(fid) = family_id {
-        extra.insert(
-            "family_id".to_string(),
-            serde_json::Value::String(fid.to_string()),
-        );
-    }
     let claims = JwtClaims {
         iss: Some(issuer.to_string()),
-        sub: Some(user.id.clone()),
-        aud: Some(Audience::single(client_id.to_string())),
+        sub: Some(family.user_id.clone()),
+        aud: Some(Audience::single(family.client_id.clone())),
         exp: Some(expires_at as usize),
         nbf: Some(now as usize),
         iat: Some(now as usize),
         jti: Some(jti.to_string()),
-        extra,
+        extra: HashMap::from([(
+            "family_id".into(),
+            serde_json::Value::String(family.id.clone()),
+        )]),
     };
 
     state.signer.sign(&claims).map_err(|e| QidError::Crypto {

@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use qid_core::{
@@ -11,7 +10,7 @@ use qid_core::{
     tenant::{RealmId, TenantId},
     test_helpers, util,
 };
-use qid_crypto::{Audience, JwtClaims, LocalSigner};
+use qid_crypto::LocalSigner;
 use qid_storage::FileRepository;
 use qid_storage::prelude::*;
 
@@ -84,28 +83,10 @@ fn refresh_test_client(
     }
 }
 
-async fn signed_refresh(
-    state: &std::sync::Arc<SharedState<FileRepository>>,
-    family: &TokenFamily,
-    jti: &str,
-) -> String {
+fn signed_refresh(state: &SharedState<FileRepository>, family: &TokenFamily, jti: &str) -> String {
     let now = util::now_seconds();
-    let mut extra = HashMap::new();
-    extra.insert(
-        "family_id".to_string(),
-        serde_json::Value::String(family.id.clone()),
-    );
-    let claims = JwtClaims {
-        iss: Some("https://id.example.com".to_string()),
-        sub: Some(family.user_id.clone()),
-        aud: Some(Audience::single(family.client_id.clone())),
-        exp: Some((now + 3600) as usize),
-        nbf: Some(now as usize),
-        iat: Some(now as usize),
-        jti: Some(jti.to_string()),
-        extra,
-    };
-    state.signer.sign(&claims).unwrap()
+    let realm = crate::endpoints::token::oauth_realm_config(state, &family.realm_id).unwrap();
+    super::sign_refresh_token(state, &realm.issuer, jti, family, now, now + 3600).unwrap()
 }
 
 fn refresh_test_user(id: &str) -> User {
@@ -222,7 +203,7 @@ async fn setup_refresh_case(
     );
     family.session_id = session_id;
     repo.create_token_family(&family).await.unwrap();
-    let token = signed_refresh(&state, &family, &format!("{tag}-jti-1")).await;
+    let token = signed_refresh(&state, &family, &format!("{tag}-jti-1"));
     (state, repo, client, family, token)
 }
 

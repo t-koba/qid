@@ -6,7 +6,7 @@ fn pkce_pair() -> (String, String) {
 }
 
 #[tokio::test]
-async fn refresh_rejects_foreign_authenticated_caller_without_consuming() {
+async fn refresh_rejects_expired_or_misbound_credentials_without_consuming() {
     // RFC 6749 section 6: only the owning client may redeem its family.
     // A foreign caller must fail before mutation so the owner's token
     // stays usable.
@@ -20,7 +20,7 @@ async fn refresh_rejects_foreign_authenticated_caller_without_consuming() {
     repo.create_user(&user).await.unwrap();
     let family = refresh_test_family(
         "owner-family",
-        &user.id.clone(),
+        &user.id,
         &owner,
         "owner-jti-1",
         &["openid"],
@@ -29,7 +29,27 @@ async fn refresh_rejects_foreign_authenticated_caller_without_consuming() {
     );
     repo.create_token_family(&family).await.unwrap();
 
-    let stolen = signed_refresh(&state, &family, "owner-jti-1").await;
+    // A shorter signed lifetime is authoritative even inside JWT leeway.
+    // A foreign subject with a stale JTI must not revoke this family either.
+    let expired = super::super::sign_refresh_token(
+        &state,
+        "https://id.example.com",
+        "owner-jti-1",
+        &family,
+        now - 10,
+        now,
+    )
+    .unwrap();
+    let mut other = family.clone();
+    other.user_id = "other".into();
+    let mismatched = signed_refresh(&state, &other, "unrelated-jti");
+    for token in [expired, mismatched] {
+        assert!(matches!(
+            grant_refresh(&state, token, &owner, None, None).await,
+            Err(QidError::Unauthorized { .. })
+        ));
+    }
+    let stolen = signed_refresh(&state, &family, "owner-jti-1");
     let before = family_hash(&repo, &family.id).await;
     let err = grant_refresh(&state, stolen.clone(), &foreign, None, None)
         .await

@@ -13,14 +13,13 @@ use qid_core::{
 };
 use qid_crypto::TokenPair;
 use qid_observability::audit::AuditEvent;
-use qid_session::browser::session_is_active;
 use qid_storage::prelude::*;
 use std::collections::HashMap;
 
 use super::{
     TokenIssueClaims, TokenRequest, TokenResponse, access_token_type_for_cnf,
     checked_capped_token_expiry, format_access_token, generate_jti, issue_access_token,
-    issue_id_token, issue_token_pair, sign_refresh_token, token_ttl,
+    issue_id_token, issue_token_pair, sign_refresh_token,
 };
 
 fn log_token_issued(realm_id: &str, subject_id: &str) {

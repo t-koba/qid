@@ -74,7 +74,7 @@ async fn refresh_rotation_observes_validated_client_realm_and_does_not_revoke_on
         );
         expected.realm_id = client.realm_id.clone();
         repo.create_token_family(&expected).await.unwrap();
-        let token = signed_refresh(&state, &expected, "original-jti").await;
+        let token = signed_refresh(&state, &expected, "original-jti");
         ROTATION_PROBE.with(|probe| {
             assert!(probe.borrow().is_none());
             *probe.borrow_mut() = Some(RotationProbe {

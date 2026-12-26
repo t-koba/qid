@@ -267,27 +267,16 @@ pub(super) fn categorize_grant_error(grant_type: &str, err: QidError) -> TokenEn
         "authorization code user realm mismatch",
         "invalid refresh token",
         "refresh token was not issued to authenticated client",
-        "refresh token family revoked",
-        "refresh token family expired",
         "refresh token family session ended",
-        "refresh token user realm mismatch",
     ];
     let invalid_grant_credential = match &err {
         QidError::Unauthorized { message } => {
             INVALID_GRANT_MESSAGES.contains(&message.as_str())
-                || message == "refresh token missing aud claim"
                 || message == INVALID_SAML_ASSERTION
                 || message.starts_with("jwt bearer assertion ")
                 || message.starts_with("invalid JWT ")
         }
-        QidError::Crypto { message } => {
-            message.starts_with("failed to decode refresh token: ")
-                || message == "refresh token missing jti"
-        }
-        QidError::BadRequest { message } => {
-            message == "refresh token missing family_id"
-                || message.starts_with("jwt bearer assertion ")
-        }
+        QidError::BadRequest { message } => message.starts_with("jwt bearer assertion "),
         _ => false,
     };
     if invalid_grant_credential {

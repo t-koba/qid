@@ -366,7 +366,10 @@ fields diverge only when the applicable idle TTL falls below the remaining
 family lifetime — for example after the realm's `refresh_token_ttl_seconds`
 is reduced mid-life — in which case `refresh_token_timeout` reports the
 shorter idle window while `authorization_expires_in` still reports the
-stored deadline. Both values describe that scheduled deadline; earlier
+stored deadline. Redemption requires both the signed token and its family to
+be unexpired, without extending either timeout for clock skew. The issuer,
+client and subject must match the grant, and a linked browser session must
+still be active for that subject in that realm. Earlier
 invalidation (revocation, linked-session expiry, reuse detection) can end
 the grant before either elapses. The OAuth authorization-server metadata unconditionally
 advertises `refresh_token_expiration_types_supported:

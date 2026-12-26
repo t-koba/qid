@@ -161,11 +161,7 @@ impl UserRepository for FakeReadRepo {
     async fn store_password_credential(&self, _: &PasswordCredential) -> QidResult<()> {
         unreachable!()
     }
-    async fn update_password_credential_in_realm(
-        &self,
-        _: &PasswordCredential,
-        _: &str,
-    ) -> QidResult<()> {
+    async fn rehash_password(&self, _: &str, _: &PasswordCredential, _: &str) -> QidResult<bool> {
         unreachable!()
     }
     async fn get_password_credential(&self, _: &str) -> QidResult<Option<PasswordCredential>> {

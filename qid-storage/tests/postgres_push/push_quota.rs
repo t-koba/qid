@@ -74,22 +74,26 @@ async fn postgres_push_quota_and_row_lock_invariants() {
         .execute(&pool)
         .await
         .unwrap();
-    let rehashed = PasswordCredential {
-        user_id: user.clone(),
-        hash: "disposable-replacement-hash".into(),
-        algorithm: "argon2id".into(),
-    };
-    first
-        .update_password_credential_in_realm(&rehashed, &realm)
-        .await
-        .unwrap();
+    let verified = first.get_password_credential(&user).await.unwrap().unwrap();
+    assert!(
+        first
+            .rehash_password(&realm, &verified, "disposable-replacement-hash")
+            .await
+            .unwrap()
+    );
+    assert!(
+        !first
+            .rehash_password(&realm, &verified, "stale")
+            .await
+            .unwrap()
+    );
     let stored_hash: String =
         sqlx::query_scalar("SELECT hash FROM credentials_password WHERE user_id = $1")
             .bind(&user)
             .fetch_one(&pool)
             .await
             .unwrap();
-    assert_eq!(stored_hash, rehashed.hash);
+    assert_eq!(stored_hash, "disposable-replacement-hash");
 
     let a = registration(&realm, &user);
     let b = registration(&realm, &user);

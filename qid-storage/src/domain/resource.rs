@@ -34,10 +34,6 @@ pub(crate) fn delegated_tenant_admin(id: &str) -> String {
     format!("delegated tenant admin {id}")
 }
 
-pub(crate) fn password_credential(user_id: &str) -> String {
-    format!("password credential {user_id}")
-}
-
 pub(crate) const PASSWORD_RESET_TOKEN: &str = "password reset token";
 
 pub(crate) fn service_account(id: &str) -> String {

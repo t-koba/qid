@@ -3,11 +3,11 @@
 use async_trait::async_trait;
 use qid_core::config::PasswordConfig;
 use qid_core::error::{QidError, QidResult};
-use qid_core::models::{PasswordCredential, User};
+use qid_core::models::User;
 use qid_core::state::PasswordCredentials;
 use qid_core::tenant::RealmId;
 use qid_core::throttle::FailureBudget;
-use qid_crypto::{ARGON2ID_ALGORITHM, Argon2idParams, CredentialContext};
+use qid_crypto::{Argon2idParams, CredentialContext};
 use qid_storage::prelude::*;
 use std::sync::Arc;
 
@@ -172,16 +172,15 @@ impl<R: Repository> Authenticator<R> {
 
         if rehash_required {
             let hash = credentials.hash(password)?;
-            self.repo
-                .update_password_credential_in_realm(
-                    &PasswordCredential {
-                        user_id: user.id.clone(),
-                        hash,
-                        algorithm: ARGON2ID_ALGORITHM.to_string(),
-                    },
-                    realm_id.as_str(),
-                )
-                .await?;
+            if !self
+                .repo
+                .rehash_password(realm_id.as_str(), &cred, &hash)
+                .await?
+            {
+                return Err(QidError::Unauthorized {
+                    message: "invalid credentials".into(),
+                });
+            }
         }
 
         // Successful authentication: reset failed attempts

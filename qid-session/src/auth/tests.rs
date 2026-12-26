@@ -2,7 +2,7 @@ use super::*;
 use qid_core::config::PasswordConfig;
 use qid_core::models::{PasswordCredential, User};
 use qid_core::util;
-use qid_crypto::PBKDF2_SHA256_ALGORITHM;
+use qid_crypto::{ARGON2ID_ALGORITHM, PBKDF2_SHA256_ALGORITHM};
 use qid_storage::FileRepository;
 
 async fn repository_with_user(password_hash: String, algorithm: &str) -> Arc<FileRepository> {

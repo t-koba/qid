@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 /// A password credential record.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PasswordCredential {
     pub user_id: String,
     pub hash: String,

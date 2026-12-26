@@ -58,26 +58,27 @@ impl UserRepository for SqlRepository {
         Ok(())
     }
 
-    async fn update_password_credential_in_realm(
+    async fn rehash_password(
         &self,
-        cred: &PasswordCredential,
         realm: &str,
-    ) -> QidResult<()> {
+        verified: &PasswordCredential,
+        new_hash: &str,
+    ) -> QidResult<bool> {
         let result = sqlx::query(
-            "UPDATE credentials_password SET hash = $1, algorithm = $2 WHERE user_id = $3 \
-             AND EXISTS (SELECT 1 FROM users WHERE id = $4 AND realm_id = $5)",
+            "UPDATE credentials_password SET hash = $1, algorithm = $2
+             WHERE user_id = $3 AND hash = $4 AND algorithm = $5
+             AND EXISTS (SELECT 1 FROM users WHERE id = credentials_password.user_id AND realm_id = $6)",
         )
-        .bind(&cred.hash)
-        .bind(&cred.algorithm)
-        .bind(&cred.user_id)
-        .bind(&cred.user_id)
+        .bind(new_hash)
+        .bind(qid_core::config::PASSWORD_HASH_ALGORITHM)
+        .bind(&verified.user_id)
+        .bind(&verified.hash)
+        .bind(&verified.algorithm)
         .bind(realm)
         .execute(&self.pool)
         .await
         .map_err(storage_to_qid_error)?;
-        crate::ownership::ensure_row_present(result.rows_affected(), || {
-            crate::domain::resource::password_credential(&cred.user_id)
-        })
+        Ok(result.rows_affected() == 1)
     }
 
     async fn get_password_credential(

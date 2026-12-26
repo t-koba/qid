@@ -136,27 +136,31 @@ impl UserRepository for FileRepository {
         self.save().await
     }
 
-    async fn update_password_credential_in_realm(
+    async fn rehash_password(
         &self,
-        cred: &PasswordCredential,
         realm: &str,
-    ) -> QidResult<()> {
+        verified: &PasswordCredential,
+        new_hash: &str,
+    ) -> QidResult<bool> {
         let mut store = self.store.write().await;
         if store
             .users
-            .get(&cred.user_id)
+            .get(&verified.user_id)
             .is_none_or(|user| user.realm_id != realm)
-            || !store.credentials_password.contains_key(&cred.user_id)
         {
-            return Err(QidError::NotFound {
-                resource: crate::domain::resource::password_credential(&cred.user_id),
-            });
+            return Ok(false);
         }
-        store
-            .credentials_password
-            .insert(cred.user_id.clone(), cred.clone());
+        let Some(current) = store.credentials_password.get_mut(&verified.user_id) else {
+            return Ok(false);
+        };
+        if current != verified {
+            return Ok(false);
+        }
+        current.hash = new_hash.into();
+        current.algorithm = qid_core::config::PASSWORD_HASH_ALGORITHM.into();
         drop(store);
-        self.save().await
+        self.save().await?;
+        Ok(true)
     }
 
     async fn get_password_credential(

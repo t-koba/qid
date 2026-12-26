@@ -12,7 +12,7 @@ async fn request_id_is_echoed_on_early_rejection() {
         SharedState::new(config.clone(), repo, signer, json!({})).expect("state should initialize"),
     );
     let app = with_http_middleware(
-        Router::<AppState>::new().route("/health", get(|| async { "ok" })),
+        Router::<AppState>::new().route("/health", axum::routing::get(|| async { "ok" })),
         &config,
         state,
     );

@@ -1,11 +1,5 @@
 use anyhow::{Context, bail};
-use axum::{
-    Json, Router,
-    extract::State,
-    middleware,
-    response::IntoResponse,
-    routing::{get, post},
-};
+use axum::{Json, Router, extract::State, middleware, response::IntoResponse, routing::post};
 use clap::Parser;
 use qid_core::config::{DeploymentProfile, QidConfig, push_retention_seconds};
 use qid_core::state::{SharedState, WorkloadCaMaterial};

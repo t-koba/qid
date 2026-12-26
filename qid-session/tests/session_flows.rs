@@ -5,7 +5,6 @@ mod test_signer;
 
 use anyhow::Context;
 use qid_core::{
-    cache::{MemoryCache, SharedCache},
     config::{
         AdminConfig, AuthenticationConfig, CorsConfig, CryptoConfig, DEFAULT_MAX_DCR_REQUEST_BYTES,
         DeploymentProfile, ObservabilityConfig, OpsConfig, PepRegistrationsConfig, PolicyConfig,
@@ -19,7 +18,7 @@ use qid_core::{
 use qid_crypto::{ARGON2ID_ALGORITHM, Argon2idParams, hash_password_with_params};
 use qid_session::{
     auth::{Authenticator, PasswordPolicy},
-    browser::{SessionManager, session_cache_put},
+    browser::SessionManager,
 };
 use qid_storage::{FileRepository, prelude::*};
 use serde_json::json;
@@ -71,7 +70,7 @@ fn config() -> QidConfig {
 }
 
 #[tokio::test]
-async fn password_login_session_and_revoke_propagate_through_shared_cache() -> anyhow::Result<()> {
+async fn password_login_session_and_revoke() -> anyhow::Result<()> {
     let tmp = tempfile::tempdir().context("failed to create temp dir")?;
     let store = tmp.path().join("qid-session.json");
     let repo = Arc::new(
@@ -108,7 +107,7 @@ async fn password_login_session_and_revoke_propagate_through_shared_cache() -> a
     .await
     .context("failed to store password credential")?;
 
-    // This session-cache test does not measure Argon2 cost; password-policy tests cover the default.
+    // This test does not measure Argon2 cost; password-policy tests cover the default.
     let mut authentication = AuthenticationConfig::default();
     authentication.password.argon2id.memory_kib = 8;
     authentication.password.argon2id.time_cost = 1;
@@ -138,44 +137,12 @@ async fn password_login_session_and_revoke_propagate_through_shared_cache() -> a
     assert!(sessions.get(&session.id).await?.is_some());
     admin_assurance::assert_admin_assurance(&session, false, false);
 
-    let shared_cache: Arc<dyn SharedCache> = Arc::new(MemoryCache::new());
-    let first = qid_core::state::SharedState::new(
-        config(),
-        Arc::clone(&repo),
-        Arc::new(TestSigner),
-        json!({"keys": []}),
-    )?
-    .with_shared_cache(Arc::clone(&shared_cache));
-    let second = qid_core::state::SharedState::new(
-        config(),
-        Arc::clone(&repo),
-        Arc::new(TestSigner),
-        json!({"keys": []}),
-    )?
-    .with_shared_cache(shared_cache);
-
-    let cache_put = session_cache_put(&session, qid_core::util::now_seconds())?
-        .context("active session should produce cache entry")?;
-    first
-        .session_cache_put(
-            session.id.clone(),
-            cache_put.value.clone(),
-            cache_put.ttl_seconds,
-        )
-        .unwrap();
-    assert_eq!(
-        second.session_cache_get(&session.id),
-        Some(cache_put.value.clone())
-    );
-
     sessions
         .revoke(&session.id, None)
         .await
         .context("failed to revoke browser session")?;
-    first.session_cache_delete(&session.id);
 
     assert!(sessions.get(&session.id).await?.is_none());
-    assert_eq!(second.session_cache_get(&session.id), None);
 
     Ok(())
 }
@@ -251,7 +218,7 @@ async fn regeneration_revokes_only_old_sessions_in_the_login_realm() -> anyhow::
 }
 
 #[tokio::test]
-async fn session_routes_preserve_foreign_rows_cookies_and_cache() -> anyhow::Result<()> {
+async fn session_routes_preserve_foreign_rows_and_cookies() -> anyhow::Result<()> {
     use axum::{
         body::Body,
         http::{Request, StatusCode},
@@ -265,18 +232,16 @@ async fn session_routes_preserve_foreign_rows_cookies_and_cache() -> anyhow::Res
     other.id = "other".into();
     other.issuer = "https://id.example.com/realms/other".into();
     cfg.realms.push(other);
-    let state = Arc::new(
-        SharedState::new(cfg, repo.clone(), Arc::new(TestSigner), json!({"keys": []}))?
-            .with_shared_cache(Arc::new(MemoryCache::new())),
-    );
+    let state = Arc::new(SharedState::new(
+        cfg,
+        repo.clone(),
+        Arc::new(TestSigner),
+        json!({"keys": []}),
+    )?);
     let manager = SessionManager::new(repo.clone(), 5, 8);
     let session = manager
         .create("other", "user-other", "password", &["pwd".into()])
         .await?;
-    let cache = session_cache_put(&session, qid_core::util::now_seconds())?.unwrap();
-    state
-        .session_cache_put(session.id.clone(), cache.value.clone(), cache.ttl_seconds)
-        .unwrap();
     let app = qid_session::auth_routes(&state.paths).with_state(state.clone());
     let cookie = format!(
         "{}={}",
@@ -306,19 +271,11 @@ async fn session_routes_preserve_foreign_rows_cookies_and_cache() -> anyhow::Res
                 serde_json::to_value(repo.get_session(&session.id).await?.unwrap())?,
                 serde_json::to_value(&session)?
             );
-            assert_eq!(
-                state.session_cache_get(&session.id),
-                Some(cache.value.clone())
-            );
         }
     }
 
     let mut expected = session.clone();
     for operation in ["refresh", "revoke"] {
-        // Successful same-realm writes, unlike the refusals above, evict stale cache.
-        state
-            .session_cache_put(session.id.clone(), cache.value.clone(), cache.ttl_seconds)
-            .unwrap();
         let before = qid_core::util::now_seconds();
         let response = app
             .clone()
@@ -331,7 +288,7 @@ async fn session_routes_preserve_foreign_rows_cookies_and_cache() -> anyhow::Res
             )
             .await?;
         assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(state.session_cache_get(&session.id), None);
+
         let stored = repo.get_session(&session.id).await?.unwrap();
         if operation == "refresh" {
             let timeout = state

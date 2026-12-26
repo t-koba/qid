@@ -6,7 +6,7 @@ use serde_json::json;
 #[tokio::test]
 async fn local_logout_keeps_missing_and_foreign_sessions_idempotent() {
     let (_file, state) = logout_state().await;
-    let sessions = faulty_sessions(&state).await;
+    let sessions = faulty_sessions().await;
     for sid in ["missing", "foreign", "already-revoked"] {
         let response = browser_logout(&state, &sessions, sid).await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -28,5 +28,4 @@ async fn local_logout_keeps_missing_and_foreign_sessions_idempotent() {
         assert_eq!(response.status(), StatusCode::OK);
     }
     assert!(!sessions.revoked("foreign"));
-    assert!(state.session_cache_get("foreign").is_some());
 }

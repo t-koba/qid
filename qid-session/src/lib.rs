@@ -18,9 +18,6 @@ pub mod webauthn;
 
 pub use api::{auth_routes, auth_routes_with_password_attempt_limiter};
 pub use auth::Authenticator;
-pub use browser::{
-    BrowserSession, decode_cached_session, session_cache_key, session_cache_put, session_is_active,
-};
 pub use password_limit::{PasswordAdmission, PasswordAttemptLimiter};
 pub use totp_limit::TotpAttemptLimiter;
 pub use webauthn::WebAuthnService;
@@ -28,18 +25,6 @@ pub use webauthn::WebAuthnService;
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_browser_session_construction() {
-        let session = BrowserSession {
-            id: "sid_test".to_string(),
-            user_id: "user_test".to_string(),
-            realm_id: "realm_test".to_string(),
-        };
-        assert_eq!(session.id, "sid_test");
-        assert_eq!(session.user_id, "user_test");
-        assert_eq!(session.realm_id, "realm_test");
-    }
 
     #[test]
     fn test_webauthn_builder_valid_params() {

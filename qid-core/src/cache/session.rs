@@ -1,4 +1,4 @@
-//! DPoP replay state and session/decision caches.
+//! DPoP replay state and decision cache.
 
 use super::*;
 
@@ -182,53 +182,4 @@ impl std::fmt::Debug for DpopState {
 pub struct DecisionCacheEntry {
     pub response_json: Value,
     pub expires_at: Instant,
-}
-
-// ---------------------------------------------------------------------------
-// Session cache (was in state.rs)
-// ---------------------------------------------------------------------------
-
-/// Session cache with LRU capacity limit and TTL.
-#[derive(Debug)]
-pub struct SessionCache {
-    entries: LruCache<String, SessionCacheEntry>,
-}
-
-#[derive(Debug, Clone)]
-struct SessionCacheEntry {
-    value: Vec<u8>,
-    expires_at: Instant,
-}
-
-impl SessionCache {
-    pub fn new(capacity: usize) -> Self {
-        let cap = NonZeroUsize::new(capacity.max(1)).unwrap_or(NonZeroUsize::MIN);
-        Self {
-            entries: LruCache::new(cap),
-        }
-    }
-
-    pub fn get(&mut self, key: &str) -> Option<Vec<u8>> {
-        let now = Instant::now();
-        if self.entries.peek(key).is_some_and(|e| e.expires_at <= now) {
-            self.entries.pop(key);
-            return None;
-        }
-        self.entries.get(key).map(|e| e.value.clone())
-    }
-
-    pub fn put(&mut self, key: String, value: Vec<u8>, ttl_seconds: u64) {
-        // An unrepresentable deadline must not panic the caller: skip
-        // storing instead, mirroring MemoryCache's overflow rejection.
-        // The cache is transparent, so a skipped put is only a miss.
-        let Some(expires_at) = Instant::now().checked_add(Duration::from_secs(ttl_seconds)) else {
-            return;
-        };
-        self.entries
-            .put(key, SessionCacheEntry { value, expires_at });
-    }
-
-    pub fn delete(&mut self, key: &str) {
-        self.entries.pop(key);
-    }
 }

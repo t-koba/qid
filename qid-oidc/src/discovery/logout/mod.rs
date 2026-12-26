@@ -466,12 +466,7 @@ pub(super) async fn backchannel_logout_with_sessions<R: Repository, S: SessionRe
         return qid_http::error_response(bad_request("logout_token must contain sid or sub"));
     }
 
-    if let Err(error) =
-        terminate_backchannel_sessions(sessions, &logout_realm.id, sid, sub, |sid| {
-            state.session_cache_delete(sid)
-        })
-        .await
-    {
+    if let Err(error) = terminate_backchannel_sessions(sessions, &logout_realm.id, sid, sub).await {
         return qid_http::error_response(error);
     }
 

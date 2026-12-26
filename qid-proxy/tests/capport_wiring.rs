@@ -273,19 +273,15 @@ async fn capport_bind_validates_sessions_before_creating_or_replacing_bindings()
     let active = capport_session(&realm, now);
     repo.create_session(&active).await.expect("active session");
 
-    // The first request exercises the repository path; the second uses its cached result.
-    assert!(state.session_cache_get(&active.id).is_none());
-    for src_ip in ["198.51.100.1", "198.51.100.2"] {
-        assert!(get_binding(&realm, src_ip).is_none());
-        assert_eq!(
-            bind_capport_session(&app, &token, &realm, src_ip, &active).await,
-            StatusCode::OK
-        );
-        let binding = get_binding(&realm, src_ip).expect("same-realm binding");
-        assert_eq!(binding.session_id, active.id);
-        assert_eq!(binding.user_id, active.user_id);
-        assert!(state.session_cache_get(&active.id).is_some());
-    }
+    let src_ip = "198.51.100.1";
+    assert!(get_binding(&realm, src_ip).is_none());
+    assert_eq!(
+        bind_capport_session(&app, &token, &realm, src_ip, &active).await,
+        StatusCode::OK
+    );
+    let binding = get_binding(&realm, src_ip).expect("same-realm binding");
+    assert_eq!(binding.session_id, active.id);
+    assert_eq!(binding.user_id, active.user_id);
 
     let foreign = capport_session(&other_realm, now);
     let mut revoked = capport_session(&realm, now);
@@ -303,7 +299,6 @@ async fn capport_bind_validates_sessions_before_creating_or_replacing_bindings()
         repo.create_session(&session)
             .await
             .expect("invalid session");
-        assert!(state.session_cache_get(&session.id).is_none(), "{label}");
         assert!(get_binding(&realm, src_ip).is_none(), "{label}");
         assert!(
             !bind_capport_session(&app, &token, &realm, src_ip, &session)
@@ -313,12 +308,6 @@ async fn capport_bind_validates_sessions_before_creating_or_replacing_bindings()
         );
         assert!(get_binding(&realm, src_ip).is_none(), "{label}");
 
-        // Active foreign sessions are cached by the repo path even though binding is denied.
-        // Exercise that warm-cache rejection too; inactive sessions remain cold.
-        assert_eq!(
-            state.session_cache_get(&session.id).is_some(),
-            label == "foreign realm"
-        );
         assert!(
             !bind_capport_session(&app, &token, &realm, "198.51.100.1", &session)
                 .await
@@ -330,46 +319,15 @@ async fn capport_bind_validates_sessions_before_creating_or_replacing_bindings()
         assert_eq!(binding.user_id, active.user_id, "{label}");
     }
 
-    // Revoke a previously cached active session through the production route, not a
-    // repository-only mutation: revocation must evict the cache before the next bind.
     let warmed = capport_session(&realm, now);
     repo.create_session(&warmed)
         .await
         .expect("session to revoke");
-    assert!(state.session_cache_get(&warmed.id).is_none());
     assert_eq!(
         bind_capport_session(&app, &token, &realm, "198.51.100.20", &warmed).await,
         StatusCode::OK
     );
-    assert!(state.session_cache_get(&warmed.id).is_some());
-    let revoke_app = qid_session::api::auth_routes::<FileRepository>(&config.server.paths)
-        .with_state(Arc::clone(&state));
-    let response = revoke_app
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri(
-                    config
-                        .server
-                        .paths
-                        .auth_session_revoke
-                        .replace(":realm", &realm),
-                )
-                .header(
-                    "cookie",
-                    format!(
-                        "{}={}",
-                        config.realms[0].sessions.browser.cookie_name, warmed.id
-                    ),
-                )
-                .body(Body::empty())
-                .expect("revoke request"),
-        )
-        .await
-        .expect("revoke response");
-    assert_eq!(response.status(), StatusCode::OK);
-    assert!(repo.get_session(&warmed.id).await.unwrap().unwrap().revoked);
-    assert!(state.session_cache_get(&warmed.id).is_none());
+    assert!(repo.revoke_session(&warmed.id, Some(&realm)).await.unwrap());
     assert!(get_binding(&realm, "198.51.100.21").is_none());
     for src_ip in ["198.51.100.21", "198.51.100.1"] {
         assert!(

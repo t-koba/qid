@@ -12,7 +12,6 @@ use qid_core::{
     state::SharedState,
     util::now_seconds,
 };
-use qid_session::browser::{decode_cached_session, session_cache_put};
 use qid_storage::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -165,8 +164,7 @@ fn require_capport_realm<R: Repository>(state: &SharedState<R>, realm_id: &str) 
 }
 
 /// Reject sessions that do not belong to the target realm or are no longer
-/// active. Both cache and repository lookups converge here before any binding
-/// is created or replaced.
+/// active before creating or replacing a binding.
 fn validate_capport_session(session: &qid_core::Session, realm: &str, now: u64) -> QidResult<()> {
     if session.realm_id != realm {
         return Err(QidError::Unauthorized {
@@ -203,35 +201,14 @@ async fn captive_portal_bind<R: Repository>(
         return qid_http::error_response(error);
     }
 
-    let session = match state.session_cache_get(&req.session_id) {
-        Some(cached) => match decode_cached_session(&cached, now_seconds()) {
-            Ok(Some(s)) => s,
-            _ => {
-                return qid_http::error_response(QidError::NotFound {
-                    resource: format!("session {}", req.session_id),
-                });
-            }
-        },
-        None => match state.repo.get_session(&req.session_id).await {
-            Ok(Some(s)) => {
-                let now = now_seconds();
-                if let Ok(Some(cache_put)) = session_cache_put(&s, now) {
-                    // Best-effort: a session cache write failure only forces a reload.
-                    let _ = state.session_cache_put(
-                        req.session_id.clone(),
-                        cache_put.value,
-                        cache_put.ttl_seconds,
-                    );
-                }
-                s
-            }
-            Ok(None) => {
-                return qid_http::error_response(QidError::NotFound {
-                    resource: format!("session {}", req.session_id),
-                });
-            }
-            Err(e) => return qid_http::error_response(e),
-        },
+    let session = match state.repo.get_session(&req.session_id).await {
+        Ok(Some(session)) => session,
+        Ok(None) => {
+            return qid_http::error_response(QidError::NotFound {
+                resource: format!("session {}", req.session_id),
+            });
+        }
+        Err(e) => return qid_http::error_response(e),
     };
 
     let now = now_seconds();

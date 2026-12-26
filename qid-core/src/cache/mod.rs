@@ -1,14 +1,8 @@
 //! Cache types shared across protocol crates.
-//!
-//! Contains the in-memory cache primitives for DPoP state, policy
-//! decisions, and sessions that were previously spread across `dpop.rs`
-//! and `state.rs`.
 
 use crate::error::{QidError, QidResult};
-use lru::LruCache;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::num::NonZeroUsize;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use ulid::Ulid;
@@ -777,7 +771,7 @@ mod session;
 use session::assertion_replay_key;
 pub use session::{
     ASSERTION_SCOPE_OAUTH_JWT_BEARER, ASSERTION_SCOPE_OAUTH_PRIVATE_KEY_JWT,
-    ASSERTION_SCOPE_PAR_PRIVATE_KEY_JWT, DecisionCacheEntry, DpopState, SessionCache,
+    ASSERTION_SCOPE_PAR_PRIVATE_KEY_JWT, DecisionCacheEntry, DpopState,
 };
 
 #[cfg(test)]

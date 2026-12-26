@@ -321,7 +321,7 @@ fn no_store_headers() -> HeaderMap {
 ///
 /// Mirrors `qid_resource::session_auth` locally: the session cookie named by
 /// the realm's `browser_session.cookie_name` must identify a stored session
-/// that is still active (`qid_session::session_is_active`) and bound to the
+/// that is still active (`Session::is_active`) and bound to the
 /// same realm. Anything else is a 401 problem with no disclosure.
 async fn active_session<R>(
     state: &SharedState<R>,
@@ -353,7 +353,7 @@ where
     if session.realm_id != realm.id {
         return Err(denied());
     }
-    if !qid_session::session_is_active(&session, qid_core::util::now_seconds()) {
+    if !session.is_active(qid_core::util::now_seconds()) {
         return Err(denied());
     }
     Ok(session)

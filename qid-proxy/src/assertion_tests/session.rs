@@ -27,7 +27,7 @@ fn assertion_session_validation_fails_closed() {
 }
 
 #[tokio::test]
-async fn assertion_rejects_cached_session_after_regeneration_and_accepts_replacement()
+async fn assertion_rejects_old_session_after_regeneration_and_accepts_replacement()
 -> anyhow::Result<()> {
     use axum::{
         body::{Body, to_bytes},
@@ -119,15 +119,6 @@ async fn assertion_rejects_cached_session_after_regeneration_and_accepts_replace
     assert_eq!(first.headers()[header::CACHE_CONTROL], "no-store");
     let first: Value = serde_json::from_slice(&to_bytes(first.into_body(), usize::MAX).await?)?;
     assert_eq!(first["expires_at"], old.idle_expires_at);
-    let cached = state
-        .session_cache_get(&old.id)
-        .expect("old session cached");
-    let cached_session = decode_cached_session(&cached, qid_core::util::now_seconds())?
-        .expect("cached session is active");
-    validate_assertion_session(&cached_session, "test", qid_core::util::now_seconds())?;
-
-    // The public login route constructs the cache-aware SessionManager and calls
-    // create_with_regeneration; the bare constructor above has no invalidator.
     let response = qid_session::auth_routes(&state.config.server.paths)
         .with_state(state.clone())
         .oneshot(
@@ -155,7 +146,6 @@ async fn assertion_rejects_cached_session_after_regeneration_and_accepts_replace
         for_session(&old.id).await?.status(),
         StatusCode::UNAUTHORIZED
     );
-    assert_eq!(state.session_cache_get(&old.id), None);
 
     let replacement = for_session(replacement_id).await?;
     assert_eq!(replacement.status(), StatusCode::OK);
@@ -172,6 +162,12 @@ async fn assertion_rejects_cached_session_after_regeneration_and_accepts_replace
     assert_eq!(assertion["expires_at"], claims.exp.unwrap());
     assert_eq!(claims.extra["sid"], replacement_id);
     assert_eq!(claims.sub.as_deref(), Some(user.id.as_str()));
+    // A different process can revoke without notifying this handler.
+    assert!(repo.revoke_session(replacement_id, Some("test")).await?);
+    assert_eq!(
+        for_session(replacement_id).await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
     Ok(())
 }
 

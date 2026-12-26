@@ -1,6 +1,6 @@
 //! Shared application state for HTTP handlers.
 
-use crate::cache::{DecisionCacheEntry, DpopState, MemoryCache, SessionCache, SharedCache};
+use crate::cache::{DecisionCacheEntry, DpopState, MemoryCache, SharedCache};
 use crate::config::{QidConfig, ServerPaths};
 use crate::error::{QidError, QidResult};
 use crate::plan::RuntimePlan;
@@ -13,8 +13,6 @@ use std::time::{Duration, Instant};
 /// Maximum entries in the in-memory decision cache.
 const MAX_DECISION_CACHE_ENTRIES: usize = 100_000;
 const DECISION_CACHE_NAMESPACE: &str = "pep:decision";
-const SESSION_CACHE_NAMESPACE: &str = "session";
-const SESSION_L1_TTL_SECONDS: u64 = 30;
 
 /// Minimum AAuth Person Server subject-secret size, in bytes.
 pub const AAUTH_SUBJECT_SECRET_MIN_BYTES: usize = 32;
@@ -65,8 +63,6 @@ pub struct SharedState<Repository> {
     pub paths: ServerPaths,
     /// In-memory pep_decision decision cache (keyed by cache key digest).
     pub decision_cache: RwLock<HashMap<String, DecisionCacheEntry>>,
-    /// In-memory session cache (keyed by session id, value is serialized session JSON).
-    pub session_cache: RwLock<SessionCache>,
     /// Shared L2 cache for replay guards and cross-instance coordination.
     pub shared_cache: Arc<dyn SharedCache>,
     /// The budget of failures a key may spend within a window. The
@@ -183,7 +179,6 @@ impl<Repository> SharedState<Repository> {
             assertion_replay_cache: DpopState::assertion_replay(Arc::clone(&shared_cache)),
             policy_bundle_cache: RwLock::new(None),
             decision_cache: RwLock::new(HashMap::new()),
-            session_cache: RwLock::new(SessionCache::new(10_000)),
             shared_cache,
             failure_budget: Arc::new(FailureBudget::new()),
             saml_decrypt_budgets: RwLock::new(HashMap::new()),
@@ -324,44 +319,6 @@ impl<Repository> SharedState<Repository> {
             trim_decision_cache(&mut guard, MAX_DECISION_CACHE_ENTRIES, Instant::now());
         }
         Ok(())
-    }
-
-    /// Look up a cached session by session id.
-    pub fn session_cache_get(&self, session_id: &str) -> Option<Vec<u8>> {
-        if let Ok(mut guard) = self.session_cache.write()
-            && let Some(value) = guard.get(session_id)
-        {
-            return Some(value);
-        }
-        self.shared_cache
-            .get(&format!("{SESSION_CACHE_NAMESPACE}:{session_id}"))
-    }
-
-    /// Store a session in the cache.
-    pub fn session_cache_put(
-        &self,
-        session_id: String,
-        value: Vec<u8>,
-        ttl_seconds: u64,
-    ) -> QidResult<()> {
-        self.shared_cache.set(
-            &format!("{SESSION_CACHE_NAMESPACE}:{session_id}"),
-            value.clone(),
-            ttl_seconds,
-        )?;
-        if let Ok(mut guard) = self.session_cache.write() {
-            guard.put(session_id, value, ttl_seconds.min(SESSION_L1_TTL_SECONDS));
-        }
-        Ok(())
-    }
-
-    /// Remove a session from both local and shared caches.
-    pub fn session_cache_delete(&self, session_id: &str) {
-        self.shared_cache
-            .delete(&format!("{SESSION_CACHE_NAMESPACE}:{session_id}"));
-        if let Ok(mut guard) = self.session_cache.write() {
-            guard.delete(session_id);
-        }
     }
 
     /// Current policy revision (bundle name) from the in-memory cache.

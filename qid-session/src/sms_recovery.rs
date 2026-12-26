@@ -235,8 +235,7 @@ pub(crate) async fn redeem<R: Repository>(
     };
     // Durable consumption precedes session creation; errors must never revive the code.
     let config = &runtime.browser_session;
-    let manager =
-        SessionManager::from_browser_session_config(state.repo.clone(), config, state.clone());
+    let manager = SessionManager::from_browser_session_config(state.repo.clone(), config);
     let old = extract_cookie(&headers, &config.cookie_name);
     let session = match manager
         .create_with_regeneration(

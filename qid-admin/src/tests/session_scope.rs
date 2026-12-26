@@ -146,11 +146,8 @@ async fn exercise_route(breakglass: bool) {
         })
         .await
         .unwrap();
-        state
-            .session_cache_put(id.into(), id.as_bytes().to_vec(), 60)
-            .unwrap();
     }
-    let app = admin_routes(&state.paths).with_state(state.clone());
+    let app = admin_routes(&state.paths).with_state(state);
     let path = |id: &str| {
         if breakglass {
             format!("/admin/api/v1/breakglass/sessions/{id}/revoke")
@@ -195,7 +192,6 @@ async fn exercise_route(breakglass: bool) {
         assert!(take_revokes().is_empty(), "refused request must not revoke");
         for id in ["target", "sibling", "foreign"] {
             assert!(!repo.get_session(id).await.unwrap().unwrap().revoked);
-            assert_eq!(state.session_cache_get(id), Some(id.as_bytes().to_vec()));
         }
     }
     let mut unchanged = Vec::new();
@@ -240,7 +236,6 @@ async fn exercise_route(breakglass: bool) {
         );
     }
     assert!(repo.get_session("target").await.unwrap().unwrap().revoked);
-    assert!(state.session_cache_get("target").is_none());
     let repeat = app
         .oneshot(request(&path("target"), admin, body))
         .await
@@ -274,13 +269,11 @@ async fn exercise_route(breakglass: bool) {
         );
     }
     assert!(repo.get_session("target").await.unwrap().unwrap().revoked);
-    assert!(state.session_cache_get("target").is_none());
     for (id, before) in unchanged {
         assert_eq!(
             serde_json::to_value(repo.get_session(id).await.unwrap()).unwrap(),
             before
         );
-        assert_eq!(state.session_cache_get(id), Some(id.as_bytes().to_vec()));
     }
     let events = repo
         .list_audit_events(Some(&"target-realm".into()), 10)

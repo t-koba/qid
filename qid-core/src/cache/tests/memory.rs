@@ -1,20 +1,9 @@
 use super::super::{
-    CacheEntry, CacheExpiryReaper, CacheExpiryState, CacheStore, MemoryCache, SessionCache,
-    SharedCache, cache_expiry_reaper, cache_store_id,
+    CacheEntry, CacheExpiryReaper, CacheExpiryState, CacheStore, MemoryCache, SharedCache,
+    cache_expiry_reaper, cache_store_id,
 };
 use std::sync::{Arc, Barrier, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
-#[test]
-
-fn session_cache_put_rejects_unrepresentable_ttl_without_panicking() {
-    let mut cache = SessionCache::new(4);
-    cache.put("too-long".to_string(), b"value".to_vec(), u64::MAX);
-    assert_eq!(cache.get("too-long"), None);
-
-    cache.put("ordinary".to_string(), b"value".to_vec(), 60);
-    assert_eq!(cache.get("ordinary"), Some(b"value".to_vec()));
-}
-
 #[test]
 fn memory_cache_keeps_zero_ttl_immediately_expired() {
     let cache = MemoryCache::new();

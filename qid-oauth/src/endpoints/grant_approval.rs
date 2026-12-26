@@ -41,7 +41,7 @@ pub(crate) async fn require_browser_session<R: Repository>(
             .ok_or_else(|| QidError::Unauthorized {
                 message: "invalid or expired session".to_string(),
             })?;
-    if !qid_session::browser::session_is_active(&session, qid_core::util::now_seconds()) {
+    if !session.is_active(qid_core::util::now_seconds()) {
         return Err(QidError::Unauthorized {
             message: "session is no longer active".to_string(),
         });

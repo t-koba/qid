@@ -223,14 +223,14 @@ those streams with the same IDs and the flag set to `true`.
 
 ## Shared Cache
 
-Set `ops.cache.kind` to `redis` or `valkey` for every multi-instance deployment. Redis-compatible endpoints must support Lua scripts and `SET ... KEEPTTL` (Redis 6.0+). The shared cache backs DPoP and JWT assertion replay guards, PEP decision cache entries, browser session cache entries, and the password account-plus-realm admission budgets. `kind: disabled` is only appropriate for single-process deployments.
+Set `ops.cache.kind` to `redis` or `valkey` for every multi-instance deployment. Redis-compatible endpoints must support Lua scripts and `SET ... KEEPTTL` (Redis 6.0+). The shared cache backs DPoP and JWT assertion replay guards, PEP decision cache entries, and the password account-plus-realm admission budgets. `kind: disabled` is only appropriate for single-process deployments.
 
 Operational behavior:
 
 - Password admission reserves the account counter and the realm counter together in one atomic shared-cache step; cache TTL, not replica wall clocks, defines a shared window. A login refused by either axis spends neither, keys hold only SHA-256 hashes of the account and realm material, a shared-cache failure denies the login, and a successful login refunds exactly the windows it reserved, never a newer one.
 - Replay guards fail closed if the shared cache cannot atomically record a JTI or assertion replay key.
-- PEP decision and browser session caches degrade to cache misses when the shared cache is unavailable.
-- Browser sessions keep a short process-local L1 cache and write through to the shared cache; revocation deletes both layers on qid-managed revoke paths.
+- PEP decision caches degrade to cache misses when the shared cache is unavailable.
+- Browser session authorization reads the session repository directly. Use the same authoritative store across instances and upgrade all readers together. Old session cache keys expire by their existing TTL; do not flush the shared replay guards.
 - File storage with Redis or Valkey cache is not multi-process safe; `qidd` warns at startup and SQL storage should be used for multi-instance deployments.
 
 ## Key Material

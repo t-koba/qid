@@ -34,12 +34,10 @@ pub async fn session_refresh<R: Repository>(
         .update_session_idle_expiry(&session_id, &realm, now, new_idle)
         .await
     {
-        Ok(true) => state.session_cache_delete(&session_id),
-        Ok(false) => return StatusCode::UNAUTHORIZED.into_response(),
-        Err(e) => return qid_http::error_response(e),
+        Ok(true) => StatusCode::OK.into_response(),
+        Ok(false) => StatusCode::UNAUTHORIZED.into_response(),
+        Err(e) => qid_http::error_response(e),
     }
-
-    StatusCode::OK.into_response()
 }
 
 pub async fn session_revoke<R: Repository>(
@@ -59,7 +57,7 @@ pub async fn session_revoke<R: Repository>(
     let cookie_name = &realm_config.browser_session.cookie_name;
 
     match manager.revoke(&session_id, Some(realm.as_str())).await {
-        Ok(true) => state.session_cache_delete(&session_id),
+        Ok(true) => {}
         Ok(false) => return StatusCode::UNAUTHORIZED.into_response(),
         Err(e) => return qid_http::error_response(e),
     }

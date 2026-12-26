@@ -22,7 +22,6 @@ use qid_http::{combined_cookie_header, parse_cookie};
 use qid_session::{
     PasswordAttemptLimiter,
     auth::{Authenticator, PasswordPolicy},
-    session_is_active,
 };
 use qid_storage::prelude::*;
 use serde::{Deserialize, Serialize};

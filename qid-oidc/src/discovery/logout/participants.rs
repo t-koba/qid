@@ -109,18 +109,9 @@ pub(super) async fn terminate_backchannel_sessions<S: SessionRepository>(
     realm_id: &str,
     sid: Option<&str>,
     sub: Option<&str>,
-    invalidate: impl Fn(&str),
 ) -> QidResult<()> {
     if let Some(sid) = sid {
-        let revoked = repo.revoke_session(sid, Some(realm_id)).await?;
-        if revoked
-            || repo
-                .get_session(sid)
-                .await?
-                .is_some_and(|session| session.realm_id == realm_id)
-        {
-            invalidate(sid);
-        }
+        repo.revoke_session(sid, Some(realm_id)).await?;
     }
     if let Some(sub) = sub {
         let sessions = repo.list_sessions(realm_id, Some(sub)).await?;
@@ -128,7 +119,6 @@ pub(super) async fn terminate_backchannel_sessions<S: SessionRepository>(
         let repo = logout_tests::ObservedSessions(repo);
         for session in sessions.iter().filter(|session| !session.revoked) {
             repo.revoke_session(&session.id, Some(realm_id)).await?;
-            invalidate(&session.id);
         }
     }
     Ok(())
@@ -243,17 +233,14 @@ where
             {
                 Ok(OidcLogoutRevocationResult::Revoked(_)) => {
                     iframes = attempt_iframes;
-                    state.session_cache_delete(&session.id);
                     break;
                 }
                 Ok(OidcLogoutRevocationResult::RevokedDeliveriesNotAdmitted(_)) => {
                     iframes = attempt_iframes;
-                    state.session_cache_delete(&session.id);
                     delivery_capacity_exceeded = true;
                     break;
                 }
                 Ok(OidcLogoutRevocationResult::SessionUnavailable) => {
-                    state.session_cache_delete(&session.id);
                     if confirmation.is_some() {
                         return Err(qid_http::error_response(bad_request(
                             "invalid logout confirmation",
@@ -282,12 +269,7 @@ where
                         Err(error) => return Err(qid_http::error_response(error)),
                     }
                 }
-                Err(error) => {
-                    // A commit error may have an uncertain outcome. Evict the local
-                    // cache so the next request reloads the authoritative row.
-                    state.session_cache_delete(&session.id);
-                    return Err(qid_http::error_response(error));
-                }
+                Err(error) => return Err(qid_http::error_response(error)),
             }
         }
     }

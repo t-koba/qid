@@ -378,10 +378,6 @@ async fn admin_routes_reject_invalid_source_sessions() {
         let response = app.clone().oneshot(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{case}");
     }
-    // The valid stored session and a warm cache cannot override its revocation.
-    state
-        .session_cache_put(source.id.clone(), serde_json::to_vec(&source).unwrap(), 600)
-        .unwrap();
     state
         .repo
         .revoke_session(&source.id, Some(&source.realm_id))

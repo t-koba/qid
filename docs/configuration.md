@@ -534,7 +534,7 @@ queued callback records. It defaults to 4096. When a logout's back-channel batch
 would exceed this limit, qid atomically commits local session revocation without
 admitting any record from that batch: the existing queue is unchanged, and the
 browser endpoint returns an HTTP 503 warning instead of redirecting as though all
-RPs were notified (the session cookie and cache entry are still cleared, and
+RPs were notified (the session cookie is still cleared, and
 eligible front-channel iframes are still rendered). Batches that fit are admitted
 atomically with revocation. Persistence failures return an error rather than
 claiming success; if a commit outcome is ambiguous, any intents that did commit

@@ -177,7 +177,6 @@ async fn rp_logout_ignores_foreign_session_identity_sid_and_shared_cookie() {
     foreign.realm_id = "other".into();
     foreign.user_id = "other-user".into();
     state.repo.create_session(&foreign).await.unwrap();
-    let foreign_cache = cache_session(&state, &foreign);
     assert_eq!(
         state.realm("test").unwrap().browser_session.cookie_name,
         state.realm("other").unwrap().browser_session.cookie_name
@@ -207,10 +206,6 @@ async fn rp_logout_ignores_foreign_session_identity_sid_and_shared_cookie() {
         "no foreign identity may produce a backchannel token"
     );
     assert_session_unchanged(&state, &foreign).await;
-    assert_eq!(
-        state.session_cache_get(&foreign.id),
-        Some(foreign_cache.clone())
-    );
     assert!(
         !state
             .repo
@@ -223,7 +218,6 @@ async fn rp_logout_ignores_foreign_session_identity_sid_and_shared_cookie() {
 
     // The same route still revokes and notifies for its own realm's session.
     let worker = qid_oidc::start_logout_delivery_worker(state.clone()).unwrap();
-    cache_session(&state, &same);
     let response = post_logout(
         app.clone(),
         state.paths.logout.clone(),
@@ -262,11 +256,6 @@ async fn rp_logout_ignores_foreign_session_identity_sid_and_shared_cookie() {
             .unwrap()
             .revoked
     );
-    assert_eq!(state.session_cache_get(&same.id), None);
-    assert_eq!(
-        state.session_cache_get(&foreign.id),
-        Some(foreign_cache.clone())
-    );
     assert_session_unchanged(&state, &foreign).await;
     worker
         .shutdown_until(tokio::time::Instant::now() + std::time::Duration::from_secs(5))
@@ -304,12 +293,10 @@ async fn rp_logout_ignores_foreign_session_identity_sid_and_shared_cookie() {
     .await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_session_unchanged(&state, &foreign).await;
-    assert_eq!(state.session_cache_get(&foreign.id), Some(foreign_cache));
 
     let mut same_backchannel = same.clone();
     same_backchannel.id = "same-realm-backchannel-sid".into();
     state.repo.create_session(&same_backchannel).await.unwrap();
-    cache_session(&state, &same_backchannel);
     let same_token = sign_sid(&same_backchannel.id);
     let response = post_form(
         app,
@@ -327,7 +314,6 @@ async fn rp_logout_ignores_foreign_session_identity_sid_and_shared_cookie() {
             .unwrap()
             .revoked
     );
-    assert_eq!(state.session_cache_get(&same_backchannel.id), None);
     server.abort();
 }
 
@@ -387,7 +373,6 @@ async fn logout_denies_destination_without_breaking_completion() {
             .unwrap()
             .revoked
     );
-    assert_eq!(state.session_cache_get("sid-denied-callback"), None);
     assert_eq!(captured_count(&calls), 0);
     drop(held_callback_slots);
     server.abort();
@@ -431,9 +416,6 @@ async fn logout_capacity_overflow_revokes_locally_and_warns_without_queuing_call
     assert_eq!(filler.status(), StatusCode::OK);
 
     create_participating_session(&state, "sid-logout-capacity", "notify-capacity").await;
-    state
-        .session_cache_put("sid-logout-capacity".into(), b"cached-session".to_vec(), 60)
-        .unwrap();
     let response = post_logout(
         app.clone(),
         state.paths.logout.clone(),
@@ -461,7 +443,6 @@ async fn logout_capacity_overflow_revokes_locally_and_warns_without_queuing_call
         html.contains(r#"<a href="https://app.example.com/callback?x=1&amp;y=2">Continue</a>"#)
     );
     assert!(!html.contains("http-equiv=\"refresh\""));
-    assert!(state.session_cache_get("sid-logout-capacity").is_none());
     assert!(
         state
             .repo

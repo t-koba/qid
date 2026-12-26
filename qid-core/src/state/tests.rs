@@ -187,25 +187,6 @@ fn decision_cache_put_rejects_unrepresentable_ttl_without_mutating_caches() {
     );
 }
 
-#[test]
-fn session_cache_delete_invalidates_shared_cache() {
-    let cache: Arc<dyn SharedCache> = Arc::new(MemoryCache::new());
-    let first = state_with_cache(Arc::clone(&cache));
-    let second = state_with_cache(cache);
-
-    first
-        .session_cache_put("sid-1".to_string(), br#"{"id":"sid-1"}"#.to_vec(), 60)
-        .unwrap();
-    assert_eq!(
-        second.session_cache_get("sid-1"),
-        Some(br#"{"id":"sid-1"}"#.to_vec())
-    );
-
-    first.session_cache_delete("sid-1");
-
-    assert_eq!(second.session_cache_get("sid-1"), None);
-}
-
 fn write_secret_file(dir: &tempfile::TempDir, name: &str, bytes: &[u8]) -> String {
     let path = dir.path().join(name);
     std::fs::write(&path, bytes).expect("write test secret");

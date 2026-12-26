@@ -24,7 +24,6 @@ metrics = { workspace = true }
 qid-iga = { workspace = true }
 qid-policy = { workspace = true }
 qid-risk = { workspace = true }
-qid-session = { workspace = true }
 qid-storage = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -33,6 +32,7 @@ tracing = { workspace = true }
 ulid = { workspace = true }
 
 [dev-dependencies]
+qid-session = { workspace = true }
 qid-core = { workspace = true, features = ["test-utils"] }
 tempfile = { workspace = true }
 tokio = { workspace = true }

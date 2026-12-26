@@ -14,7 +14,6 @@ use qid_core::{
 };
 use qid_crypto::JwtClaims;
 use qid_observability::audit::AuditEvent;
-use qid_session::browser::{decode_cached_session, session_cache_put};
 use qid_storage::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -106,7 +105,15 @@ async fn do_issue_assertion<R: Repository, D: DeviceRepository>(
     })?;
     let audience = assertion_audience(edge_config)?;
     let session = match (req.session.as_deref(), req.access_token.as_deref()) {
-        (Some(id), None) => assertion_session(state, id, now).await?,
+        (Some(id), None) => {
+            state
+                .repo
+                .get_session(id)
+                .await?
+                .ok_or_else(|| QidError::Unauthorized {
+                    message: "invalid session".into(),
+                })?
+        }
         (None, Some(token)) => {
             assertion_token_principal(state, realm_id, &audience, headers, path, token, now).await?
         }
@@ -186,41 +193,6 @@ async fn do_issue_assertion<R: Repository, D: DeviceRepository>(
         assertion,
         expires_at: exp,
     })
-}
-
-async fn assertion_session<R: Repository>(
-    state: &SharedState<R>,
-    session_id: &str,
-    now: u64,
-) -> QidResult<Session> {
-    // Session hot cache check
-    let session =
-        if let Some(cached) = state.session_cache_get(session_id) {
-            decode_cached_session(&cached, now)
-                .map_err(|_| QidError::Unauthorized {
-                    message: "invalid session".to_string(),
-                })?
-                .ok_or_else(|| QidError::Unauthorized {
-                    message: "invalid session".to_string(),
-                })?
-        } else {
-            let session = state.repo.get_session(session_id).await?.ok_or_else(|| {
-                QidError::Unauthorized {
-                    message: "invalid session".to_string(),
-                }
-            })?;
-            // Cache active sessions
-            if let Ok(Some(cache_put)) = session_cache_put(&session, now) {
-                // Best-effort: a session cache write failure only forces a reload.
-                let _ = state.session_cache_put(
-                    session_id.to_string(),
-                    cache_put.value,
-                    cache_put.ttl_seconds,
-                );
-            }
-            session
-        };
-    Ok(session)
 }
 
 async fn assertion_token_principal<R: Repository>(

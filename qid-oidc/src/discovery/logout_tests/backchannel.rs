@@ -48,9 +48,6 @@ async fn backchannel_sub_route_scopes_writes_to_validated_issuer_realm() {
         })
         .await
         .unwrap();
-        state
-            .session_cache_put(id.into(), id.as_bytes().to_vec(), 60)
-            .unwrap();
     }
     let mut unchanged = Vec::new();
     for id in ["already-revoked", "other-user", "foreign"] {
@@ -108,7 +105,6 @@ async fn backchannel_sub_route_scopes_writes_to_validated_issuer_realm() {
         assert!(take_revokes().is_empty());
         for id in ["local-a", "local-b"] {
             assert!(!repo.get_session(id).await.unwrap().unwrap().revoked);
-            assert_eq!(state.session_cache_get(id), Some(id.as_bytes().to_vec()));
         }
     }
     claims.extra.insert(
@@ -155,14 +151,12 @@ async fn backchannel_sub_route_scopes_writes_to_validated_issuer_realm() {
         );
         for id in ["local-a", "local-b"] {
             assert!(repo.get_session(id).await.unwrap().unwrap().revoked);
-            assert!(state.session_cache_get(id).is_none());
         }
         for (id, before) in &unchanged {
             assert_eq!(
                 &serde_json::to_value(repo.get_session(id).await.unwrap()).unwrap(),
                 before
             );
-            assert_eq!(state.session_cache_get(id), Some(id.as_bytes().to_vec()));
         }
     }
 }
@@ -298,11 +292,9 @@ async fn backchannel_session_failures_do_not_acknowledge_and_allow_retry() {
         (Some("local-a"), None, Fault::Revoke("local-a")),
         (None, Some("user"), Fault::List),
         (None, Some("user"), Fault::Revoke("local-b")),
-        // The sid fallback lookup is also authoritative when revocation is a no-op.
-        (Some("already-revoked"), None, Fault::Get),
     ] {
         let (_file, state) = logout_state().await;
-        let sessions = faulty_sessions(&state).await;
+        let sessions = faulty_sessions().await;
         let mut claims = logout_claims(&state);
         claims.sub = sub.map(str::to_owned);
         if let Some(sid) = sid {
@@ -321,10 +313,7 @@ async fn backchannel_session_failures_do_not_acknowledge_and_allow_retry() {
         assert_session_failure(response).await;
         let partial = fault == Fault::Revoke("local-b");
         assert_eq!(sessions.revoked("local-a"), partial);
-        assert_eq!(state.session_cache_get("local-a").is_none(), partial);
         assert!(!sessions.revoked("local-b"));
-        assert!(state.session_cache_get("local-b").is_some());
-        assert!(state.session_cache_get("already-revoked").is_some());
 
         *sessions.fault.lock().unwrap() = None;
         for _ in 0..2 {
@@ -351,11 +340,9 @@ async fn backchannel_session_failures_do_not_acknowledge_and_allow_retry() {
             vec![sid.unwrap()]
         } {
             assert!(sessions.revoked(id));
-            assert!(state.session_cache_get(id).is_none());
         }
         for id in ["foreign", "other-user"] {
             assert!(!sessions.revoked(id));
-            assert!(state.session_cache_get(id).is_some());
         }
         take_revokes();
     }

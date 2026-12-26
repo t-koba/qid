@@ -82,7 +82,7 @@ async fn logout_state() -> (TestFile, Arc<SharedState<qid_storage::FileRepositor
     (file, state)
 }
 
-async fn faulty_sessions(state: &SharedState<qid_storage::FileRepository>) -> FaultySessions {
+async fn faulty_sessions() -> FaultySessions {
     let repo = FaultySessions::default();
     let now = util::now_seconds();
     for (id, realm, user, revoked) in [
@@ -107,9 +107,6 @@ async fn faulty_sessions(state: &SharedState<qid_storage::FileRepository>) -> Fa
         })
         .await
         .unwrap();
-        state
-            .session_cache_put(id.into(), id.as_bytes().to_vec(), 60)
-            .unwrap();
     }
     repo
 }

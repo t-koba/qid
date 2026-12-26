@@ -65,7 +65,7 @@ pub(super) async fn authorize_with_browser_session<R: Repository>(
         return Ok(None);
     };
     let now = qid_core::util::now_seconds();
-    if session.realm_id != client.realm_id || !session_is_active(&session, now) {
+    if session.realm_id != client.realm_id || !session.is_active(now) {
         return Ok(None);
     }
     // max_age: re-authenticate if session exceeds the requested max age

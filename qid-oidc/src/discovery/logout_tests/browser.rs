@@ -5,7 +5,7 @@ use axum::http::StatusCode;
 #[tokio::test]
 async fn duplicate_browser_session_cookies_terminate_no_session() {
     let (_file, state) = logout_state().await;
-    let sessions = faulty_sessions(&state).await;
+    let sessions = faulty_sessions().await;
     let cookie_name = &state
         .realm("logout-issuer")
         .unwrap()
@@ -16,14 +16,13 @@ async fn duplicate_browser_session_cookies_terminate_no_session() {
     assert_eq!(response.status(), StatusCode::OK);
     for sid in ["local-a", "local-b"] {
         assert!(!sessions.revoked(sid));
-        assert!(state.session_cache_get(sid).is_some());
     }
 }
 
 #[tokio::test]
 async fn browser_session_cookie_split_across_headers_terminates_no_session() {
     let (_file, state) = logout_state().await;
-    let sessions = faulty_sessions(&state).await;
+    let sessions = faulty_sessions().await;
     let cookie_name = &state
         .realm("logout-issuer")
         .unwrap()
@@ -42,14 +41,13 @@ async fn browser_session_cookie_split_across_headers_terminates_no_session() {
     assert_eq!(response.status(), StatusCode::OK);
     for sid in ["local-a", "local-b"] {
         assert!(!sessions.revoked(sid));
-        assert!(state.session_cache_get(sid).is_some());
     }
 }
 
 #[tokio::test]
 async fn browser_session_cookie_in_second_header_terminates_session() {
     let (_file, state) = logout_state().await;
-    let sessions = faulty_sessions(&state).await;
+    let sessions = faulty_sessions().await;
     let cookie_name = &state
         .realm("logout-issuer")
         .unwrap()
@@ -64,6 +62,5 @@ async fn browser_session_cookie_in_second_header_terminates_session() {
     let response = browser_logout_with_headers(&state, &sessions, headers).await;
     assert_eq!(response.status(), StatusCode::OK);
     assert!(sessions.revoked("local-b"));
-    assert!(state.session_cache_get("local-b").is_none());
     assert!(!sessions.revoked("local-a"));
 }

@@ -120,16 +120,6 @@ async fn spawn_capture_server() -> (String, CapturedCalls, tokio::task::JoinHand
     (origin, calls, server)
 }
 
-fn cache_session(state: &Arc<SharedState<SqlRepository>>, session: &Session) -> Vec<u8> {
-    let cache = qid_session::browser::session_cache_put(session, util::now_seconds())
-        .unwrap()
-        .unwrap();
-    state
-        .session_cache_put(session.id.clone(), cache.value.clone(), cache.ttl_seconds)
-        .unwrap();
-    cache.value
-}
-
 async fn assert_session_unchanged(state: &Arc<SharedState<SqlRepository>>, expected: &Session) {
     assert_eq!(
         serde_json::to_value(state.repo.get_session(&expected.id).await.unwrap().unwrap()).unwrap(),

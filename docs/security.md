@@ -190,8 +190,8 @@ Multi-instance deployments must configure `ops.cache.kind: redis` or `valkey` wi
 Failure behavior is intentionally split by security impact:
 
 - DPoP JTI and JWT assertion replay recording fails closed when the shared cache cannot perform atomic insert-if-absent.
-- PEP decision cache and browser session cache failures are treated as cache misses so authorization and session checks fall back to storage or policy evaluation.
-- Session revocation deletes the shared cache entry on qid-managed revoke paths and the process-local L1 cache is intentionally short-lived.
+- PEP decision cache failures are treated as misses and fall back to policy evaluation.
+- Proxy assertion issuance and captive portal binding read browser sessions from the repository on every request. They do not accept cached credentials after revocation.
 
 ## HTTP Layers
 

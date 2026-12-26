@@ -3,69 +3,28 @@
 use qid_core::config::BrowserSessionConfig;
 use qid_core::error::QidResult;
 use qid_core::models::Session;
-use qid_core::state::SharedState;
-use qid_ops::{CacheKey, CachePut};
 use qid_storage::prelude::*;
 use rand::RngCore;
-use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-
-/// A browser session record.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BrowserSession {
-    pub id: String,
-    pub user_id: String,
-    pub realm_id: String,
-}
-
-/// Manages browser sessions.
-/// Invalidates cached browser sessions after authoritative revocation.
-pub trait SessionCacheInvalidator: Send + Sync + 'static {
-    fn invalidate(&self, session_id: &str);
-}
-
-impl<R: Repository> SessionCacheInvalidator for SharedState<R> {
-    fn invalidate(&self, session_id: &str) {
-        self.session_cache_delete(session_id);
-    }
-}
 
 pub struct SessionManager<R: SessionRepository + ?Sized> {
     repo: Arc<R>,
-    cache: Option<Arc<dyn SessionCacheInvalidator>>,
     idle_timeout_minutes: u64,
     absolute_timeout_hours: u64,
 }
 
 impl<R: SessionRepository + ?Sized> SessionManager<R> {
-    pub(crate) fn from_browser_session_config(
-        repo: Arc<R>,
-        config: &BrowserSessionConfig,
-        cache: Arc<dyn SessionCacheInvalidator>,
-    ) -> Self {
-        Self::with_cache(
+    pub(crate) fn from_browser_session_config(repo: Arc<R>, config: &BrowserSessionConfig) -> Self {
+        Self::new(
             repo,
             config.idle_timeout_minutes,
             config.absolute_timeout_hours,
-            cache,
         )
-    }
-
-    pub(crate) fn with_cache(
-        repo: Arc<R>,
-        idle_timeout_minutes: u64,
-        absolute_timeout_hours: u64,
-        cache: Arc<dyn SessionCacheInvalidator>,
-    ) -> Self {
-        let mut manager = Self::new(repo, idle_timeout_minutes, absolute_timeout_hours);
-        manager.cache = Some(cache);
-        manager
     }
 
     pub fn new(repo: Arc<R>, idle_timeout_minutes: u64, absolute_timeout_hours: u64) -> Self {
         Self {
             repo,
-            cache: None,
             idle_timeout_minutes,
             absolute_timeout_hours,
         }
@@ -110,9 +69,6 @@ impl<R: SessionRepository + ?Sized> SessionManager<R> {
     ) -> QidResult<Session> {
         if let Some(old_id) = old_session_id {
             self.repo.revoke_session(old_id, Some(realm_id)).await?;
-            if let Some(cache) = &self.cache {
-                cache.invalidate(old_id);
-            }
         }
         self.create(realm_id, user_id, acr, amr).await
     }
@@ -120,7 +76,7 @@ impl<R: SessionRepository + ?Sized> SessionManager<R> {
     pub async fn get(&self, id: &str) -> QidResult<Option<Session>> {
         let session = self.repo.get_session(id).await?;
         if let Some(ref s) = session
-            && !session_is_active(s, qid_core::util::now_seconds())
+            && !s.is_active(qid_core::util::now_seconds())
         {
             return Ok(None);
         }
@@ -147,51 +103,6 @@ fn generate_session_id() -> String {
     rand::rngs::OsRng.fill_bytes(&mut bytes);
     format!("sid_{}", qid_core::util::hex_encode_lower(&bytes))
 }
-
-pub fn session_is_active(session: &Session, now_epoch: u64) -> bool {
-    session.is_active(now_epoch)
-}
-
-pub fn session_cache_key(session_id: &str) -> QidResult<CacheKey> {
-    CacheKey::new("session", session_id.as_bytes())
-}
-
-pub fn session_cache_put(session: &Session, now_epoch: u64) -> QidResult<Option<CachePut>> {
-    if !session_is_active(session, now_epoch) {
-        return Ok(None);
-    }
-    let ttl_seconds = session
-        .idle_expires_at
-        .min(session.absolute_expires_at)
-        .saturating_sub(now_epoch);
-    if ttl_seconds == 0 {
-        return Ok(None);
-    }
-    let value = serde_json::to_vec(session).map_err(|err| qid_core::error::QidError::Internal {
-        message: format!("failed to encode session cache value: {err}"),
-    })?;
-    Ok(Some(CachePut {
-        key: session_cache_key(&session.id)?,
-        value,
-        ttl_seconds,
-    }))
-}
-
-pub fn decode_cached_session(value: &[u8], now_epoch: u64) -> QidResult<Option<Session>> {
-    let session: Session =
-        serde_json::from_slice(value).map_err(|err| qid_core::error::QidError::Internal {
-            message: format!("failed to decode session cache value: {err}"),
-        })?;
-    if session_is_active(&session, now_epoch) {
-        Ok(Some(session))
-    } else {
-        Ok(None)
-    }
-}
-
-#[cfg(test)]
-#[path = "browser/cache_tests.rs"]
-mod cache_tests;
 
 #[cfg(test)]
 #[path = "browser/tests.rs"]

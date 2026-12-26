@@ -178,7 +178,6 @@ pub(crate) async fn revoke_session_handler<R: Repository>(
     let repo = crate::tests::session_scope::ObservedSessions(repo);
     match repo.revoke_session(&session_id, Some(&realm)).await {
         Ok(_) => {
-            state.session_cache_delete(&session_id);
             if let Err(e) = record_admin_audit_or_warn(
                 &state,
                 &headers,

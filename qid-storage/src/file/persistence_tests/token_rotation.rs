@@ -1,6 +1,33 @@
 use super::super::*;
 use super::support::*;
 
+async fn rotate(repo: &FileRepository, id: &str, old: &str, new: &str) -> QidResult<()> {
+    let token = AccessToken {
+        jti: id.into(),
+        family_id: Some(id.into()),
+        user_id: "user".into(),
+        client_id: "client".into(),
+        client_registration_id: Some("client".into()),
+        realm_id: "test".into(),
+        scopes: vec![],
+        audience: vec![],
+        resource: vec![],
+        authorization_details: None,
+        cnf: None,
+        auth_time: None,
+        acr: None,
+        amr: vec![],
+        nonce: None,
+        sender_constraint: None,
+        pairwise_subject: None,
+        token_format: qid_core::models::TokenFormat::Jwt,
+        expires_at: 200,
+        revoked: false,
+        issued_at: 100,
+    };
+    repo.rotate_refresh_token(&token, old, new).await
+}
+
 #[tokio::test]
 async fn failed_rotation_cannot_leak_into_another_save() {
     let (file, repo) = TestFile::new().await;
@@ -11,8 +38,7 @@ async fn failed_rotation_cannot_leak_into_another_save() {
         .await
         .unwrap();
     let (reached, resume) = pause_next_write(&repo, true);
-    let mut rotation =
-        Box::pin(repo.update_token_family_refresh_hash("rotating", "test", "old", "tentative"));
+    let mut rotation = Box::pin(rotate(&repo, "rotating", "old", "tentative"));
     assert_pending(rotation.as_mut()).await;
     complete(reached).await.unwrap();
     drop(rotation);
@@ -38,6 +64,13 @@ async fn failed_rotation_cannot_leak_into_another_save() {
     drop(repo);
     let reopened = file.reopen().await;
     assert_family(&reopened, "rotating", "old").await;
+    assert!(
+        reopened
+            .get_access_token("rotating")
+            .await
+            .unwrap()
+            .is_none()
+    );
     for id in ["rotating", "unrelated"] {
         assert!(
             reopened
@@ -68,11 +101,7 @@ async fn selector_expiry_survives_reopen_rotation_and_cleanup_failure() {
     let tmp = file.0.with_added_extension("stage");
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::write(&tmp, b"block").unwrap();
-    assert!(
-        repo.update_token_family_refresh_hash("selected", "test", "old", "next")
-            .await
-            .is_err()
-    );
+    assert!(rotate(&repo, "selected", "old", "next").await.is_err());
     assert!(
         repo.cleanup_expired_verified_claims_selectors(200, 1)
             .await
@@ -133,7 +162,7 @@ async fn same_id_creation_refuses_after_rotation_rollback() {
     replacement.user_id = "replacement-user".to_string();
     {
         let (reached, resume) = fail_next_flush(&repo);
-        let rotation = repo.update_token_family_refresh_hash("same", "test", "old", "tentative");
+        let rotation = rotate(&repo, "same", "old", "tentative");
         tokio::pin!(rotation);
         assert_pending(rotation.as_mut()).await;
         reached.await.unwrap();
@@ -151,9 +180,7 @@ async fn same_id_creation_refuses_after_rotation_rollback() {
     }
     assert_family(&repo, "same", "old").await;
     // The refused creation leaves the incumbent usable for a real rotation.
-    repo.update_token_family_refresh_hash("same", "test", "old", "next")
-        .await
-        .unwrap();
+    rotate(&repo, "same", "old", "next").await.unwrap();
     drop(repo);
     let reopened = file.reopen().await;
     assert_family(&reopened, "same", "next").await;
@@ -184,14 +211,9 @@ async fn interval_rotation_marks_dirty_and_survives_flush_failure() {
         complete(repo.create_token_family(&family("interval-second", "replacement")))
             .await
             .unwrap();
-        complete(repo.update_token_family_refresh_hash(
-            "interval-second",
-            "test",
-            "replacement",
-            "new",
-        ))
-        .await
-        .unwrap();
+        complete(rotate(&repo, "interval-second", "replacement", "new"))
+            .await
+            .unwrap();
     }
     assert!(repo.dirty.load(Ordering::Acquire));
     assert_family(&repo, "interval-second", "new").await;

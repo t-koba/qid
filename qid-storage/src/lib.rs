@@ -262,7 +262,7 @@ delegate!(TokenRepository {
     mark_authorization_code_used(&self, code: &qid_core::models::AuthorizationCode, now: u64) -> QidResult<()>;
     create_token_family(&self, family: &qid_core::models::TokenFamily) -> QidResult<()>;
     get_token_family(&self, id: &str) -> QidResult<Option<qid_core::models::TokenFamily>>;
-    update_token_family_refresh_hash(&self, id: &str, realm_id: &str, expected_refresh_hash: &str, refresh_hash: &str) -> QidResult<()>;
+    rotate_refresh_token(&self, token: &qid_core::models::AccessToken, expected_refresh_hash: &str, refresh_hash: &str) -> QidResult<()>;
     revoke_token_family(&self, id: &str, realm_id: &str) -> QidResult<()>;
     list_token_families(&self, realm_id: &str, user_id: Option<&str>, client_id: Option<&str>) -> QidResult<Vec<qid_core::models::TokenFamily>>;
     list_token_families_for_session(&self, realm_id: &str, session_id: &str) -> QidResult<Vec<qid_core::models::TokenFamily>>;

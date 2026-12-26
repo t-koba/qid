@@ -43,6 +43,53 @@ async fn owned_code(db: &SqlRepository, code: &AuthorizationCode) -> QidResult<A
 }
 
 impl SqlRepository {
+    async fn insert_access_token<'e>(
+        &self,
+        db: impl sqlx::Executor<'e, Database = sqlx::Any>,
+        token: &AccessToken,
+    ) -> QidResult<()> {
+        // The insert and the registration check form one statement, so a
+        // client deleted between authentication and access-token creation
+        // leaves no token behind under a recycled public client id.
+        let result = sqlx::query(
+            fenced_insert!(self, "INSERT INTO access_tokens (jti, family_id, user_id, client_id, client_registration_id, realm_id, scopes, audience, resource, authorization_details, cnf, auth_time, acr, amr, nonce, sender_constraint, pairwise_subject, token_format, expires_at, revoked, issued_at) SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21", "$5", "$6", "$4", ")"),
+        )
+        .bind(&token.jti)
+        .bind(&token.family_id)
+        .bind(&token.user_id)
+        .bind(&token.client_id)
+        .bind(&token.client_registration_id)
+        .bind(&token.realm_id)
+        .bind(serde_json::to_string(&token.scopes).unwrap_or_default())
+        .bind(serde_json::to_string(&token.audience).unwrap_or_default())
+        .bind(serde_json::to_string(&token.resource).unwrap_or_default())
+        .bind(token.authorization_details.as_ref().map(|value| value.to_string()))
+        .bind(token.cnf.as_ref().map(|value| value.to_string()))
+        .bind(token.auth_time.map(|value| value as i64))
+        .bind(&token.acr)
+        .bind(serde_json::to_string(&token.amr).unwrap_or_default())
+        .bind(&token.nonce)
+        .bind(token.sender_constraint.as_ref().map(|value| value.to_string()))
+        .bind(&token.pairwise_subject)
+        .bind(token_format_to_str(token.token_format))
+        .bind(token.expires_at as i64)
+        .bind(token.revoked as i64)
+        .bind(token.issued_at as i64)
+        .execute(db)
+        .await
+        .map_err(storage_to_qid_error)?;
+        // A duplicate key fails in the statement above; zero inserted rows
+        // mean the named registration was already gone.
+        if result.rows_affected() == 0 {
+            return Err(crate::ownership::client_registration_conflict(
+                token.client_registration_id.as_deref(),
+                &token.client_id,
+                &token.realm_id,
+            ));
+        }
+        Ok(())
+    }
+
     async fn insert_authorization_code(
         &self,
         code: &AuthorizationCode,
@@ -380,37 +427,48 @@ impl TokenRepository for SqlRepository {
         row.map(TryInto::try_into).transpose()
     }
 
-    async fn update_token_family_refresh_hash(
+    async fn rotate_refresh_token(
         &self,
-        id: &str,
-        realm_id: &str,
+        token: &AccessToken,
         expected_refresh_hash: &str,
         refresh_hash: &str,
     ) -> QidResult<()> {
-        let result = sqlx::query(
-            "UPDATE token_families SET current_refresh_hash = $1 WHERE id = $2 AND realm_id = $4 AND current_refresh_hash = $3 AND revoked = 0 AND $1 <> $3",
-        )
-        .bind(refresh_hash)
+        let id = crate::domain::rotation_family_id(token)?;
+        let mut tx = self
+            .begin_write("BEGIN ISOLATION LEVEL READ COMMITTED")
+            .await?;
+        // Match client deletion's lock order. The fenced insert below still
+        // checks the registration, after family ownership and reuse checks.
+        if self.database_kind == SqlDatabaseKind::Postgres {
+            sqlx::query("SELECT id FROM clients WHERE id = $1 FOR KEY SHARE")
+                .bind(&token.client_registration_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(storage_to_qid_error)?;
+        }
+        let row: Option<TokenFamilyRow> = sqlx::query_as(match self.database_kind {
+            SqlDatabaseKind::Postgres => "SELECT * FROM token_families WHERE id = $1 FOR UPDATE",
+            SqlDatabaseKind::Sqlite => "SELECT * FROM token_families WHERE id = $1",
+        })
         .bind(id)
-        .bind(expected_refresh_hash)
-        .bind(realm_id)
-        .execute(&self.pool)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(storage_to_qid_error)?;
-        if result.rows_affected() == 1 {
-            return Ok(());
-        }
-        let family = self
-            .get_token_family(id)
-            .await?
-            .filter(|family| family.realm_id == realm_id)
-            .ok_or_else(|| QidError::NotFound {
-                resource: crate::domain::resource::token_family(id),
-            })?;
-        validate_token_family_rotation(&family, expected_refresh_hash, refresh_hash)?;
-        // Predicate missed but validation passed (unreachable under the
-        // conditional update); fail closed.
-        Err(crate::domain::refresh_token_consumed(id))
+        let mut family = row.map(TryInto::try_into).transpose()?;
+        validate_token_family_rotation(
+            family.as_mut(),
+            token,
+            expected_refresh_hash,
+            refresh_hash,
+        )?;
+        self.insert_access_token(&mut *tx, token).await?;
+        sqlx::query("UPDATE token_families SET current_refresh_hash = $1 WHERE id = $2")
+            .bind(refresh_hash)
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(storage_to_qid_error)?;
+        tx.commit().await.map_err(storage_to_qid_error)
     }
 
     async fn revoke_token_family(&self, id: &str, realm_id: &str) -> QidResult<()> {
@@ -476,46 +534,7 @@ impl TokenRepository for SqlRepository {
 
     async fn create_access_token(&self, token: &AccessToken) -> QidResult<()> {
         crate::domain::validate_access_token_times(token)?;
-        // The insert and the registration check form one statement, so a
-        // client deleted between authentication and access-token creation
-        // leaves no token behind under a recycled public client id.
-        let result = sqlx::query(
-            fenced_insert!(self, "INSERT INTO access_tokens (jti, family_id, user_id, client_id, client_registration_id, realm_id, scopes, audience, resource, authorization_details, cnf, auth_time, acr, amr, nonce, sender_constraint, pairwise_subject, token_format, expires_at, revoked, issued_at) SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21", "$5", "$6", "$4", ")"),
-        )
-        .bind(&token.jti)
-        .bind(&token.family_id)
-        .bind(&token.user_id)
-        .bind(&token.client_id)
-        .bind(&token.client_registration_id)
-        .bind(&token.realm_id)
-        .bind(serde_json::to_string(&token.scopes).unwrap_or_default())
-        .bind(serde_json::to_string(&token.audience).unwrap_or_default())
-        .bind(serde_json::to_string(&token.resource).unwrap_or_default())
-        .bind(token.authorization_details.as_ref().map(|value| value.to_string()))
-        .bind(token.cnf.as_ref().map(|value| value.to_string()))
-        .bind(token.auth_time.map(|value| value as i64))
-        .bind(&token.acr)
-        .bind(serde_json::to_string(&token.amr).unwrap_or_default())
-        .bind(&token.nonce)
-        .bind(token.sender_constraint.as_ref().map(|value| value.to_string()))
-        .bind(&token.pairwise_subject)
-        .bind(token_format_to_str(token.token_format))
-        .bind(token.expires_at as i64)
-        .bind(token.revoked as i64)
-        .bind(token.issued_at as i64)
-        .execute(&self.pool)
-        .await
-        .map_err(storage_to_qid_error)?;
-        // A duplicate key fails in the statement above; zero inserted rows
-        // mean the named registration was already gone.
-        if result.rows_affected() == 0 {
-            return Err(crate::ownership::client_registration_conflict(
-                token.client_registration_id.as_deref(),
-                &token.client_id,
-                &token.realm_id,
-            ));
-        }
-        Ok(())
+        self.insert_access_token(&self.pool, token).await
     }
 
     async fn get_access_token(&self, jti: &str) -> QidResult<Option<AccessToken>> {

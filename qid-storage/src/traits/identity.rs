@@ -187,11 +187,11 @@ pub trait TokenRepository: Send + Sync + 'static {
     ) -> QidResult<()>;
     async fn create_token_family(&self, family: &TokenFamily) -> QidResult<()>;
     async fn get_token_family(&self, id: &str) -> QidResult<Option<TokenFamily>>;
-    /// Rotate only the hash of an owned family, preserving its initial deadline; missing/foreign IDs are NotFound, never reuse conflicts.
-    async fn update_token_family_refresh_hash(
+    /// Atomically insert the access token and rotate its family's refresh hash.
+    /// Missing or foreign families are NotFound, never reuse conflicts.
+    async fn rotate_refresh_token(
         &self,
-        id: &str,
-        realm_id: &str,
+        token: &AccessToken,
         expected_refresh_hash: &str,
         refresh_hash: &str,
     ) -> QidResult<()>;

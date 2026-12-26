@@ -106,19 +106,34 @@ async fn assert_scope(repo: &impl Repository) {
     ));
     assert_row(repo, &expected).await;
     assert_rotation_misses(repo, &expected).await;
+    let mut access = token::access_token();
+    access.family_id = Some(expected.id.clone());
+    access.client_registration_id = expected.client_registration_id.clone();
+    let mut foreign = access.clone();
+    foreign.user_id = "other".into();
+    assert!(matches!(
+        repo.rotate_refresh_token(&foreign, "hash", "next").await,
+        Err(QidError::NotFound { .. })
+    ));
     // Same-owner reuse and CAS misses remain conflicts, not missing families.
     for (old, new) in [("hash", "hash"), ("stale", "new")] {
         assert!(matches!(
-            repo.update_token_family_refresh_hash(&expected.id, "b", old, new)
-                .await,
+            repo.rotate_refresh_token(&access, old, new).await,
             Err(QidError::Conflict { .. })
         ));
         assert_row(repo, &expected).await;
     }
-    repo.update_token_family_refresh_hash(&expected.id, "b", "hash", "rotated")
+    repo.rotate_refresh_token(&access, "hash", "rotated")
         .await
         .unwrap();
     expected.current_refresh_hash = "rotated".into();
+    assert!(repo.get_access_token(&access.jti).await.unwrap().is_some());
+    // Duplicate access JTI must not consume the new refresh token.
+    assert!(matches!(
+        repo.rotate_refresh_token(&access, "rotated", "lost").await,
+        Err(QidError::Storage { .. })
+    ));
+    assert_row(repo, &expected).await;
     assert_eq!(
         repo.cleanup_expired_verified_claims_selectors(199, 1)
             .await
@@ -153,8 +168,7 @@ async fn assert_scope(repo: &impl Repository) {
     assert_row(repo, &expired).await;
     assert_rotation_misses(repo, &expected).await;
     assert!(matches!(
-        repo.update_token_family_refresh_hash(&expected.id, "b", "rotated", "next")
-            .await,
+        repo.rotate_refresh_token(&access, "rotated", "next").await,
         Err(QidError::Conflict { .. })
     ));
     assert_row(repo, &expected).await;
@@ -165,9 +179,7 @@ async fn assert_scope(repo: &impl Repository) {
     assert_row(repo, &expected).await;
     assert_concurrent_rotation(repo, &expected).await;
 
-    let mut access = token::access_token();
-    access.family_id = Some(expected.id.clone());
-    access.client_registration_id = expected.client_registration_id.clone();
+    access.jti = "long-lived".into();
     access.expires_at = 2000;
     repo.create_access_token(&access).await.unwrap();
     assert_eq!(repo.cleanup_expired_sessions(1000, 1).await.unwrap(), 0);
@@ -195,18 +207,18 @@ async fn assert_concurrent_rotation(repo: &impl Repository, template: &TokenFami
     racing.revoked = false;
     repo.create_token_family(&racing).await.unwrap();
 
+    let mut first_token = token::access_token();
+    first_token.client_registration_id = racing.client_registration_id.clone();
+    first_token.family_id = Some(racing.id.clone());
+    first_token.jti = "successor-a".into();
+    let mut second_token = first_token.clone();
+    second_token.jti = "successor-b".into();
     let (first, second) = tokio::join!(
-        repo.update_token_family_refresh_hash(
-            &racing.id,
-            &racing.realm_id,
+        repo.rotate_refresh_token(&first_token, &racing.current_refresh_hash, &first_token.jti),
+        repo.rotate_refresh_token(
+            &second_token,
             &racing.current_refresh_hash,
-            "successor-a"
-        ),
-        repo.update_token_family_refresh_hash(
-            &racing.id,
-            &racing.realm_id,
-            &racing.current_refresh_hash,
-            "successor-b"
+            &second_token.jti
         )
     );
     let winner = match (first, second) {
@@ -216,16 +228,12 @@ async fn assert_concurrent_rotation(repo: &impl Repository, template: &TokenFami
             panic!("expected exactly one refresh rotation to win: {first:?}, {second:?}")
         }
     };
-    assert!(matches!(
-        repo.update_token_family_refresh_hash(
-            &racing.id,
-            &racing.realm_id,
-            &racing.current_refresh_hash,
-            "stale"
-        )
-        .await,
-        Err(QidError::Conflict { .. })
-    ));
+    for jti in ["successor-a", "successor-b"] {
+        assert_eq!(
+            repo.get_access_token(jti).await.unwrap().is_some(),
+            winner == jti
+        );
+    }
     racing.current_refresh_hash = winner.into();
     assert_row(repo, &racing).await;
 }
@@ -270,6 +278,10 @@ async fn token_family_revocation_and_rotation_are_realm_bound_file_and_sql() {
 // Classify ownership before reuse, even for equal hashes, stale hashes or revoked rows.
 async fn assert_rotation_misses(repo: &impl Repository, expected: &TokenFamily) {
     for (id, realm) in [(&*expected.id, "a"), ("missing", "a"), ("missing", "b")] {
+        let mut access = token::access_token();
+        access.family_id = Some(id.into());
+        access.realm_id = realm.into();
+        access.client_registration_id = expected.client_registration_id.clone();
         for (old, new) in [
             (&*expected.current_refresh_hash, "next"),
             (
@@ -279,9 +291,7 @@ async fn assert_rotation_misses(repo: &impl Repository, expected: &TokenFamily) 
             ("stale", "next"),
             ("stale", "stale"),
         ] {
-            let result = repo
-                .update_token_family_refresh_hash(id, realm, old, new)
-                .await;
+            let result = repo.rotate_refresh_token(&access, old, new).await;
             assert!(
                 matches!(result, Err(QidError::NotFound { .. })),
                 "{result:?}"

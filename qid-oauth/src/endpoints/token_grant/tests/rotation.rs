@@ -20,13 +20,14 @@ struct RotationProbe {
 
 pub(crate) struct ObservedRotation<'a, R>(pub &'a R);
 impl<R: TokenRepository> ObservedRotation<'_, R> {
-    pub async fn update_token_family_refresh_hash(
+    pub async fn rotate_refresh_token(
         &self,
-        id: &str,
-        realm_id: &str,
+        token: &qid_core::models::AccessToken,
         expected_hash: &str,
         new_hash: &str,
     ) -> QidResult<()> {
+        let id = token.family_id.as_deref().unwrap();
+        let realm_id = token.realm_id.as_str();
         let action = ROTATION_PROBE.with(|probe| {
             probe.borrow_mut().as_mut().map(|probe| {
                 probe.calls.push((id.into(), realm_id.into()));
@@ -41,7 +42,7 @@ impl<R: TokenRepository> ObservedRotation<'_, R> {
             });
         }
         self.0
-            .update_token_family_refresh_hash(id, realm_id, expected_hash, new_hash)
+            .rotate_refresh_token(token, expected_hash, new_hash)
             .await
     }
 }

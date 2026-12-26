@@ -72,15 +72,6 @@ pub async fn refresh_token_grant<R: Repository>(
         capped_refresh_expiries(now, refresh_deadline, ttl)?;
     let new_refresh_jti = generate_jti();
     let new_hash = qid_core::util::sha256_base64url(&new_refresh_jti);
-    rotate_refresh_hash(
-        state,
-        &family,
-        authenticated_client,
-        &expected_hash,
-        &new_hash,
-    )
-    .await?;
-
     let access_token = build_refresh_access_token(
         &family,
         cnf,
@@ -91,7 +82,6 @@ pub async fn refresh_token_grant<R: Repository>(
         access_expires_at,
         now,
     );
-    state.repo.create_access_token(&access_token).await?;
     let access = format_refresh_access_token(
         state,
         &realm.issuer,
@@ -109,6 +99,7 @@ pub async fn refresh_token_grant<R: Repository>(
         signed_refresh_exp,
     )?;
 
+    commit_refresh(state, &family, &access_token, &expected_hash, &new_hash).await?;
     let response_cnf = cnf.or(family.sender_constraint.as_ref());
     Ok(build_refresh_response(
         access,
@@ -323,26 +314,19 @@ fn capped_refresh_expiries(
     Ok((access_expires_at, signed_refresh_exp))
 }
 
-async fn rotate_refresh_hash<R: Repository>(
+async fn commit_refresh<R: Repository>(
     state: &SharedState<R>,
     family: &TokenFamily,
-    authenticated_client: &Client,
+    token: &AccessToken,
     expected_hash: &str,
     new_hash: &str,
 ) -> QidResult<()> {
-    // Atomically consume the presented refresh hash before issuing anything:
-    // only one overlapping redemption can win; the loser is handled as reuse
-    // below and leaves no usable access token behind.
+    // Sign first, but release neither credential until both writes commit.
     let repo = &*state.repo;
     #[cfg(test)]
     let repo = tests::ObservedRotation(repo);
     if let Err(rotate_err) = repo
-        .update_token_family_refresh_hash(
-            &family.id,
-            &authenticated_client.realm_id,
-            expected_hash,
-            new_hash,
-        )
+        .rotate_refresh_token(token, expected_hash, new_hash)
         .await
     {
         match rotate_err {

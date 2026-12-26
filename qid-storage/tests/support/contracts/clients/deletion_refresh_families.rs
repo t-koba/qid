@@ -80,6 +80,19 @@ where
         }
     }
 
+    async fn rotate(
+        repo: &impl TokenRepository,
+        family: &TokenFamily,
+        client: &Client,
+        old: &str,
+        next: &str,
+    ) -> Result<(), QidError> {
+        let mut token = access_token(next, client, &family.user_id);
+        token.family_id = Some(family.id.clone());
+        token.expires_at = family.refresh_expires_at;
+        repo.rotate_refresh_token(&token, old, next).await
+    }
+
     let old_family = family("client-delete-refresh-old-family", &old, "old");
     let neighbour_family = family(
         "client-delete-refresh-neighbour-family",
@@ -93,7 +106,7 @@ where
             .expect("create refresh family failed");
     }
     // The old family is live before the registration is deleted.
-    repo.update_token_family_refresh_hash(&old_family.id, realm.as_str(), "old", "old-rotated")
+    rotate(repo, &old_family, &old, "old", "old-rotated")
         .await
         .expect("rotate live family before delete failed");
 
@@ -141,13 +154,7 @@ where
         "the public client id must now name the replacement registration"
     );
 
-    let err = repo
-        .update_token_family_refresh_hash(
-            &old_family.id,
-            realm.as_str(),
-            "old-rotated",
-            "after-delete",
-        )
+    let err = rotate(repo, &old_family, &old, "old-rotated", "after-delete")
         .await
         .expect_err("a deleted client's refresh credential must stay invalid");
     assert!(
@@ -172,7 +179,7 @@ where
     repo.create_token_family(&fresh)
         .await
         .expect("create fresh family failed");
-    repo.update_token_family_refresh_hash(&fresh.id, realm.as_str(), "fresh", "fresh-rotated")
+    rotate(repo, &fresh, &replacement, "fresh", "fresh-rotated")
         .await
         .expect("fresh family of the recreated client must rotate");
     assert!(
@@ -187,19 +194,14 @@ where
 
     // An unrelated client in the same realm and the same public id in another
     // realm keep their grants.
-    for (family, realm_id, expected_hash) in [
-        (&neighbour_family, &realm, "neighbour-rotated"),
-        (&across_family, &other_realm, "across-rotated"),
+    for (family, client, expected_hash) in [
+        (&neighbour_family, &neighbour, "neighbour-rotated"),
+        (&across_family, &across, "across-rotated"),
     ] {
         let old_hash = family.current_refresh_hash.as_str();
-        repo.update_token_family_refresh_hash(
-            &family.id,
-            realm_id.as_str(),
-            old_hash,
-            expected_hash,
-        )
-        .await
-        .expect("unrelated family must keep rotating after client deletion");
+        rotate(repo, family, client, old_hash, expected_hash)
+            .await
+            .expect("unrelated family must keep rotating after client deletion");
         assert_eq!(
             repo.get_token_family(&family.id)
                 .await

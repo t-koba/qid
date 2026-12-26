@@ -259,15 +259,35 @@ pub(crate) fn validate_access_token_times(token: &AccessToken) -> QidResult<()> 
     Ok(())
 }
 
-/// Validate an atomic token family rotation:
-/// - Family must not be revoked
-/// - Presented expected hash must still match current (single consumption)
-/// - New hash must differ from current (reuse/replay detection)
-pub fn validate_token_family_rotation(
-    family: &TokenFamily,
+pub(crate) fn rotation_family_id(token: &AccessToken) -> QidResult<&str> {
+    token
+        .family_id
+        .as_deref()
+        .ok_or_else(|| QidError::BadRequest {
+            message: "refresh requires a token family".into(),
+        })
+}
+
+// Resolve ownership before classifying reuse: a mismatch must never revoke
+// a different grant. The caller holds the family lock through both writes.
+pub(crate) fn validate_token_family_rotation<'a>(
+    family: Option<&'a mut TokenFamily>,
+    token: &AccessToken,
     expected_refresh_hash: &str,
     new_refresh_hash: &str,
-) -> QidResult<()> {
+) -> QidResult<&'a mut TokenFamily> {
+    let id = rotation_family_id(token)?;
+    let family = family
+        .filter(|f| {
+            f.id == id
+                && f.realm_id == token.realm_id
+                && f.user_id == token.user_id
+                && f.client_id == token.client_id
+                && f.client_registration_id == token.client_registration_id
+        })
+        .ok_or_else(|| QidError::NotFound {
+            resource: resource::token_family(id),
+        })?;
     if family.revoked {
         return Err(QidError::Conflict {
             message: format!("token family {} is revoked", family.id),
@@ -281,7 +301,13 @@ pub fn validate_token_family_rotation(
             message: format!("token family {} refresh hash reuse detected", family.id),
         });
     }
-    Ok(())
+    validate_access_token_times(token)?;
+    if token.issued_at < family.issued_at || token.expires_at > family.refresh_expires_at {
+        return Err(QidError::BadRequest {
+            message: "access token outside family lifetime".into(),
+        });
+    }
+    Ok(family)
 }
 
 /// A serialized SCIM mutation may change a resource's attributes but not

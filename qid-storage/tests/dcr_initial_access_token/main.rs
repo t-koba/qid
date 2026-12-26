@@ -288,7 +288,7 @@ async fn registration_overlap(url: &str) {
         issuer.create_client(&client(id)).await.unwrap();
         let token = serde_json::from_value(serde_json::json!({
             "jti": id, "user_id": "user", "client_id": id, "client_registration_id": id,
-            "realm_id": "realm", "scopes": ["read"], "expires_at": now_seconds() + 600,
+            "realm_id": "realm", "scopes": ["read"], "audience": [], "resource": [], "expires_at": now_seconds() + 600,
             "revoked": false, "issued_at": now_seconds(),
         }))
         .unwrap();

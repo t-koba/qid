@@ -136,59 +136,19 @@ impl FileRepository {
         T: InsertIdentity + Send + 'static,
         M: InsertMap<T> + Send + 'static,
     {
-        let repo = self.clone();
         let record = record.clone();
-        tokio::spawn(async move {
-            let save_guard = match repo.flush_mode {
-                FileFlushMode::Immediate => Some(repo.save_lock.lock().await),
-                FileFlushMode::Interval(_) => None,
-            };
-            let mut store = repo.store.write().await;
-            check(&store)?;
+        self.commit_change(move |store| {
+            check(store)?;
             let id = record.id().to_owned();
-            insert_new_record(select(&mut store), &record)?;
-            repo.persist_after_insert(save_guard.as_ref(), &mut store, move |store| {
-                select(store).remove_record(&id);
-            })
-            .await
+            insert_new_record(select(store), &record)?;
+            Ok((
+                (),
+                Some(move |store: &mut Store, ()| {
+                    select(store).remove_record(&id);
+                }),
+            ))
         })
         .await
-        .map_err(|error| QidError::Internal {
-            message: format!("record insert task failed: {error}"),
-        })?
-    }
-
-    /// Persist an insert made under the save and store locks. On failure,
-    /// run `rollback` while still holding both locks and restore the prior
-    /// document when the failure happened after the rename.
-    pub(super) async fn persist_after_insert(
-        &self,
-        save_guard: Option<&tokio::sync::MutexGuard<'_, ()>>,
-        store: &mut Store,
-        rollback: impl FnOnce(&mut Store),
-    ) -> QidResult<()> {
-        if let Err(error) = self.persist_account_store(save_guard, store).await {
-            rollback(store);
-            if let Some(save_guard) = save_guard
-                && !self.read_only
-            {
-                let restore = async {
-                    let content = encode_store_document(store)?;
-                    self.write_store_content_locked(save_guard, &content).await
-                }
-                .await;
-                if let Err(restore_error) = restore {
-                    self.dirty.store(true, Ordering::Release);
-                    return Err(QidError::Internal {
-                        message: format!(
-                            "record persistence failed ({error}); restoring prior store failed ({restore_error})"
-                        ),
-                    });
-                }
-            }
-            return Err(error);
-        }
-        Ok(())
     }
 }
 

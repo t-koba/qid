@@ -237,7 +237,10 @@ impl ClientRepository for FileRepository {
     }
 
     async fn delete_client(&self, realm_id: &RealmId, id: &str) -> QidResult<()> {
-        self.map_write(|store| {
+        let (realm_id, id) = (realm_id.clone(), id.to_owned());
+        let immediate = self.flush_mode == FileFlushMode::Immediate;
+        self.commit_change(move |store| {
+            let id = id.as_str();
             // Grants name the public client id, not the record ID. Take the
             // binding from the registration being removed so a missing or
             // foreign delete cannot end another client's grants.
@@ -246,39 +249,50 @@ impl ClientRepository for FileRepository {
                 .get(id)
                 .filter(|client| client.realm_id.as_str() == realm_id.as_str())
                 .map(|client| client.client_id.clone());
-            if let Some(client_id) = client_id {
-                // Revocation is monotonic; records stay for audit history and
-                // other realms and clients keep their grants.
-                for family in store.token_families.values_mut() {
-                    if family.realm_id == realm_id.as_str() && family.client_id == client_id {
-                        family.revoked = true;
-                        store.selectors.clear_family(family);
-                    }
+            let Some(client_id) = client_id else {
+                return Ok(((), None));
+            };
+            // Cascading deletion changes multiple maps and selector indexes.
+            let before = immediate.then(|| store.clone());
+            // Revocation is monotonic; records stay for audit history and
+            // other realms and clients keep their grants.
+            for family in store.token_families.values_mut() {
+                if family.realm_id == realm_id.as_str() && family.client_id == client_id {
+                    family.revoked = true;
+                    store.selectors.clear_family(family);
                 }
-                for token in store.access_tokens.values_mut() {
-                    // CIMD tokens belong to the document, not this registration.
-                    token.revoked |= token.realm_id == realm_id.as_str()
-                        && token.client_id == client_id
-                        && token.client_registration_id.as_deref() == Some(id);
-                }
-                for code in store.authorization_codes.values_mut() {
-                    if code.realm_id == realm_id.as_str() && code.client_id == client_id {
-                        crate::domain::invalidate_authorization_code(code);
-                    }
-                }
-                for grant in store.device_authorization_grants.values_mut() {
-                    grant.consumed |=
-                        grant.realm_id == realm_id.as_str() && grant.client_id == client_id;
-                }
-                for grant in store.backchannel_authentication_grants.values_mut() {
-                    grant.consumed |=
-                        grant.realm_id == realm_id.as_str() && grant.client_id == client_id;
-                }
-                for par in store.par_requests.values_mut() {
-                    par.used |= par.realm_id == realm_id.as_str() && par.client_id == client_id;
-                }
-                store.clients.remove(id);
             }
+            for token in store.access_tokens.values_mut() {
+                // CIMD tokens belong to the document, not this registration.
+                token.revoked |= token.realm_id == realm_id.as_str()
+                    && token.client_id == client_id
+                    && token.client_registration_id.as_deref() == Some(id);
+            }
+            for code in store.authorization_codes.values_mut() {
+                if code.realm_id == realm_id.as_str() && code.client_id == client_id {
+                    crate::domain::invalidate_authorization_code(code);
+                }
+            }
+            for grant in store.device_authorization_grants.values_mut() {
+                grant.consumed |=
+                    grant.realm_id == realm_id.as_str() && grant.client_id == client_id;
+            }
+            for grant in store.backchannel_authentication_grants.values_mut() {
+                grant.consumed |=
+                    grant.realm_id == realm_id.as_str() && grant.client_id == client_id;
+            }
+            for par in store.par_requests.values_mut() {
+                par.used |= par.realm_id == realm_id.as_str() && par.client_id == client_id;
+            }
+            store.clients.remove(id);
+            Ok((
+                (),
+                Some(move |store: &mut Store, ()| {
+                    if let Some(before) = before {
+                        *store = before;
+                    }
+                }),
+            ))
         })
         .await
     }

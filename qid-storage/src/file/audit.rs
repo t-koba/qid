@@ -74,8 +74,20 @@ impl AuditRepository for FileRepository {
 
     async fn set_audit_retention_config(&self, config: &AuditRetentionConfig) -> QidResult<()> {
         let key = audit_retention_stream_id(config.realm_id.as_deref());
-        self.map_write(|store| drop(store.audit_retention_configs.insert(key, config.clone())))
-            .await
+        let config = config.clone();
+        self.commit_change(move |store| {
+            let previous = store.audit_retention_configs.insert(key.clone(), config);
+            Ok((
+                (),
+                Some(move |store: &mut Store, ()| {
+                    store.audit_retention_configs.remove(&key);
+                    if let Some(previous) = previous {
+                        store.audit_retention_configs.insert(key, previous);
+                    }
+                }),
+            ))
+        })
+        .await
     }
 
     async fn get_audit_retention_config(

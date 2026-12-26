@@ -305,27 +305,18 @@ impl FileRepository {
         // The conflict text is pure formatting; computing it here lets the
         // spawned task own a plain String instead of a borrowed closure.
         let conflict = conflict();
-        let repo = self.clone();
-        tokio::spawn(async move {
-            let save_guard = match repo.flush_mode {
-                FileFlushMode::Immediate => Some(repo.save_lock.lock().await),
-                FileFlushMode::Interval(_) => None,
-            };
-            let mut store = repo.store.write().await;
-            {
-                let map = select(&mut store);
-                reject_duplicate_id(map.contains_key(&id), || conflict.clone())?;
-                map.insert(id.clone(), record);
-            }
-            repo.persist_after_insert(save_guard.as_ref(), &mut store, move |store| {
-                select(store).remove(&id);
-            })
-            .await
+        self.commit_change(move |store| {
+            let map = select(store);
+            reject_duplicate_id(map.contains_key(&id), || conflict)?;
+            map.insert(id.clone(), record);
+            Ok((
+                (),
+                Some(move |store: &mut Store, ()| {
+                    select(store).remove(&id);
+                }),
+            ))
         })
         .await
-        .map_err(|error| QidError::Internal {
-            message: format!("record insert task failed: {error}"),
-        })?
     }
 
     /// Refuse creation against a client registration that is gone. Callers
@@ -356,27 +347,72 @@ impl FileRepository {
         }
     }
 
-    /// Change one of the store's maps under the shared write lock, then
-    /// persist the store.
-    /// Run an infallible store mutation and persist it atomically. In
-    /// Immediate mode the prior store is snapshotted so a failed write
-    /// restores both memory and the prior document instead of publishing
-    /// a mutation the caller was told failed.
-    async fn map_write<F>(&self, write: F) -> QidResult<()>
+    // Keep tentative changes private until persistence or rollback, even if
+    // the request is cancelled. A read-only outcome has no undo operation.
+    async fn commit_change<T, U>(
+        &self,
+        change: impl FnOnce(&mut Store) -> QidResult<(T, Option<U>)> + Send + 'static,
+    ) -> QidResult<T>
     where
-        F: FnOnce(&mut Store),
+        T: Send + 'static,
+        U: FnOnce(&mut Store, T) + Send + 'static,
     {
-        let save_guard = match self.flush_mode {
-            FileFlushMode::Immediate => Some(self.save_lock.lock().await),
-            FileFlushMode::Interval(_) => None,
-        };
-        let mut store = self.store.write().await;
-        let mut before = save_guard.is_some().then(|| store.clone());
-        write(&mut store);
-        self.persist_after_insert(save_guard.as_ref(), &mut store, move |store| {
-            if let Some(before) = before.take() {
-                *store = before;
+        let repo = self.clone();
+        tokio::spawn(async move {
+            let guard = match repo.flush_mode {
+                FileFlushMode::Immediate => Some(repo.save_lock.lock().await),
+                FileFlushMode::Interval(_) => None,
+            };
+            let mut store = repo.store.write().await;
+            let (result, undo) = change(&mut store)?;
+            if let Some(undo) = undo
+                && let Err(error) = repo.persist_account_store(guard.as_ref(), &store).await
+            {
+                undo(&mut store, result);
+                if let Some(save_guard) = guard.as_ref()
+                    && !repo.read_only
+                {
+                    let restore = async {
+                        let content = encode_store_document(&store)?;
+                        repo.write_store_content_locked(save_guard, &content).await
+                    }
+                    .await;
+                    if let Err(restore_error) = restore {
+                        repo.dirty.store(true, Ordering::Release);
+                        return Err(QidError::Internal {
+                            message: format!(
+                                    "record persistence failed ({error}); restoring prior store failed ({restore_error})"
+                                ),
+                            });
+                    }
+                }
+                return Err(error);
             }
+            Ok(result)
+        })
+        .await
+        .map_err(|error| QidError::Internal {
+            message: format!("store persistence failed: {error}"),
+        })?
+    }
+
+    async fn remove_where<T: Send + 'static>(
+        &self,
+        id: &str,
+        select: fn(&mut Store) -> &mut HashMap<String, T>,
+        matches: impl FnOnce(&T) -> bool + Send + 'static,
+    ) -> QidResult<()> {
+        let id = id.to_owned();
+        self.commit_change(move |store| {
+            let rows = select(store);
+            if !rows.get(&id).is_some_and(matches) {
+                return Ok(((), None));
+            }
+            let removed = rows.remove_entry(&id);
+            Ok((
+                (),
+                Some(move |store: &mut Store, ()| select(store).extend(removed)),
+            ))
         })
         .await
     }

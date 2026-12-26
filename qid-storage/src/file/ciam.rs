@@ -471,11 +471,12 @@ impl CiamRepository for FileRepository {
     }
 
     async fn delete_ciam_identity_link(&self, realm_id: &RealmId, id: &str) -> QidResult<()> {
-        self.map_write(|store| {
-            store
-                .ciam_identity_links
-                .retain(|key, link| key != id || link.realm_id != realm_id.0);
-        })
+        let owner = realm_id.0.clone();
+        self.remove_where(
+            id,
+            |store| &mut store.ciam_identity_links,
+            move |row| row.realm_id == owner,
+        )
         .await
     }
 

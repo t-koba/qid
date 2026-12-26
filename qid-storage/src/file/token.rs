@@ -135,38 +135,6 @@ impl Store {
 }
 
 impl FileRepository {
-    // Keep tentative changes private until persistence or rollback, even if
-    // the request is cancelled. A read-only outcome has no undo operation.
-    async fn commit_grant<T, U>(
-        &self,
-        change: impl FnOnce(&mut Store) -> QidResult<(T, Option<U>)> + Send + 'static,
-    ) -> QidResult<T>
-    where
-        T: Send + 'static,
-        U: FnOnce(&mut Store, T) + Send + 'static,
-    {
-        let repo = self.clone();
-        tokio::spawn(async move {
-            let guard = match repo.flush_mode {
-                FileFlushMode::Immediate => Some(repo.save_lock.lock().await),
-                FileFlushMode::Interval(_) => None,
-            };
-            let mut store = repo.store.write().await;
-            let (result, undo) = change(&mut store)?;
-            if let Some(undo) = undo
-                && let Err(error) = repo.persist_account_store(guard.as_ref(), &store).await
-            {
-                undo(&mut store, result);
-                return Err(error);
-            }
-            Ok(result)
-        })
-        .await
-        .map_err(|error| QidError::Internal {
-            message: format!("grant persistence failed: {error}"),
-        })?
-    }
-
     async fn insert_authorization_code(
         &self,
         code: &AuthorizationCode,
@@ -174,7 +142,7 @@ impl FileRepository {
     ) -> QidResult<()> {
         crate::ownership::validate_code_creation(code, cimd)?;
         let code = code.clone();
-        self.commit_grant(move |store| {
+        self.commit_change(move |store| {
             if cimd {
                 if store
                     .clients
@@ -324,7 +292,7 @@ impl TokenRepository for FileRepository {
         now: u64,
     ) -> QidResult<()> {
         let code = code.clone();
-        self.commit_grant(move |store| {
+        self.commit_change(move |store| {
             let stored = store
                 .authorization_codes
                 .get_mut(&code.code_hash)
@@ -447,13 +415,25 @@ impl TokenRepository for FileRepository {
     }
 
     async fn revoke_token_family(&self, id: &str, realm_id: &str) -> QidResult<()> {
-        self.map_write(|store| {
-            if let Some(family) = store.token_families.get_mut(id)
-                && family.realm_id == realm_id
-            {
-                family.revoked = true;
-                store.selectors.clear_family(family);
-            }
+        let (id, realm_id) = (id.to_owned(), realm_id.to_owned());
+        self.commit_change(move |store| {
+            let Some(family) = store
+                .token_families
+                .get_mut(&id)
+                .filter(|f| f.realm_id == realm_id)
+            else {
+                return Ok(((), None));
+            };
+            let before = family.clone();
+            family.revoked = true;
+            store.selectors.clear_family(family);
+            Ok((
+                (),
+                Some(move |store: &mut Store, ()| {
+                    store.selectors.add_family(&before);
+                    store.token_families.insert(id, before);
+                }),
+            ))
         })
         .await
     }
@@ -540,10 +520,24 @@ impl TokenRepository for FileRepository {
     }
 
     async fn revoke_access_token(&self, jti: &str, realm_id: &str) -> QidResult<()> {
-        self.map_write(|store| {
-            if let Some(token) = store.access_tokens.get_mut(jti) {
-                token.revoked |= token.realm_id == realm_id;
-            }
+        let (jti, realm_id) = (jti.to_owned(), realm_id.to_owned());
+        self.commit_change(move |store| {
+            let Some(token) = store
+                .access_tokens
+                .get_mut(&jti)
+                .filter(|t| t.realm_id == realm_id && !t.revoked)
+            else {
+                return Ok(((), None));
+            };
+            token.revoked = true;
+            Ok((
+                (),
+                Some(move |store: &mut Store, ()| {
+                    if let Some(token) = store.access_tokens.get_mut(&jti) {
+                        token.revoked = false;
+                    }
+                }),
+            ))
         })
         .await
     }
@@ -576,7 +570,7 @@ impl TokenRepository for FileRepository {
 
     async fn mark_par_request_used(&self, request_uri: &str, now: u64) -> QidResult<()> {
         let uri = request_uri.to_owned();
-        self.commit_grant(move |store| {
+        self.commit_change(move |store| {
             crate::domain::consume_par(store.par_requests.get_mut(&uri), &uri, now)?;
             Ok((
                 (),
@@ -669,7 +663,7 @@ impl TokenRepository for FileRepository {
         let hash = hash.to_owned();
         let code = user_code.to_owned();
         let user = user_id.to_owned();
-        self.commit_grant(move |store| {
+        self.commit_change(move |store| {
             let snapshot = crate::domain::pending_device(
                 store.device_authorization_grants.get(&hash),
                 &code,
@@ -718,7 +712,7 @@ impl TokenRepository for FileRepository {
         target: crate::GrantKey,
         now: u64,
     ) -> QidResult<crate::PollOutcome> {
-        self.commit_grant(move |store| {
+        self.commit_change(move |store| {
             let Some((last, interval)) = store.pending_poll(&target, now) else {
                 return Ok((crate::PollOutcome::Pending, None));
             };
@@ -745,7 +739,7 @@ impl TokenRepository for FileRepository {
         now: u64,
     ) -> QidResult<()> {
         let user = user.to_owned();
-        self.commit_grant(move |store| {
+        self.commit_change(move |store| {
             let state = match &target {
                 crate::GrantKey::Device(hash) => {
                     store.device_authorization_grants.get(hash).map(Into::into)
@@ -808,7 +802,7 @@ impl TokenRepository for FileRepository {
     ) -> QidResult<Option<ClientNotificationToken>> {
         let hash = auth_req_id_hash.to_owned();
         let user = user_id.to_owned();
-        self.commit_grant(move |store| {
+        self.commit_change(move |store| {
             let token = crate::domain::decide_backchannel(
                 store.backchannel_authentication_grants.get_mut(&hash),
                 &user,

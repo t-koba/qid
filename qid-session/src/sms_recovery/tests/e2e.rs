@@ -82,6 +82,41 @@ async fn exercise<R: Repository>(f: &Fixture<R>) {
     assert!(consumed.consumed_at_epoch_seconds.is_some());
     f.reject("test", Some(&browser), credential.clone()).await;
     assert_eq!(f.record(&credential).await, consumed);
+    // Consumption does not reset the durable issuance budget.
+    let mut next = original.clone();
+    next.id = random_secret();
+    assert!(
+        !f.state
+            .repo
+            .try_issue_delivery_challenge(&next, 1, 3600)
+            .await
+            .unwrap()
+    );
+    assert!(
+        f.state
+            .repo
+            .get_ciam_verification_challenge(&"test".into(), &next.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // Finish real-time issuance before injecting a future record: it would
+    // correctly suppress any subsequent backdated admission.
+    {
+        let (browser, credential) = f.issue().await;
+        let mut wrong = credential.clone();
+        let code = credential["code"].as_str().unwrap();
+        wrong["code"] = json!(if code == "00000000" {
+            "11111111"
+        } else {
+            "00000000"
+        });
+        for _ in 0..5 {
+            f.reject("test", Some(&browser), wrong.clone()).await;
+        }
+        f.reject("test", Some(&browser), credential.clone()).await;
+        assert_eq!(f.record(&credential).await.attempt_count, 5);
+    }
     // Expiry, future creation and foreign purpose reject even with a matching proof.
     for case in ["expiry", "future", "purpose"] {
         let mut record = original.clone();
@@ -111,37 +146,6 @@ async fn exercise<R: Repository>(f: &Fixture<R>) {
         c["challenge_id"] = json!(record.id);
         f.reject("test", Some(&browser), c).await;
     }
-    let (browser, credential) = f.issue().await;
-    let mut wrong = credential.clone();
-    let code = credential["code"].as_str().unwrap();
-    wrong["code"] = json!(if code == "00000000" {
-        "11111111"
-    } else {
-        "00000000"
-    });
-    for _ in 0..5 {
-        f.reject("test", Some(&browser), wrong.clone()).await;
-    }
-    f.reject("test", Some(&browser), credential.clone()).await;
-    assert_eq!(f.record(&credential).await.attempt_count, 5);
-    // Consumption and failed delivery do not reset the durable issuance budget.
-    let mut next = original.clone();
-    next.id = random_secret();
-    assert!(
-        !f.state
-            .repo
-            .try_issue_delivery_challenge(&next, 1, 3600)
-            .await
-            .unwrap()
-    );
-    assert!(
-        f.state
-            .repo
-            .get_ciam_verification_challenge(&"test".into(), &next.id)
-            .await
-            .unwrap()
-            .is_none()
-    );
     // Retire unreferenced SMS history, but not a foreign purpose, on the next issuance.
     next.created_at_epoch_seconds += 4000;
     next.expires_at_epoch_seconds = next.created_at_epoch_seconds + 300;

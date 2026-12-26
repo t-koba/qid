@@ -27,10 +27,17 @@ pub(super) fn push_audit_event(events: &mut Vec<AuditEvent>, event: &AuditEvent)
 #[async_trait]
 impl AuditRepository for FileRepository {
     async fn append_audit_event(&self, event: &AuditEvent) -> QidResult<()> {
-        let mut store = self.store.write().await;
-        push_audit_event(&mut store.audit_events, event)?;
-        drop(store);
-        self.save().await
+        let event = event.clone();
+        self.commit_change(move |store| {
+            push_audit_event(&mut store.audit_events, &event)?;
+            Ok((
+                (),
+                Some(|store: &mut Store, ()| {
+                    store.audit_events.pop();
+                }),
+            ))
+        })
+        .await
     }
 
     async fn list_audit_events(

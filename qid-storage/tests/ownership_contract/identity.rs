@@ -468,8 +468,28 @@ async fn file_rejects_ambiguous_webauthn_bindings_on_open() {
 async fn audit_chain_integrity_holds_in_both_backends() {
     let sql = support::sql_repo().await;
     contracts::assert_audit_chain_integrity(&sql).await;
-    let file = support::file_repo("ownership-contract-audit-chain").await;
+    use qid_storage::AuditRepository;
+    let (file, path) = support::file_repo_with_path("ownership-contract-audit-chain").await;
     contracts::assert_audit_chain_integrity(&file).await;
+    let mut next = file
+        .list_audit_events(None, 1)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let previous = next.event_hash.clone();
+    next.id = "retry-append".into();
+    next.created_at += 1;
+    support::assert_staging_failure(&path, file.append_audit_event(&next)).await;
+    file.append_audit_event(&next).await.unwrap();
+    let latest = file
+        .list_audit_events(None, 1)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(latest.id, next.id);
+    assert_eq!(latest.previous_hash, previous);
 }
 
 #[tokio::test]

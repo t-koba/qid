@@ -13,6 +13,32 @@ use super::aauth::{
 };
 use super::{audit::push_audit_event, insert::validate_new_record, *};
 
+// Only mutate on admission. Return extracted entries for persistence rollback.
+fn admit_issuance<T>(
+    rows: &mut HashMap<String, T>,
+    start: u64,
+    now: u64,
+    maximum: u32,
+    in_scope: impl Fn(&T) -> Option<(u64, u64)>,
+) -> Option<Vec<(String, T)>> {
+    let (count, latest) = rows
+        .values()
+        .filter_map(&in_scope)
+        .filter(|(created, _)| *created >= start)
+        .fold((0, 0), |(count, latest), (created, _)| {
+            (count + 1, latest.max(created))
+        });
+    if !crate::domain::issuance_allowed(count, latest as i64, now, maximum) {
+        return None;
+    }
+    Some(
+        rows.extract_if(|_, row| {
+            in_scope(row).is_some_and(|(created, expires)| created < start && expires < now)
+        })
+        .collect(),
+    )
+}
+
 #[async_trait]
 impl CiamRepository for FileRepository {
     async fn store_ciam_consent_grant(&self, grant: &CiamConsentGrant) -> QidResult<()> {
@@ -219,46 +245,27 @@ impl CiamRepository for FileRepository {
             }) {
                 return Ok(false);
             }
-            let count = store
-                .ciam_verification_challenges
-                .values()
-                .filter(|existing| {
-                    existing.realm_id == challenge.realm_id
-                        && existing.user_id == challenge.user_id
-                        && existing.purpose == challenge.purpose
-                        && existing.created_at_epoch_seconds >= start
-                })
-                .count();
-            if count as u128 >= u128::from(max_issuances) {
+            let Some(retired) = admit_issuance(
+                &mut store.ciam_verification_challenges,
+                start,
+                challenge.created_at_epoch_seconds,
+                max_issuances,
+                |row| {
+                    (row.realm_id == challenge.realm_id
+                        && row.user_id == challenge.user_id
+                        && row.purpose == challenge.purpose)
+                        .then_some((row.created_at_epoch_seconds, row.expires_at_epoch_seconds))
+                },
+            ) else {
                 return Ok(false);
-            }
-            // Retire only this account's SMS rows that no longer serve expiry or
-            // issuance accounting. Preserve clock-rollback/future rows and all email behavior.
-            let retired: Vec<_> = store
-                .ciam_verification_challenges
-                .values()
-                .filter(|c| {
-                    crate::domain::delivery_is_sms(&challenge.purpose)
-                        && c.purpose == challenge.purpose
-                        && c.realm_id == challenge.realm_id
-                        && c.user_id == challenge.user_id
-                        && c.created_at_epoch_seconds < start
-                        && c.expires_at_epoch_seconds < challenge.created_at_epoch_seconds
-                })
-                .cloned()
-                .collect();
-            for c in &retired {
-                store.ciam_verification_challenges.remove(&c.id);
-            }
+            };
             store
                 .ciam_verification_challenges
                 .insert(challenge.id.clone(), challenge.clone());
             let result = repo.write_locked_store(&save_guard, &store).await;
             if result.is_err() {
                 store.ciam_verification_challenges.remove(&challenge.id);
-                for c in retired {
-                    store.ciam_verification_challenges.insert(c.id.clone(), c);
-                }
+                store.ciam_verification_challenges.extend(retired);
             }
             result.map(|()| true)
         })
@@ -1468,28 +1475,32 @@ impl FileRepository {
             reject_duplicate_id(store.password_reset_tokens.contains_key(&token.id), || {
                 crate::domain::conflict::password_reset_token(&token.id)
             })?;
-            if let Some((start, max_issuances)) = budget {
+            let retired = if let Some((start, max_issuances)) = budget {
                 if !token.matches_recipient(store.users.get(&token.user_id)) {
                     return Ok(false);
                 }
-                let count = store
-                    .password_reset_tokens
-                    .values()
-                    .filter(|existing| {
-                        existing.realm_id == token.realm_id
-                            && existing.user_id == token.user_id
-                            && existing.created_at_epoch_seconds >= start
-                    })
-                    .count();
-                if count as u128 >= u128::from(max_issuances) {
+                let Some(retired) = admit_issuance(
+                    &mut store.password_reset_tokens,
+                    start,
+                    token.created_at_epoch_seconds,
+                    max_issuances,
+                    |row| {
+                        (row.realm_id == token.realm_id && row.user_id == token.user_id)
+                            .then_some((row.created_at_epoch_seconds, row.expires_at_epoch_seconds))
+                    },
+                ) else {
                     return Ok(false);
-                }
-            }
+                };
+                retired
+            } else {
+                Vec::new()
+            };
             let id = token.id.clone();
             store.password_reset_tokens.insert(id.clone(), token);
             let result = repo.persist_reset_store(save_guard.as_ref(), &store).await;
             if result.is_err() {
                 store.password_reset_tokens.remove(&id);
+                store.password_reset_tokens.extend(retired);
             }
             result.map(|()| true)
         };

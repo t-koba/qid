@@ -249,7 +249,8 @@ pub trait CiamRepository: Send + Sync + 'static {
     /// Atomically admit a fresh email challenge under a rolling
     /// per-(realm,user,purpose) budget. Count all records of that purpose created
     /// at or after `created_at.saturating_sub(window_seconds - 1)`, including
-    /// consumed, expired, failed-delivery and newer records (clock rollback).
+    /// consumed, expired and failed-delivery records. Suppress backdated issuance.
+    /// Successful admission retires expired records outside this purpose’s window.
     /// Server-authored creation/expiry must fit i64; max_issuances must be positive
     /// and window_seconds must be positive, as for password-reset admission.
     /// `email_magic_link` needs the digest-pair proof and verified email;
@@ -368,8 +369,9 @@ pub trait CiamRepository: Send + Sync + 'static {
     /// insert under a rolling per-(realm,user) issuance budget.
     /// `true` means inserted; `false` means suppressed with no write. Duplicate
     /// IDs and storage errors are errors, never suppression. Count every record
-    /// (including consumed/expired/failed delivery) created at or after created-window+1. Newer records also count if
-    /// requests arrive out of order or server time moves backwards.
+    /// (including consumed/expired/failed delivery) created at or after created-window+1.
+    /// Suppress backdated issuance. Successful admission retires expired
+    /// records outside this account’s reset window.
     /// The caller must supply server-authored creation time and policy.
     async fn try_issue_password_reset_token(
         &self,

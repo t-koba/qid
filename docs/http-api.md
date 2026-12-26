@@ -1705,8 +1705,8 @@ Token insertion atomically enforces the rolling budget per `(realm, user)`.
 At server creation time `t`, all token records created at or after
 `t - issuance_window_seconds + 1` count, including expired, consumed and
 failed-delivery tokens. A token at exactly `t - issuance_window_seconds` no longer
-counts. Newer records also count if tasks arrive out of order or the server clock
-moves backwards. An eligible issuance that persists a token spends one unit even
+counts. A request predating the latest issuance is suppressed, even if the
+quota has room. An eligible issuance that persists a token spends one unit even
 if delivery fails; retries do not refund it. Over budget, neither a token nor a
 mail is created. These counters persist with the token records, across restart
 (and across instances using the same SQL repository).

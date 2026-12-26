@@ -486,6 +486,12 @@ async fn issuance_boundaries(repo: &impl Repository) {
             .await
             .unwrap()
     );
+    assert!(
+        repo.get_password_reset_token("reset")
+            .await
+            .unwrap()
+            .is_none()
+    );
     // Duplicate IDs are errors even when the account has spent its budget.
     assert!(
         repo.try_issue_password_reset_token(&token, 1, 200)
@@ -524,7 +530,7 @@ async fn issuance_boundaries(repo: &impl Repository) {
         !repo
             .try_issue_password_reset_token(
                 &issuance_token("delayed", "realm", "owner", 298),
-                2,
+                3,
                 200
             )
             .await
@@ -579,6 +585,13 @@ async fn issuance_boundaries(repo: &impl Repository) {
         )
         .await
         .unwrap()
+    );
+    // The one-second budget has rolled over but the token is still usable.
+    assert!(
+        repo.get_password_reset_token("wide-budget")
+            .await
+            .unwrap()
+            .is_some()
     );
     // A window beyond one day is admissible; only zero budgets are rejected.
     assert!(
@@ -643,7 +656,7 @@ async fn file_password_reset_issuance_budget_boundaries_and_concurrency() {
     issuance_boundaries(repo.as_ref()).await;
     issuance_concurrency(repo.clone()).await;
     drop(repo);
-    // Budget history survives restart, including consumed rows.
+    // In-window budget history survives restart.
     let repo = FileRepository::new(path.to_str().unwrap()).await.unwrap();
     assert!(
         !repo

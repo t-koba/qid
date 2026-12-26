@@ -357,6 +357,12 @@ pub(crate) fn validate_replay_signature_time(expires_at: u64, now: u64) -> QidRe
     Ok(())
 }
 
+/// A later admission may already have retired evidence needed at an earlier
+/// instant. Never move the accounting clock backwards, even with spare quota.
+pub(crate) fn issuance_allowed(count: i64, latest: i64, now: u64, maximum: u32) -> bool {
+    count < i64::from(maximum) && (0..=now as i64).contains(&latest)
+}
+
 /// Shared bounds keep file and SQL accounting identical, without integer wrapping.
 pub(crate) fn password_reset_window_start(
     token: &qid_core::models::PasswordResetToken,

@@ -487,12 +487,18 @@ Password-reset issuance uses the realm's `authentication.password_reset` policy:
 and `issuance_window_seconds` to 3600; all three must be positive. All three
 may be omitted independently. Expiry is server time plus the configured TTL;
 public requests accept only `user_id` and optional `device_id`, never risk, time,
-TTL or budget selectors. The persisted risk context is `{}` (no trusted signal).
+TTL or budget selectors. The token binds to the current delivery mailbox.
 The budget is enforced atomically per realm/account with token insertion. All
 records at or after `server_creation_time - issuance_window_seconds + 1` count,
 including consumed, expired and delivery-failure records. At the exact window
-boundary the old record stops counting. Newer records count conservatively for
-out-of-order tasks or clock rollback. Suppression creates no token or mail.
+boundary the old record stops counting. Suppression creates no token or mail.
+
+For password reset, email verification, email magic links and SMS recovery,
+admission rejects timestamps before the latest issuance for that account and
+purpose, including on clock rollback. Successful admission retires expired
+records outside the configured window. Use consistent settings across writers;
+lengthening a window cannot restore retired history. If a full longer lookback
+is required immediately, pause issuance for the new window before switching.
 
 `server.notification.max_concurrent_deliveries` defaults to 16 and must be
 positive. It sets the capacity of two independent, process-local pools across all
@@ -1506,7 +1512,7 @@ naming the key.
 
 - `passkeys.enabled`, `rp_id`, `rp_origin`, `rp_name`, `preferred`, `require_user_verification`, optional `attestation`
 - `password.enabled`, `hash`, `max_failed_attempts`, `lockout_duration_seconds`, `max_failed_attempts_per_realm`, `argon2id`, `pepper`, `screening`
-- `email_verification.ttl_seconds` (default `600`, positive) and `email_verification.max_attempts` (default `5`, positive): persisted session-bound email challenge policy. `email_verification.max_issuances_per_window` (default `5`, positive) and `email_verification.issuance_window_seconds` (default `3600`, positive) bound issuance per realm/user/purpose independently of magic-link login. All fields may be omitted independently. Admission atomically checks the current stored address and unverified owner and persists before delivery. All records created at or after `server_creation_time - issuance_window_seconds + 1` count, including consumed, expired, failed-delivery and newer records (clock rollback). At the next second after the boundary an old record stops counting. Changing the stored address does not reset the account budget; suppression sends nothing, and delivery failure does not refund admission.
+- `email_verification.ttl_seconds` (default `600`, positive) and `email_verification.max_attempts` (default `5`, positive): persisted session-bound email challenge policy. `email_verification.max_issuances_per_window` (default `5`, positive) and `email_verification.issuance_window_seconds` (default `3600`, positive) bound issuance per realm/user/purpose independently of magic-link login. All fields may be omitted independently. Admission atomically checks the current stored address and unverified owner and persists before delivery. All records created at or after `server_creation_time - issuance_window_seconds + 1` count, including consumed, expired and failed-delivery records. Backdated issuance is suppressed. At the next second after the boundary an old record stops counting. Changing the stored address does not reset the account budget; suppression sends nothing, and delivery failure does not refund admission.
 - `mfa.totp.enabled`, `mfa.totp.max_failed_attempts` (default `5`, positive), `mfa.totp.failed_attempt_window_seconds` (default `300`, positive): per-account TOTP proof admission policy.
 - `mfa.push.enabled` (default `false`), `mfa.push.ttl_seconds` (default `300`, positive), `mfa.push.max_attempts` (default `5`, positive), `mfa.push.max_issuances_per_window` (default `5`, positive), `mfa.push.issuance_window_seconds` (default `3600`, positive), `mfa.push.resend_cooldown_seconds` (default `30`, positive), `mfa.push.recent_reauth_seconds` (default `300`, positive), `mfa.push.max_destination_bytes` (default `1024`, positive) and `mfa.push.max_proof_bytes` (default `4096`, positive): registered-device push-MFA and enrollment limits. qid does not claim this flow is a NIST SP 800-63B-4-conforming OOB method, AAL2, or phishing-resistant authentication; see the [push assurance boundary](password-push-login.md#assurance-boundary). The login purpose issuance quota counts initial sends and admitted resends together; failures/timeouts consume admission. Resends never reset expiry or signature attempts. Cooldown uses durable last-send admission time.
   - `mfa.push.retention_seconds` (optional, positive) sets a floor for quota history independently of admission. For each realm, `qid-worker push-cleanup` takes the larger of `issuance_window_seconds` and `retention_seconds` (default `86400`). The largest result applies deployment-wide, so staging one realm can retain expired records for every realm. The cleanup limit still bounds each call.

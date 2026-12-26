@@ -46,7 +46,7 @@ async fn missing(repo: &impl Repository, id: &str) -> bool {
 
 /// The same rolling per-(realm,user,purpose) admission as email magic-link:
 /// only the same realm/user's current stored email while still unverified is
-/// admitted, failed deliveries and newer records still spend the budget, and a
+/// admitted, failed deliveries spend quota, backdated issuance is refused, and a
 /// magic-link proof is never admissible as email verification (or vice versa).
 async fn issuance_contract(repo: &impl Repository) {
     seed(repo).await;
@@ -184,6 +184,7 @@ async fn issuance_contract(repo: &impl Repository) {
     next.created_at_epoch_seconds = 110;
     next.expires_at_epoch_seconds = 210;
     assert!(issue(repo, &next, 1, 10).await);
+    assert!(missing(repo, &old.id).await);
     // A failed delivery is deliberately not deleted, nor discounted after expiry.
     let mut suppressed = issuance("test", "owner", "owner@example.com", "suppressed", 119);
     suppressed.expires_at_epoch_seconds = 219;
@@ -200,7 +201,7 @@ async fn issuance_contract(repo: &impl Repository) {
     let future = issuance("test", "owner", "owner@example.com", "newer-record", 1000);
     assert!(issue(repo, &future, 1, 10).await);
     let backward = issuance("test", "owner", "owner@example.com", "clock-backward", 900);
-    assert!(!issue(repo, &backward, 1, 10).await);
+    assert!(!issue(repo, &backward, 2, 10).await);
     assert!(missing(repo, &backward.id).await);
 
     // Issuance serializes independent requests sharing the last budget slot.
@@ -297,6 +298,21 @@ async fn issuance_contract(repo: &impl Repository) {
     assert!(issue(repo, &wide, 1, 86_401).await);
 }
 
+async fn check_reopened(repo: &impl Repository, before: CiamVerificationChallengeRecord) {
+    assert_eq!(row(repo, &before.id).await, before);
+    assert!(missing(repo, "larger-budget").await);
+    assert!(!missing(repo, "secondary-issued").await);
+    assert!(!missing(repo, "unrelated-purpose").await);
+    let next = issuance(
+        "test",
+        "owner",
+        "owner@example.com",
+        "after-reopen",
+        200_001,
+    );
+    assert!(!issue(repo, &next, 1, 86_401).await);
+}
+
 #[tokio::test]
 async fn file_email_verification_issuance_budget() {
     let dir = std::env::temp_dir().join(format!("qid-email-issuance-{}", ulid::Ulid::new()));
@@ -305,21 +321,12 @@ async fn file_email_verification_issuance_budget() {
         .await
         .unwrap();
     issuance_contract(&repo).await;
-    let before = row(&repo, "larger-budget").await;
+    let before = row(&repo, "wide-window").await;
     drop(repo);
     let repo = FileRepository::new(dir.join("store.json").to_str().unwrap())
         .await
         .unwrap();
-    assert_eq!(row(&repo, &before.id).await, before);
-    assert!(
-        !issue(
-            &repo,
-            &issuance("test", "owner", "owner@example.com", "after-reopen", 95000),
-            2,
-            10
-        )
-        .await
-    );
+    check_reopened(&repo, before).await;
     drop(repo);
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -333,19 +340,10 @@ async fn sql_email_verification_issuance_budget() {
     let url = format!("sqlite:{}", db_path.display());
     let repo = SqlRepository::connect(&url).await.unwrap();
     issuance_contract(&repo).await;
-    let before = row(&repo, "larger-budget").await;
+    let before = row(&repo, "wide-window").await;
     repo.close().await;
     let repo = SqlRepository::connect(&url).await.unwrap();
-    assert_eq!(row(&repo, &before.id).await, before);
-    assert!(
-        !issue(
-            &repo,
-            &issuance("test", "owner", "owner@example.com", "after-reopen", 95000),
-            2,
-            10
-        )
-        .await
-    );
+    check_reopened(&repo, before).await;
     repo.close().await;
     std::fs::remove_dir_all(dir).unwrap();
 }

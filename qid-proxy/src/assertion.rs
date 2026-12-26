@@ -106,6 +106,10 @@ async fn do_issue_assertion_with_device_repo<R: Repository, D: DeviceRepository>
     let audience = assertion_audience(edge_config, edge_name)?;
     let subject_context =
         assertion_subject_context(state.repo.as_ref(), realm_id, &user, now).await?;
+    let exp = exp
+        .min(session.idle_expires_at)
+        .min(session.absolute_expires_at)
+        .min(subject_context.grant_expiry.unwrap_or(exp));
     let device_context = assertion_device_context(device_repo, &user).await?;
 
     let extra = assertion_extra_claims(realm_id, &user, &session, subject_context, device_context);
@@ -289,12 +293,13 @@ async fn assertion_token_principal<R: Repository>(
         auth_time: decoded.auth_time.unwrap_or(now),
         acr: decoded.acr,
         amr: decoded.amr,
-        idle_expires_at: now + 3600,
+        idle_expires_at: decoded.exp,
         absolute_expires_at: decoded.exp,
         revoked: false,
         created_at: now,
         cnf: decoded.cnf,
     };
+    validate_assertion_session(&session, realm_id, now)?;
     Ok((session, user))
 }
 
@@ -322,6 +327,7 @@ struct AssertionSubjectContext {
     groups: Vec<String>,
     roles: Vec<String>,
     entitlements: Vec<String>,
+    grant_expiry: Option<u64>,
 }
 
 async fn assertion_subject_context<R: Repository>(
@@ -338,13 +344,14 @@ async fn assertion_subject_context<R: Repository>(
     } else {
         Vec::new()
     };
-    let entitlements = active_entitlements(grants, now);
+    let (entitlements, grant_expiry) = active_entitlements(grants, now);
     let roles = role_claims_from_entitlements(&entitlements);
 
     Ok(AssertionSubjectContext {
         groups,
         roles,
         entitlements,
+        grant_expiry,
     })
 }
 
@@ -472,14 +479,16 @@ fn scim_members_include_user(members: &Value, user: &User) -> bool {
     })
 }
 
-fn active_entitlements(grants: Vec<IgaAccessGrantRecord>, now: u64) -> Vec<String> {
-    grants
-        .into_iter()
-        .filter(|grant| grant.is_active_at(now))
-        .map(|grant| grant.entitlement)
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect()
+fn active_entitlements(grants: Vec<IgaAccessGrantRecord>, now: u64) -> (Vec<String>, Option<u64>) {
+    let mut entitlements = BTreeSet::new();
+    let mut deadline = None;
+    for grant in grants.into_iter().filter(|grant| grant.is_active_at(now)) {
+        if let Some(expiry) = grant.expires_at_epoch_seconds {
+            deadline = Some(expiry.min(deadline.unwrap_or(expiry)));
+        }
+        entitlements.insert(grant.entitlement);
+    }
+    (entitlements.into_iter().collect(), deadline)
 }
 
 fn role_claims_from_entitlements(entitlements: &[String]) -> Vec<String> {

@@ -76,6 +76,7 @@ async fn assertion_subject_context_scopes_iga_to_tenant_and_scim_to_realm() {
         .await
         .expect("assertion context");
 
+    assert_eq!(context.grant_expiry, Some(now + 600));
     assert_eq!(context.groups, vec!["finance"]);
     assert_eq!(context.entitlements, vec!["app:erp:read", "role:admin"]);
     assert_eq!(context.roles, vec!["admin"]);
@@ -131,8 +132,11 @@ fn assertion_subject_context_helpers_extract_groups_entitlements_and_roles() {
 
     let mut privileged = grant("grant-2", "role:admin", Some(now + 600), false, now);
     privileged.granted_at_epoch_seconds = now;
-    assert!(active_entitlements(vec![privileged.clone()], now - 1).is_empty());
-    let entitlements = active_entitlements(
+    assert_eq!(
+        active_entitlements(vec![privileged.clone()], now - 1),
+        (vec![], None)
+    );
+    let (entitlements, _) = active_entitlements(
         vec![
             grant("grant-1", "app:erp:read", None, false, now),
             privileged,

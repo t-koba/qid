@@ -44,7 +44,7 @@ async fn assertion_rejects_cached_session_after_regeneration_and_accepts_replace
             name: "egress-main".to_string(),
             audience: Some("urn:qid:pep:qpx:test/egress-main".to_string()),
             capabilities: Vec::new(),
-            assertion: qid_core::config::ProxyAssertionConfig::default(),
+            assertion: qid_core::config::ProxyAssertionConfig { ttl_seconds: 300 },
             decision: qid_core::config::PepDecisionConfig::default(),
             auth: qid_core::config::PepRegistrationAuthConfig::default(),
         }];
@@ -75,7 +75,7 @@ async fn assertion_rejects_cached_session_after_regeneration_and_accepts_replace
         algorithm: ARGON2ID_ALGORITHM.to_string(),
     })
     .await?;
-    let manager = qid_session::browser::SessionManager::new(repo.clone(), 30, 8);
+    let manager = qid_session::browser::SessionManager::new(repo.clone(), 1, 8);
     let old = manager
         .create("test", &user.id, "pwd", &["pwd".to_string()])
         .await?;
@@ -99,7 +99,8 @@ async fn assertion_rejects_cached_session_after_regeneration_and_accepts_replace
         access_token: None,
     };
     // Warm the exact hot cache consumed by assertion issuance with an active session.
-    do_issue_assertion(&state, "test", &request, &HeaderMap::new()).await?;
+    let first = do_issue_assertion(&state, "test", &request, &HeaderMap::new()).await?;
+    assert_eq!(first.expires_at, old.idle_expires_at);
     let cached = state
         .session_cache_get(&old.id)
         .expect("old session cached");
@@ -145,6 +146,7 @@ async fn assertion_rejects_cached_session_after_regeneration_and_accepts_replace
         .unwrap()
         .decode_with_aud(&assertion.assertion, "urn:qid:pep:qpx:test/egress-main")?
         .claims;
+    assert_eq!(claims.exp, Some(assertion.expires_at as usize));
     assert_eq!(claims.extra["sid"], replacement_id);
     assert_eq!(claims.sub.as_deref(), Some(user.id.as_str()));
     Ok(())
@@ -170,6 +172,7 @@ fn assertion_extra_claims_use_authoritative_session_auth() {
         &user,
         &session,
         AssertionSubjectContext {
+            grant_expiry: None,
             groups: vec!["finance".to_string()],
             roles: vec!["admin".to_string()],
             entitlements: vec!["role:admin".to_string(), "app:erp:read".to_string()],

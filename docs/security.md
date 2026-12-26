@@ -70,7 +70,7 @@ Important validation rules:
 - SCIM cursor secrets must be at least 32 bytes when SCIM is enabled.
 - SCIM event callback allowlists must be hostnames and reject unsafe local/non-routable hosts.
 - PEP decisions fail closed by default (`decision.fail_policy: deny`); opt-in `allow` opens only internal/storage evaluation errors after successful PEP authentication, never auth, binding, config, capability, or policy outcomes.
-- PEP assertion TTL cannot exceed 300 seconds.
+- PEP assertion TTL cannot exceed 300 seconds. Assertions expire no later than the source session (idle or absolute deadline), or the source access token, and the earliest expiry of any included IGA grant. Future-dated grants contribute no roles or entitlements before their start time.
 
 ## Authentication
 

@@ -30,8 +30,22 @@ async fn ciam_progressive_profile_contract_holds_in_both_backends() {
 async fn ciam_consent_grant_revoke_idempotent_holds_in_both_backends() {
     let sql = support::sql_repo().await;
     contracts::assert_ciam_consent_grant_revoke_idempotent(&sql).await;
-    let file = support::file_repo("ownership-contract-ciam-consent-revoke").await;
-    contracts::assert_ciam_consent_grant_revoke_idempotent(&file).await;
+    use qid_storage::prelude::CiamRepository;
+    let (file, path) = support::file_repo_with_path("ownership-contract-ciam-consent-revoke").await;
+    let revoked = contracts::assert_ciam_consent_grant_revoke_idempotent(&file).await;
+    let mut renewal = revoked.clone();
+    renewal.revoked = false;
+    let blocked = path.with_added_extension("stage").join("current.tmp");
+    std::fs::create_dir(&blocked).unwrap();
+    assert!(file.store_ciam_consent_grant(&renewal).await.is_err());
+    std::fs::remove_dir(blocked).unwrap();
+    assert_eq!(
+        file.list_ciam_consent_grants(&renewal.realm_id.as_str().into(), &renewal.user_id, None)
+            .await
+            .unwrap(),
+        vec![revoked]
+    );
+    file.store_ciam_consent_grant(&renewal).await.unwrap();
 }
 
 #[tokio::test]

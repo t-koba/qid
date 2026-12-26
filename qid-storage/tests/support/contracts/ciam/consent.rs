@@ -168,7 +168,7 @@ where
     );
 }
 
-pub async fn assert_ciam_consent_grant_revoke_idempotent<R>(repo: &R)
+pub async fn assert_ciam_consent_grant_revoke_idempotent<R>(repo: &R) -> CiamConsentGrant
 where
     R: ClientRepository + RealmRepository + UserRepository + CiamRepository,
 {
@@ -257,4 +257,5 @@ where
         .expect("list repeat-revoked consent grant failed");
     assert_eq!(grants.len(), 1, "repeat revocation must keep the grant");
     assert!(grants[0].revoked, "incumbent must stay revoked");
+    grants.into_iter().next().unwrap()
 }

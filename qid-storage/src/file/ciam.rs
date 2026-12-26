@@ -43,26 +43,27 @@ fn admit_issuance<T>(
 impl CiamRepository for FileRepository {
     async fn store_ciam_consent_grant(&self, grant: &CiamConsentGrant) -> QidResult<()> {
         crate::domain::validate_ciam_consent_grant_state(grant)?;
-        let mut store = self.store.write().await;
-        Self::client_registration_live(
-            &store.clients,
-            grant.client_registration_id.as_deref(),
-            &grant.realm_id,
-            &grant.client_id,
-        )?;
-        crate::ownership::ensure_same_binding(
-            store
-                .ciam_consent_grants
-                .get(&grant.id)
-                .map(|existing| (&existing.realm_id, &existing.user_id, &existing.client_id)),
-            (&grant.realm_id, &grant.user_id, &grant.client_id),
-            || crate::domain::conflict::ciam_consent_grant_owner(&grant.id),
-        )?;
-        store
-            .ciam_consent_grants
-            .insert(grant.id.clone(), grant.clone());
-        drop(store);
-        self.save().await
+        let grant = grant.to_owned();
+        self.put_record(
+            |store| &mut store.ciam_consent_grants,
+            move |store| {
+                Self::client_registration_live(
+                    &store.clients,
+                    grant.client_registration_id.as_deref(),
+                    &grant.realm_id,
+                    &grant.client_id,
+                )?;
+                crate::ownership::ensure_same_binding(
+                    store.ciam_consent_grants.get(&grant.id).map(|existing| {
+                        (&existing.realm_id, &existing.user_id, &existing.client_id)
+                    }),
+                    (&grant.realm_id, &grant.user_id, &grant.client_id),
+                    || crate::domain::conflict::ciam_consent_grant_owner(&grant.id),
+                )?;
+                Ok(Some((grant.id.clone(), grant)))
+            },
+        )
+        .await
     }
 
     async fn list_ciam_consent_grants(
@@ -91,12 +92,23 @@ impl CiamRepository for FileRepository {
     }
 
     async fn revoke_ciam_consent_grant(&self, id: &str, _revoked_at: u64) -> QidResult<()> {
-        let mut store = self.store.write().await;
-        if let Some(grant) = store.ciam_consent_grants.get_mut(id) {
-            grant.revoked = true;
-        }
-        drop(store);
-        self.save().await
+        let id = id.to_owned();
+        self.put_record(
+            |store| &mut store.ciam_consent_grants,
+            move |store| {
+                let Some(mut grant) = store
+                    .ciam_consent_grants
+                    .get(&id)
+                    .filter(|g| !g.revoked)
+                    .cloned()
+                else {
+                    return Ok(None);
+                };
+                grant.revoked = true;
+                Ok(Some((id, grant)))
+            },
+        )
+        .await
     }
 
     async fn store_ciam_verification_challenge(
@@ -408,17 +420,19 @@ impl CiamRepository for FileRepository {
     }
 
     async fn store_ciam_identity_link(&self, link: &CiamIdentityLink) -> QidResult<()> {
-        let mut store = self.store.write().await;
-        let user_realm = store
-            .users
-            .get(&link.user_id)
-            .map(|user| user.realm_id.as_str());
-        validate_identity_link(&store, link, user_realm)?;
-        store
-            .ciam_identity_links
-            .insert(link.id.clone(), link.clone());
-        drop(store);
-        self.save().await
+        let link = link.to_owned();
+        self.put_record(
+            |store| &mut store.ciam_identity_links,
+            move |store| {
+                let user_realm = store
+                    .users
+                    .get(&link.user_id)
+                    .map(|user| user.realm_id.as_str());
+                validate_identity_link(store, &link, user_realm)?;
+                Ok(Some((link.id.clone(), link)))
+            },
+        )
+        .await
     }
 
     async fn list_ciam_identity_links(
@@ -583,36 +597,40 @@ impl CiamRepository for FileRepository {
         &self,
         profile: &CiamProgressiveProfile,
     ) -> QidResult<()> {
-        let mut store = self.store.write().await;
-        let key = scoped_record_key(&profile.realm_id, &profile.user_id);
-        let incumbent = store.ciam_profiles.get(&key);
-        // An ID held under another owner conflicts. Duplicate IDs across
-        // owners cannot exist in memory: load refuses such snapshots.
-        for stored in store
-            .ciam_profiles
-            .values()
-            .filter(|stored| stored.id == profile.id)
-        {
-            crate::ownership::ensure_same_binding(
-                Some((&stored.realm_id, &stored.user_id)),
-                (&profile.realm_id, &profile.user_id),
-                || crate::domain::conflict::ciam_profile_owner(&profile.id),
-            )?;
-        }
-        crate::ownership::ensure_same_binding(
-            incumbent.map(|stored| (&stored.id, &stored.realm_id, &stored.user_id)),
-            (&profile.id, &profile.realm_id, &profile.user_id),
-            crate::domain::conflict::ciam_profile_identity,
-        )?;
-        let mut updated = profile.clone();
-        if let Some(stored) = incumbent {
-            updated.passwordless_migrated_at = updated
-                .passwordless_migrated_at
-                .or(stored.passwordless_migrated_at);
-        }
-        store.ciam_profiles.insert(key, updated);
-        drop(store);
-        self.save().await
+        let profile = profile.to_owned();
+        self.put_record(
+            |store| &mut store.ciam_profiles,
+            move |store| {
+                let key = scoped_record_key(&profile.realm_id, &profile.user_id);
+                let incumbent = store.ciam_profiles.get(&key);
+                // An ID held under another owner conflicts. Duplicate IDs across
+                // owners cannot exist in memory: load refuses such snapshots.
+                for stored in store
+                    .ciam_profiles
+                    .values()
+                    .filter(|stored| stored.id == profile.id)
+                {
+                    crate::ownership::ensure_same_binding(
+                        Some((&stored.realm_id, &stored.user_id)),
+                        (&profile.realm_id, &profile.user_id),
+                        || crate::domain::conflict::ciam_profile_owner(&profile.id),
+                    )?;
+                }
+                crate::ownership::ensure_same_binding(
+                    incumbent.map(|stored| (&stored.id, &stored.realm_id, &stored.user_id)),
+                    (&profile.id, &profile.realm_id, &profile.user_id),
+                    crate::domain::conflict::ciam_profile_identity,
+                )?;
+                let mut updated = profile;
+                if let Some(stored) = incumbent {
+                    updated.passwordless_migrated_at = updated
+                        .passwordless_migrated_at
+                        .or(stored.passwordless_migrated_at);
+                }
+                Ok(Some((key, updated)))
+            },
+        )
+        .await
     }
 
     async fn delete_ciam_progressive_profile(
@@ -620,11 +638,12 @@ impl CiamRepository for FileRepository {
         realm_id: &RealmId,
         user_id: &str,
     ) -> QidResult<()> {
-        let mut store = self.store.write().await;
-        let key = scoped_record_key(&realm_id.0, user_id);
-        store.ciam_profiles.remove(&key);
-        drop(store);
-        self.save().await
+        self.remove_where(
+            &scoped_record_key(&realm_id.0, user_id),
+            |store| &mut store.ciam_profiles,
+            |_| true,
+        )
+        .await
     }
 
     async fn list_ciam_passwordless_migrations(

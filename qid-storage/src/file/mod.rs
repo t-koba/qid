@@ -394,6 +394,32 @@ impl FileRepository {
         })?
     }
 
+    /// Decide against the locked snapshot, retaining only the replaced row for undo.
+    async fn put_record<T: Send + 'static>(
+        &self,
+        select: fn(&mut Store) -> &mut HashMap<String, T>,
+        prepare: impl FnOnce(&Store) -> QidResult<Option<(String, T)>> + Send + 'static,
+    ) -> QidResult<()> {
+        self.commit_change(move |store| {
+            let Some((key, row)) = prepare(store)? else {
+                return Ok(((), None));
+            };
+            let previous = select(store).insert(key.clone(), row);
+            Ok((
+                (),
+                Some(move |store: &mut Store, ()| {
+                    let rows = select(store);
+                    if let Some(old) = previous {
+                        rows.insert(key, old);
+                    } else {
+                        rows.remove(&key);
+                    }
+                }),
+            ))
+        })
+        .await
+    }
+
     async fn remove_where<T: Send + 'static>(
         &self,
         id: &str,

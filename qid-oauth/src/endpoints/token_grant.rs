@@ -22,6 +22,27 @@ use super::{
     issue_id_token, issue_token_pair, sign_refresh_token,
 };
 
+async fn check_grant_session<R: Repository>(
+    state: &SharedState<R>,
+    session_id: Option<&str>,
+    realm_id: &str,
+    user_id: &str,
+) -> QidResult<()> {
+    if let Some(id) = session_id
+        && !state.repo.get_session(id).await?.is_some_and(|session| {
+            session.id == id
+                && session.realm_id == realm_id
+                && session.user_id == user_id
+                && session.is_active(qid_core::util::now_seconds())
+        })
+    {
+        return Err(QidError::Unauthorized {
+            message: "grant session ended".into(),
+        });
+    }
+    Ok(())
+}
+
 fn log_token_issued(realm_id: &str, subject_id: &str) {
     let event = AuditEvent {
         r#type: "token.issued".to_string(),

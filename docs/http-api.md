@@ -369,7 +369,8 @@ shorter idle window while `authorization_expires_in` still reports the
 stored deadline. Redemption requires both the signed token and its family to
 be unexpired, without extending either timeout for clock skew. The issuer,
 client and subject must match the grant, and a linked browser session must
-still be active for that subject in that realm. Earlier
+still be active for that subject in that realm. The same session check applies
+when redeeming an authorization code, including for access-only CIMD clients. Earlier
 invalidation (revocation, linked-session expiry, reuse detection) can end
 the grant before either elapses. The OAuth authorization-server metadata unconditionally
 advertises `refresh_token_expiration_types_supported:

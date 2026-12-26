@@ -42,7 +42,13 @@ pub async fn refresh_token_grant<R: Repository>(
     {
         return Err(invalid_refresh());
     }
-    check_refresh_family_session(state, &family, now).await?;
+    check_grant_session(
+        state,
+        family.session_id.as_deref(),
+        &family.realm_id,
+        &family.user_id,
+    )
+    .await?;
     let expected_hash = verify_refresh_reuse(state, &family, refresh_jti).await?;
     state
         .repo
@@ -142,33 +148,6 @@ fn check_refresh_family_client(
     {
         return Err(QidError::Unauthorized {
             message: "refresh token was not issued to authenticated client".to_string(),
-        });
-    }
-    Ok(())
-}
-
-async fn check_refresh_family_session<R: Repository>(
-    state: &SharedState<R>,
-    family: &TokenFamily,
-    now: u64,
-) -> QidResult<()> {
-    // Logout linkage: a family authorized in a browser session dies with
-    // it. Families without a known session are unaffected; a missing,
-    // revoked, or expired session fails closed without consuming the token.
-    if let Some(session_id) = &family.session_id
-        && !state
-            .repo
-            .get_session(session_id)
-            .await?
-            .is_some_and(|session| {
-                session.id == *session_id
-                    && session.realm_id == family.realm_id
-                    && session.user_id == family.user_id
-                    && session.is_active(now)
-            })
-    {
-        return Err(QidError::Unauthorized {
-            message: "refresh token family session ended".to_string(),
         });
     }
     Ok(())

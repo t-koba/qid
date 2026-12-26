@@ -264,10 +264,9 @@ pub(super) fn categorize_grant_error(grant_type: &str, err: QidError) -> TokenEn
         "invalid code_verifier",
         "DPoP proof is required for this authorization code",
         "DPoP proof key does not match authorization code",
-        "authorization code user realm mismatch",
         "invalid refresh token",
         "refresh token was not issued to authenticated client",
-        "refresh token family session ended",
+        "grant session ended",
     ];
     let invalid_grant_credential = match &err {
         QidError::Unauthorized { message } => {

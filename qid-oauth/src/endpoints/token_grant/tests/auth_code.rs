@@ -462,6 +462,26 @@ async fn cimd_rejects_stale_grants_and_registration_transitions() {
     grant.code_hash = util::sha256_base64url("cimd_ac_implicit");
     repo.create_cimd_authorization_code(&grant).await.unwrap();
     assert_eq!(redeem("cimd_ac_implicit").await.status(), 200);
+    // An access-only grant has no refresh family to enforce logout linkage.
+    seed_linked_session(&repo, "cimd", &grant.user_id, now + 300).await;
+    grant.session_id = Some("cimd-session".into());
+    grant.code_hash = util::sha256_base64url("cimd_ac_logout");
+    repo.create_cimd_authorization_code(&grant).await.unwrap();
+    assert!(
+        repo.revoke_session("cimd-session", Some("test"))
+            .await
+            .unwrap()
+    );
+    let response = redeem("cimd_ac_logout").await;
+    assert_eq!(response.status(), 400);
+    let body = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap()["error"],
+        "invalid_grant"
+    );
+    grant.session_id = None;
     grant.code_hash = util::sha256_base64url("ac_old");
     repo.create_cimd_authorization_code(&grant).await.unwrap();
     assert!(!redeem("ac_old").await.status().is_success());

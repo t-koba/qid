@@ -24,7 +24,21 @@ pub(crate) async fn redeem_code<R: Repository>(
     verify_pkce(state, req, client, &auth_code).await?;
     let audiences = resolve_audiences(realm, &auth_code, &scopes, cnf, cimd);
     consume_authorization_code(state, &auth_code).await?;
-    let user = load_authorization_user(state, &auth_code).await?;
+    check_grant_session(
+        state,
+        auth_code.session_id.as_deref(),
+        &auth_code.realm_id,
+        &auth_code.user_id,
+    )
+    .await?;
+    let user = state
+        .repo
+        .get_user_by_id_in_realm(
+            &RealmId::from(auth_code.realm_id.as_str()),
+            &auth_code.user_id,
+        )
+        .await?
+        .ok_or_else(invalid_code)?;
     let audiences = audiences?;
     let (issuer, sub_override) = issuance_identity(realm, client, &user)?;
     let claims = token_issue_claims(&auth_code, code, &audiences, cnf);
@@ -84,6 +98,12 @@ fn code_and_redirect_uri(req: &TokenRequest) -> QidResult<(&str, Option<&str>)> 
     Ok((code, req.redirect_uri.as_deref()))
 }
 
+fn invalid_code() -> QidError {
+    QidError::Unauthorized {
+        message: "invalid code".into(),
+    }
+}
+
 async fn load_authorization_code<R: Repository>(
     state: &SharedState<R>,
     code: &str,
@@ -93,9 +113,7 @@ async fn load_authorization_code<R: Repository>(
         .repo
         .get_authorization_code(&code_hash)
         .await?
-        .ok_or_else(|| QidError::Unauthorized {
-            message: "invalid code".to_string(),
-        })
+        .ok_or_else(invalid_code)
 }
 
 fn validate_code_identity<R: Repository>(
@@ -150,9 +168,7 @@ fn validate_code_identity<R: Repository>(
         || auth_code.realm_id != client.realm_id
         || !identity_matches
     {
-        return Err(QidError::Unauthorized {
-            message: "invalid code".to_string(),
-        });
+        return Err(invalid_code());
     }
     Ok(())
 }
@@ -191,9 +207,7 @@ fn authorize_client_admission<'a, R: Repository>(
                 || req.scope.as_ref().is_some_and(|s| s != &scopes.join(" "))
         })
     {
-        return Err(QidError::Unauthorized {
-            message: "invalid code".into(),
-        });
+        return Err(invalid_code());
     }
     Ok((realm, scopes))
 }
@@ -236,9 +250,7 @@ async fn verify_pkce<R: Repository>(
     auth_code: &AuthorizationCode,
 ) -> QidResult<()> {
     if auth_code.code_challenge.is_none() && client.client_type == ClientType::Public {
-        return Err(QidError::Unauthorized {
-            message: "invalid code".to_string(),
-        });
+        return Err(invalid_code());
     }
     if auth_code.code_challenge.is_none()
         && (auth_code.code_challenge_method.is_some() || req.code_verifier.is_some())
@@ -288,25 +300,6 @@ async fn consume_authorization_code<R: Repository>(
     #[cfg(test)]
     let repo = tests::ObservedAuthCode(repo);
     repo.mark_authorization_code_used(auth_code).await
-}
-
-async fn load_authorization_user<R: Repository>(
-    state: &SharedState<R>,
-    auth_code: &AuthorizationCode,
-) -> QidResult<User> {
-    let user = state
-        .repo
-        .get_user_by_id(&auth_code.user_id)
-        .await?
-        .ok_or_else(|| QidError::NotFound {
-            resource: "user".to_string(),
-        })?;
-    if user.realm_id != auth_code.realm_id {
-        return Err(QidError::Unauthorized {
-            message: "authorization code user realm mismatch".to_string(),
-        });
-    }
-    Ok(user)
 }
 
 fn issuance_identity(

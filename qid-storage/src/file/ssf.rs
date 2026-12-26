@@ -69,15 +69,19 @@ impl SsfRepository for FileRepository {
         let key = ssf_set_replay_key(realm_id, issuer, stream_id, jti);
         self.commit_change(move |store| {
             let replay = &mut store.ssf_set_replay;
-            if replay.get(&key).is_some_and(|exp| *exp > now) {
+            let expired: Vec<_> = replay.extract_if(|_, exp| *exp <= now).collect();
+            let admitted = !replay.contains_key(&key);
+            if admitted {
+                replay.insert(key.clone(), expires_at.min(i64::MAX as u64));
+            } else if expired.is_empty() {
                 return Ok((false, None));
             }
-            let expired: Vec<_> = replay.extract_if(|_, exp| *exp <= now).collect();
-            replay.insert(key.clone(), expires_at.min(i64::MAX as u64));
             Ok((
-                true,
+                admitted,
                 Some(move |store: &mut Store, _| {
-                    store.ssf_set_replay.remove(&key);
+                    if admitted {
+                        store.ssf_set_replay.remove(&key);
+                    }
                     store.ssf_set_replay.extend(expired);
                 }),
             ))

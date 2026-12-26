@@ -136,7 +136,7 @@ async fn concurrent_family_admission_and_logout_share_the_session_lock() {
             authorization_details: None,
             sender_constraint: None,
             issued_at: now,
-            refresh_expires_at: Some(now + 3_600),
+            refresh_expires_at: now + 3_600,
             session_id: Some("session-race".into()),
             pairwise_subject: Some("pairwise-user".into()),
             revoked: false,

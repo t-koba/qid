@@ -5,7 +5,7 @@ use super::*;
 #[tokio::test]
 async fn stage_recovery_leaves_symlinked_stage_dir_foreign_file_alone() {
     let (file, repo) = TestFile::new().await;
-    repo.create_token_family(&family("kept", "h", Some(200)))
+    repo.create_token_family(&family("kept", "h"))
         .await
         .unwrap();
     drop(repo);
@@ -20,7 +20,7 @@ async fn stage_recovery_leaves_symlinked_stage_dir_foreign_file_alone() {
     let _ = std::fs::remove_dir_all(&stage_dir);
     std::os::unix::fs::symlink(&foreign_dir, &stage_dir).unwrap();
     let repo = file.reopen().await;
-    assert_family(&repo, "kept", "h", Some(200)).await;
+    assert_family(&repo, "kept", "h").await;
     let error = repo.save().await.unwrap_err();
     assert!(error.to_string().contains(&stage_dir.display().to_string()));
     assert_eq!(
@@ -43,7 +43,7 @@ async fn stage_recovery_concurrent_swap_leaves_foreign_file_alone() {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     let (file, repo) = TestFile::new().await;
-    repo.create_token_family(&family("kept", "h", Some(200)))
+    repo.create_token_family(&family("kept", "h"))
         .await
         .unwrap();
     drop(repo);
@@ -122,7 +122,7 @@ async fn stage_recovery_concurrent_swap_leaves_foreign_file_alone() {
     for _ in 0..50 {
         replant(&owned_fd);
         let repo = file.reopen().await;
-        assert_family(&repo, "kept", "h", Some(200)).await;
+        assert_family(&repo, "kept", "h").await;
         drop(repo);
         assert_eq!(
             std::fs::read(&foreign_tmp).unwrap(),

@@ -263,7 +263,7 @@ async fn userinfo_verified_claims<R: Repository>(
     {
         return None;
     }
-    let deadline = family.refresh_expires_at?;
+    let deadline = family.refresh_expires_at;
     let now = util::now_seconds();
     if now >= deadline {
         return None;

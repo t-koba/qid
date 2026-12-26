@@ -234,7 +234,7 @@ pub(in crate::sql) struct TokenFamilyRow {
     #[sqlx(try_from = "Option<String>")]
     sender_constraint: StoredOptJson,
     issued_at: i64,
-    refresh_expires_at: Option<i64>,
+    refresh_expires_at: i64,
     session_id: Option<String>,
     pairwise_subject: Option<String>,
     revoked: i64,
@@ -243,7 +243,7 @@ pub(in crate::sql) struct TokenFamilyRow {
 impl TryFrom<TokenFamilyRow> for TokenFamily {
     type Error = QidError;
     fn try_from(row: TokenFamilyRow) -> QidResult<Self> {
-        Ok(Self {
+        let family = Self {
             userinfo_verified_claims: selector(row.userinfo_verified_claims)?,
             id: row.id,
             user_id: row.user_id,
@@ -252,19 +252,21 @@ impl TryFrom<TokenFamilyRow> for TokenFamily {
             realm_id: row.realm_id,
             current_refresh_hash: row.current_refresh_hash,
             scopes: row.scopes.0,
-            auth_time: row.auth_time.map(|value| value as u64),
+            auth_time: row.auth_time.map(super::stored_time).transpose()?,
             acr: row.acr,
             amr: row.amr.0,
             audience: row.audience.0,
             resource: row.resource.0,
             authorization_details: row.authorization_details.0,
             sender_constraint: row.sender_constraint.0,
-            issued_at: row.issued_at as u64,
-            refresh_expires_at: row.refresh_expires_at.map(|value| value as u64),
+            issued_at: super::stored_time(row.issued_at)?,
+            refresh_expires_at: super::stored_time(row.refresh_expires_at)?,
             session_id: row.session_id,
             pairwise_subject: row.pairwise_subject,
-            revoked: row.revoked != 0,
-        })
+            revoked: super::stored_revoked(row.revoked)?,
+        };
+        crate::domain::validate_token_family(&family)?;
+        Ok(family)
     }
 }
 

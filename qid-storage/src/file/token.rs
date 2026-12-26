@@ -24,27 +24,16 @@ impl SelectorExpiry {
         }
     }
     fn add_family(&mut self, family: &TokenFamily) {
-        if family.userinfo_verified_claims.is_some()
-            && let Some(t) = family.refresh_expires_at
-        {
-            self.families.insert((t, family.id.clone()));
-        }
-    }
-    fn unindex(&mut self, family: &TokenFamily) {
-        if family.userinfo_verified_claims.is_some()
-            && let Some(t) = family.refresh_expires_at
-        {
-            self.families.remove(&(t, family.id.clone()));
+        if family.userinfo_verified_claims.is_some() {
+            self.families
+                .insert((family.refresh_expires_at, family.id.clone()));
         }
     }
     pub(super) fn clear_family(&mut self, family: &mut TokenFamily) {
-        self.unindex(family);
-        family.userinfo_verified_claims = None;
-    }
-    fn set_deadline(&mut self, family: &mut TokenFamily, deadline: Option<u64>) {
-        self.unindex(family);
-        family.refresh_expires_at = deadline;
-        self.add_family(family);
+        if family.userinfo_verified_claims.take().is_some() {
+            self.families
+                .remove(&(family.refresh_expires_at, family.id.clone()));
+        }
     }
 }
 
@@ -121,7 +110,7 @@ impl Store {
             self.selectors.add_code(code);
         }
         for family in self.token_families.values() {
-            crate::domain::validate_family_selector(family)?;
+            crate::domain::validate_token_family(family)?;
             self.selectors.add_family(family);
         }
         Ok(())
@@ -358,7 +347,7 @@ impl TokenRepository for FileRepository {
     }
 
     async fn create_token_family(&self, family: &TokenFamily) -> QidResult<()> {
-        crate::domain::validate_family_selector(family)?;
+        crate::domain::validate_token_family(family)?;
         // Serialize creation with immediate rotations so a pending rollback
         // completes before the duplicate check and no incumbent is replaced.
         let save_guard = if self.flush_mode == FileFlushMode::Immediate {
@@ -410,33 +399,25 @@ impl TokenRepository for FileRepository {
         realm_id: &str,
         expected_refresh_hash: &str,
         refresh_hash: &str,
-        refresh_expires_at: u64,
     ) -> QidResult<()> {
-        crate::domain::refresh_deadline(refresh_expires_at)?;
         // Own persistence before validation/mutation, not just before the write:
-        // no other save may snapshot tentative rotation fields before rollback.
+        // no other save may snapshot the tentative hash before rollback.
         let save_guard = if self.flush_mode == FileFlushMode::Immediate {
             Some(self.save_lock.lock().await)
         } else {
             None
         };
         let mut store = self.store.write().await;
-        let Store {
-            selectors,
-            token_families,
-            ..
-        } = &mut *store;
-        let family = token_families
+        let family = store
+            .token_families
             .get_mut(id)
             .filter(|family| family.realm_id == realm_id)
             .ok_or_else(|| QidError::NotFound {
                 resource: crate::domain::resource::token_family(id),
             })?;
         crate::domain::validate_token_family_rotation(family, expected_refresh_hash, refresh_hash)?;
-        let previous_hash = family.current_refresh_hash.clone();
-        let previous_deadline = family.refresh_expires_at;
-        family.current_refresh_hash = refresh_hash.to_string();
-        selectors.set_deadline(family, Some(refresh_expires_at));
+        let previous_hash =
+            std::mem::replace(&mut family.current_refresh_hash, refresh_hash.to_string());
         drop(store);
         #[cfg(test)]
         {
@@ -454,15 +435,9 @@ impl TokenRepository for FileRepository {
         // provide cancellation safety or hide tentative fields from readers.
         if let Err(save_err) = self.flush_store_locked(&save_guard).await {
             let mut store = self.store.write().await;
-            let Store {
-                selectors,
-                token_families,
-                ..
-            } = &mut *store;
-            if let Some(family) = token_families.get_mut(id) {
+            if let Some(family) = store.token_families.get_mut(id) {
                 // Preserve concurrent revocation and other unrelated fields.
                 family.current_refresh_hash = previous_hash;
-                selectors.set_deadline(family, previous_deadline);
             }
             return Err(save_err);
         }

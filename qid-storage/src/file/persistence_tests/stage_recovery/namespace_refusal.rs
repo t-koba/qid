@@ -12,7 +12,7 @@ async fn store_path_inside_stage_namespace_is_refused() {
     {
         let repo_a = family_repo(&path_a).await;
         repo_a
-            .create_token_family(&family("a-kept", "h-a", Some(200)))
+            .create_token_family(&family("a-kept", "h-a"))
             .await
             .unwrap();
     }
@@ -21,7 +21,7 @@ async fn store_path_inside_stage_namespace_is_refused() {
     let seed_path = dir.path().join("seed.json");
     {
         let seed = family_repo(&seed_path).await;
-        seed.create_token_family(&family("b-kept", "h-b", Some(200)))
+        seed.create_token_family(&family("b-kept", "h-b"))
             .await
             .unwrap();
     }
@@ -84,17 +84,17 @@ async fn store_path_inside_stage_namespace_is_refused() {
     std::fs::rename(&a_stage_dir, &moved_dir).unwrap();
     let moved_aside = moved_dir.join("current.tmp");
     let repo_a = FileRepository::new(path_a.to_str().unwrap()).await.unwrap();
-    assert_family(&repo_a, "a-kept", "h-a", Some(200)).await;
+    assert_family(&repo_a, "a-kept", "h-a").await;
     assert_eq!(
         std::fs::read(&moved_aside).unwrap(),
         seed_bytes,
         "moved-aside bytes must survive byte-for-byte"
     );
     repo_a
-        .create_token_family(&family("a-next", "h-a2", None))
+        .create_token_family(&family("a-next", "h-a2"))
         .await
         .unwrap();
-    assert_family(&repo_a, "a-next", "h-a2", None).await;
+    assert_family(&repo_a, "a-next", "h-a2").await;
     assert!(!a_stage_file.exists());
     assert_eq!(
         std::fs::read(&moved_aside).unwrap(),
@@ -103,8 +103,8 @@ async fn store_path_inside_stage_namespace_is_refused() {
     );
     drop(repo_a);
     let reopened_a = FileRepository::new(path_a.to_str().unwrap()).await.unwrap();
-    assert_family(&reopened_a, "a-kept", "h-a", Some(200)).await;
-    assert_family(&reopened_a, "a-next", "h-a2", None).await;
+    assert_family(&reopened_a, "a-kept", "h-a").await;
+    assert_family(&reopened_a, "a-next", "h-a2").await;
     assert_eq!(
         std::fs::read(&moved_aside).unwrap(),
         seed_bytes,
@@ -118,29 +118,29 @@ async fn store_path_inside_stage_namespace_is_refused() {
     let normal_path = dir.path().join("normal").join("b.json");
     let repo_normal = family_repo(&normal_path).await;
     repo_normal
-        .create_token_family(&family("n-kept", "h-n", Some(200)))
+        .create_token_family(&family("n-kept", "h-n"))
         .await
         .unwrap();
-    assert_family(&repo_normal, "n-kept", "h-n", Some(200)).await;
+    assert_family(&repo_normal, "n-kept", "h-n").await;
     drop(repo_normal);
     let reopened = FileRepository::new(normal_path.to_str().unwrap())
         .await
         .unwrap();
-    assert_family(&reopened, "n-kept", "h-n", Some(200)).await;
+    assert_family(&reopened, "n-kept", "h-n").await;
     drop(reopened);
 
     let dot_stage_file = dir.path().join("normal").join("x.stage");
     let repo_dot = family_repo(&dot_stage_file).await;
     repo_dot
-        .create_token_family(&family("x-kept", "h-x", Some(200)))
+        .create_token_family(&family("x-kept", "h-x"))
         .await
         .unwrap();
-    assert_family(&repo_dot, "x-kept", "h-x", Some(200)).await;
+    assert_family(&repo_dot, "x-kept", "h-x").await;
     drop(repo_dot);
     let repo_dot_reopen = FileRepository::new(dot_stage_file.to_str().unwrap())
         .await
         .unwrap();
-    assert_family(&repo_dot_reopen, "x-kept", "h-x", Some(200)).await;
+    assert_family(&repo_dot_reopen, "x-kept", "h-x").await;
 }
 
 #[cfg(unix)]
@@ -155,7 +155,7 @@ async fn store_path_symlink_into_stage_namespace_is_refused() {
     {
         let repo_a = family_repo(&path_a).await;
         repo_a
-            .create_token_family(&family("a-kept", "h-a", Some(200)))
+            .create_token_family(&family("a-kept", "h-a"))
             .await
             .unwrap();
     }
@@ -165,7 +165,7 @@ async fn store_path_symlink_into_stage_namespace_is_refused() {
     let seed_path = dir.path().join("seed.json");
     {
         let seed = family_repo(&seed_path).await;
-        seed.create_token_family(&family("b-kept", "h-b", Some(200)))
+        seed.create_token_family(&family("b-kept", "h-b"))
             .await
             .unwrap();
     }
@@ -216,15 +216,15 @@ async fn store_path_symlink_into_stage_namespace_is_refused() {
     let alias2_path = alias2.join("b.json");
     let repo_alias = family_repo(&alias2_path).await;
     repo_alias
-        .create_token_family(&family("alias-kept", "h-alias", Some(200)))
+        .create_token_family(&family("alias-kept", "h-alias"))
         .await
         .unwrap();
-    assert_family(&repo_alias, "alias-kept", "h-alias", Some(200)).await;
+    assert_family(&repo_alias, "alias-kept", "h-alias").await;
     drop(repo_alias);
     let reopened = FileRepository::new(alias2_path.to_str().unwrap())
         .await
         .unwrap();
-    assert_family(&reopened, "alias-kept", "h-alias", Some(200)).await;
+    assert_family(&reopened, "alias-kept", "h-alias").await;
     drop(reopened);
     std::fs::remove_file(&alias2).unwrap();
 }

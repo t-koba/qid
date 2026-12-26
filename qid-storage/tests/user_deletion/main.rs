@@ -160,7 +160,7 @@ async fn seed(repo: &impl Repository) {
             authorization_details: None,
             sender_constraint: None,
             issued_at: 100,
-            refresh_expires_at: Some(1000),
+            refresh_expires_at: 1000,
             session_id: session.map(Into::into),
             pairwise_subject: None,
             revoked: false,

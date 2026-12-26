@@ -128,7 +128,7 @@ fn refresh_test_family(
     refresh_jti: &str,
     scopes: &[&str],
     issued_at: u64,
-    deadline: Option<u64>,
+    deadline: u64,
 ) -> TokenFamily {
     let client_id = &client.client_id;
     TokenFamily {
@@ -190,7 +190,7 @@ async fn family_hash(repo: &std::sync::Arc<FileRepository>, id: &str) -> String 
 async fn setup_refresh_case(
     tag: &str,
     issued_at: u64,
-    deadline: Option<u64>,
+    deadline: u64,
     session_absolute: Option<u64>,
 ) -> (
     std::sync::Arc<SharedState<FileRepository>>,

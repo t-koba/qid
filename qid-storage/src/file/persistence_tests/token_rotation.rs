@@ -4,13 +4,13 @@ use super::support::*;
 #[tokio::test]
 async fn failed_rotation_cannot_leak_into_another_save() {
     let (file, repo) = TestFile::new().await;
-    repo.create_token_family(&family("rotating", "old", Some(200)))
+    repo.create_token_family(&family("rotating", "old"))
         .await
         .unwrap();
-    repo.create_token_family(&family("unrelated", "other", None))
+    repo.create_token_family(&family("unrelated", "other"))
         .await
         .unwrap();
-    repo.create_token_family(&family("saved-first", "first", None))
+    repo.create_token_family(&family("saved-first", "first"))
         .await
         .unwrap();
     {
@@ -23,7 +23,7 @@ async fn failed_rotation_cannot_leak_into_another_save() {
         tokio::pin!(first_save);
         assert_pending(first_save.as_mut()).await;
         let rotation =
-            repo.update_token_family_refresh_hash("rotating", "test", "old", "tentative", 300);
+            repo.update_token_family_refresh_hash("rotating", "test", "old", "tentative");
         tokio::pin!(rotation);
         assert_pending(rotation.as_mut()).await;
         drop(guard);
@@ -32,11 +32,11 @@ async fn failed_rotation_cannot_leak_into_another_save() {
         mutated.await.unwrap();
 
         // Inspect the file, not live state: with mutation before save_lock the
-        // unrelated save above would have persisted the tentative refresh fields.
+        // unrelated save above would have persisted the tentative hash.
         let persisted = decode_current_store_bytes(&tokio::fs::read(&file.0).await.unwrap());
         let saved_family = &persisted.token_families["rotating"];
         assert_eq!(saved_family.current_refresh_hash, "old");
-        assert_eq!(saved_family.refresh_expires_at, Some(200));
+        assert_eq!(saved_family.refresh_expires_at, 200);
         assert!(persisted.token_families["saved-first"].revoked);
 
         // Arm failure only after the unrelated save has completed, so it cannot
@@ -47,7 +47,7 @@ async fn failed_rotation_cannot_leak_into_another_save() {
         reached.await.unwrap();
         assert!(repo.save_lock.try_lock().is_err());
         // Reads are not isolated from tentative state; only persistence is.
-        assert_family(&repo, "rotating", "tentative", Some(300)).await;
+        assert_family(&repo, "rotating", "tentative").await;
 
         let unrelated = repo.revoke_token_family("unrelated", "test");
         let revocation = repo.revoke_token_family("rotating", "test");
@@ -70,7 +70,7 @@ async fn failed_rotation_cannot_leak_into_another_save() {
         );
 
         // Force rollback itself to yield: ownership must extend past the failed
-        // flush until it can reacquire store and restore just the two fields.
+        // flush until it can reacquire store and restore just the hash.
         let reader = repo.store.read().await;
         resume.send(()).unwrap();
         assert_pending(rotation.as_mut()).await;
@@ -79,11 +79,11 @@ async fn failed_rotation_cannot_leak_into_another_save() {
         let error = complete(rotation).await.unwrap_err();
         assert!(error.to_string().contains("injected persistence failure"));
         // Rollback happens before waiting saves can acquire the lock.
-        assert_family(&repo, "rotating", "old", Some(200)).await;
+        assert_family(&repo, "rotating", "old").await;
         complete(unrelated).await.unwrap();
         complete(revocation).await.unwrap();
     }
-    assert_family(&repo, "rotating", "old", Some(200)).await;
+    assert_family(&repo, "rotating", "old").await;
     for id in ["saved-first", "unrelated"] {
         assert!(repo.get_token_family(id).await.unwrap().unwrap().revoked);
     }
@@ -96,7 +96,7 @@ async fn failed_rotation_cannot_leak_into_another_save() {
     );
     drop(repo);
     let reopened = file.reopen().await;
-    assert_family(&reopened, "rotating", "old", Some(200)).await;
+    assert_family(&reopened, "rotating", "old").await;
     assert!(
         reopened
             .get_token_family("saved-first")
@@ -126,7 +126,7 @@ async fn failed_rotation_cannot_leak_into_another_save() {
 #[tokio::test]
 async fn selector_expiry_survives_reopen_rotation_and_cleanup_failure() {
     let (file, repo) = TestFile::new().await;
-    let mut grant = family("selected", "old", Some(200));
+    let mut grant = family("selected", "old");
     grant.userinfo_verified_claims = Some(serde_json::from_str("{}").unwrap());
     repo.create_token_family(&grant).await.unwrap();
     drop(repo);
@@ -135,7 +135,7 @@ async fn selector_expiry_survives_reopen_rotation_and_cleanup_failure() {
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::write(&tmp, b"block").unwrap();
     assert!(
-        repo.update_token_family_refresh_hash("selected", "test", "old", "next", 300)
+        repo.update_token_family_refresh_hash("selected", "test", "old", "next")
             .await
             .is_err()
     );
@@ -173,7 +173,7 @@ async fn selector_expiry_survives_reopen_rotation_and_cleanup_failure() {
     grant.id = "reused".into();
     repo.create_token_family(&grant).await.unwrap();
     repo.delete_user(&grant.user_id, None).await.unwrap();
-    grant.refresh_expires_at = Some(300);
+    grant.refresh_expires_at = 300;
     repo.create_token_family(&grant).await.unwrap();
     assert_eq!(
         repo.cleanup_expired_verified_claims_selectors(200, 1)
@@ -192,38 +192,37 @@ async fn selector_expiry_survives_reopen_rotation_and_cleanup_failure() {
 #[tokio::test]
 async fn same_id_creation_refuses_after_rotation_rollback() {
     let (file, repo) = TestFile::new().await;
-    repo.create_token_family(&family("same", "old", None))
+    repo.create_token_family(&family("same", "old"))
         .await
         .unwrap();
-    let mut replacement = family("same", "replacement", Some(900));
+    let mut replacement = family("same", "replacement");
     replacement.user_id = "replacement-user".to_string();
     {
         let (reached, resume) = fail_next_flush(&repo);
-        let rotation =
-            repo.update_token_family_refresh_hash("same", "test", "old", "tentative", 300);
+        let rotation = repo.update_token_family_refresh_hash("same", "test", "old", "tentative");
         tokio::pin!(rotation);
         assert_pending(rotation.as_mut()).await;
         reached.await.unwrap();
         let create = repo.create_token_family(&replacement);
         tokio::pin!(create);
         assert_pending(create.as_mut()).await;
-        assert_family(&repo, "same", "tentative", Some(300)).await;
+        assert_family(&repo, "same", "tentative").await;
         resume.send(()).unwrap();
         assert!(complete(rotation).await.is_err());
-        assert_family(&repo, "same", "old", None).await;
+        assert_family(&repo, "same", "old").await;
         assert!(matches!(
             complete(create).await,
             Err(QidError::Storage { .. })
         ));
     }
-    assert_family(&repo, "same", "old", None).await;
+    assert_family(&repo, "same", "old").await;
     // The refused creation leaves the incumbent usable for a real rotation.
-    repo.update_token_family_refresh_hash("same", "test", "old", "next", 400)
+    repo.update_token_family_refresh_hash("same", "test", "old", "next")
         .await
         .unwrap();
     drop(repo);
     let reopened = file.reopen().await;
-    assert_family(&reopened, "same", "next", Some(400)).await;
+    assert_family(&reopened, "same", "next").await;
     assert_eq!(
         reopened
             .get_token_family("same")
@@ -238,7 +237,7 @@ async fn same_id_creation_refuses_after_rotation_rollback() {
 #[tokio::test]
 async fn interval_rotation_marks_dirty_and_survives_flush_failure() {
     let (file, mut repo) = TestFile::new().await;
-    repo.create_token_family(&family("interval", "old", None))
+    repo.create_token_family(&family("interval", "old"))
         .await
         .unwrap();
     // Exercise Interval save behavior with manually driven flushes, without
@@ -248,7 +247,7 @@ async fn interval_rotation_marks_dirty_and_survives_flush_failure() {
     {
         // Neither interval create nor rotation should wait for save_lock.
         let _guard = repo.save_lock.lock().await;
-        complete(repo.create_token_family(&family("interval-second", "replacement", Some(200))))
+        complete(repo.create_token_family(&family("interval-second", "replacement")))
             .await
             .unwrap();
         complete(repo.update_token_family_refresh_hash(
@@ -256,13 +255,12 @@ async fn interval_rotation_marks_dirty_and_survives_flush_failure() {
             "test",
             "replacement",
             "new",
-            300,
         ))
         .await
         .unwrap();
     }
     assert!(repo.dirty.load(Ordering::Acquire));
-    assert_family(&repo, "interval-second", "new", Some(300)).await;
+    assert_family(&repo, "interval-second", "new").await;
     {
         let flush = repo.flush();
         tokio::pin!(flush);
@@ -272,12 +270,12 @@ async fn interval_rotation_marks_dirty_and_survives_flush_failure() {
         assert!(complete(flush).await.is_err());
     }
     assert!(repo.dirty.load(Ordering::Acquire));
-    assert_family(&repo, "interval-second", "new", Some(300)).await;
+    assert_family(&repo, "interval-second", "new").await;
     complete(repo.flush()).await.unwrap();
     assert!(!repo.dirty.load(Ordering::Acquire));
     drop(repo);
     let reopened = file.reopen().await;
-    assert_family(&reopened, "interval-second", "new", Some(300)).await;
+    assert_family(&reopened, "interval-second", "new").await;
 }
 
 #[tokio::test]

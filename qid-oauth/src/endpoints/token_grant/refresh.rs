@@ -16,7 +16,12 @@ pub async fn refresh_token_grant<R: Repository>(
     check_refresh_family_revoked(&family)?;
 
     let now = qid_core::util::now_seconds();
-    let refresh_deadline = refresh_family_deadline(state, &family, now)?;
+    let refresh_deadline = family.refresh_expires_at;
+    if now >= refresh_deadline {
+        return Err(QidError::Unauthorized {
+            message: "refresh token family expired".into(),
+        });
+    }
     check_refresh_family_session(state, &family, now).await?;
     let expected_hash = verify_refresh_reuse(state, &family, &refresh_jti).await?;
 
@@ -43,7 +48,6 @@ pub async fn refresh_token_grant<R: Repository>(
         authenticated_client,
         &expected_hash,
         &new_hash,
-        refresh_deadline,
     )
     .await?;
 
@@ -186,31 +190,6 @@ fn check_refresh_family_revoked(family: &TokenFamily) -> QidResult<()> {
         });
     }
     Ok(())
-}
-
-fn refresh_family_deadline<R: Repository>(
-    state: &SharedState<R>,
-    family: &TokenFamily,
-    now: u64,
-) -> QidResult<u64> {
-    // RFC 10017 section 6.3.2.3: rotation must not extend a token past the
-    // initial expiration. The deadline persists with the family so later TTL
-    // changes cannot extend existing grants; the rotation write pins legacy
-    // families without one to issued_at plus the realm TTL.
-    let refresh_deadline = match family.refresh_expires_at {
-        Some(deadline) => deadline,
-        None => checked_token_expiry(
-            family.issued_at,
-            token_ttl(state, &family.realm_id).refresh_token_ttl_seconds,
-            "refresh token",
-        )?,
-    };
-    if now >= refresh_deadline {
-        return Err(QidError::Unauthorized {
-            message: "refresh token family expired".to_string(),
-        });
-    }
-    Ok(refresh_deadline)
 }
 
 async fn check_refresh_family_session<R: Repository>(
@@ -463,7 +442,6 @@ async fn rotate_refresh_hash<R: Repository>(
     authenticated_client: &Client,
     expected_hash: &str,
     new_hash: &str,
-    refresh_deadline: u64,
 ) -> QidResult<()> {
     // Atomically consume the presented refresh hash before issuing anything:
     // only one overlapping redemption can win; the loser is handled as reuse
@@ -477,7 +455,6 @@ async fn rotate_refresh_hash<R: Repository>(
             &authenticated_client.realm_id,
             expected_hash,
             new_hash,
-            refresh_deadline,
         )
         .await
     {
@@ -589,7 +566,7 @@ fn build_refresh_response(
 ) -> TokenResponse {
     // Report what enforcement signed, sampled at response generation (not
     // the rotation-start `now`): signed_refresh_exp is the exp actually
-    // signed above and refresh_deadline already pins legacy families.
+    // signed above and refresh_deadline is fixed at issuance.
     let response_now = qid_core::util::now_seconds();
     let (refresh_token_timeout, authorization_expires_in) =
         qid_crypto::jwt::refresh_expiration_values(

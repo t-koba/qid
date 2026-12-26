@@ -24,7 +24,7 @@ async fn refresh_reuse_triggers_family_revocation() {
         "original-jti",
         &["api"],
         now,
-        Some(now + 86_400),
+        now + 86_400,
     );
     repo.create_token_family(&family).await.unwrap();
 
@@ -65,7 +65,7 @@ async fn refresh_preserves_original_scope_ceiling_file() {
         "scope-file-jti-1",
         &["read", "profile"],
         now,
-        Some(now + 86_400),
+        now + 86_400,
     );
     repo.create_token_family(&family).await.unwrap();
 
@@ -109,23 +109,23 @@ async fn refresh_preserves_original_scope_ceiling_file() {
         .unwrap();
     assert_eq!(retry.scope.as_deref(), Some("read profile"));
 
-    let legacy = refresh_test_family(
-        "scope-legacy-family",
+    let minimal = refresh_test_family(
+        "scope-minimal-family",
         &user.id.clone(),
         &client,
-        "scope-legacy-jti",
+        "scope-minimal-jti",
         &[],
         now,
-        None,
+        now + 86_400,
     );
-    repo.create_token_family(&legacy).await.unwrap();
-    let legacy_token = signed_refresh(&state, &legacy, "scope-legacy-jti").await;
-    let err = grant_refresh(&state, legacy_token, &client, None, None)
+    repo.create_token_family(&minimal).await.unwrap();
+    let minimal_token = signed_refresh(&state, &minimal, "scope-minimal-jti").await;
+    let err = grant_refresh(&state, minimal_token, &client, None, None)
         .await
         .unwrap_err();
     assert!(
         matches!(err, QidError::Unauthorized { .. }),
-        "legacy family without scope ceiling must fail closed, got {err:?}"
+        "minimal family without scope ceiling must fail closed, got {err:?}"
     );
 }
 
@@ -153,7 +153,7 @@ async fn refresh_preserves_original_authentication_context_file() {
         "auth-file-jti-1",
         &["openid"],
         now - 3600,
-        Some(now + 86_400),
+        now + 86_400,
     );
     family.auth_time = Some(original_auth_time);
     family.acr = Some("urn:qid:acr:password".to_string());
@@ -185,42 +185,26 @@ async fn refresh_preserves_original_authentication_context_file() {
     assert_eq!(stored.acr.as_deref(), Some("urn:qid:acr:password"));
     assert_eq!(stored.amr, vec!["pwd".to_string()]);
 
-    let legacy = refresh_test_family(
-        "auth-legacy-family",
+    let minimal = refresh_test_family(
+        "auth-minimal-family",
         &user.id.clone(),
         &client,
-        "auth-legacy-jti",
+        "auth-minimal-jti",
         &["openid"],
         now,
-        None,
+        now + 86_400,
     );
-    repo.create_token_family(&legacy).await.unwrap();
-    let legacy_token = signed_refresh(&state, &legacy, "auth-legacy-jti").await;
-    let legacy_refreshed = grant_refresh(&state, legacy_token, &client, None, None)
+    repo.create_token_family(&minimal).await.unwrap();
+    let minimal_token = signed_refresh(&state, &minimal, "auth-minimal-jti").await;
+    let minimal_refreshed = grant_refresh(&state, minimal_token, &client, None, None)
         .await
         .unwrap();
-    let legacy_claims = state
+    let minimal_claims = state
         .signer
-        .decode_signature_only(&legacy_refreshed.access_token)
+        .decode_signature_only(&minimal_refreshed.access_token)
         .unwrap()
         .claims;
-    assert!(!legacy_claims.extra.contains_key("auth_time"));
-    assert!(!legacy_claims.extra.contains_key("acr"));
-    assert!(!legacy_claims.extra.contains_key("amr"));
-}
-
-#[tokio::test]
-async fn refresh_pins_legacy_family_deadline_on_first_rotation() {
-    // Families predating the deadline persist none; the first rotation
-    // pins issued_at plus the realm TTL so later TTL changes cannot
-    // extend them.
-    let now = util::now_seconds();
-    let issued_at = now - 100;
-    let (state, repo, client, family, token_1) =
-        setup_refresh_case("legacy-pin", issued_at, None, None).await;
-    grant_refresh(&state, token_1, &client, None, None)
-        .await
-        .unwrap();
-    let pinned = get_family(&repo, &family.id).await;
-    assert_eq!(pinned.refresh_expires_at, Some(issued_at + 86_400));
+    assert!(!minimal_claims.extra.contains_key("auth_time"));
+    assert!(!minimal_claims.extra.contains_key("acr"));
+    assert!(!minimal_claims.extra.contains_key("amr"));
 }

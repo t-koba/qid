@@ -25,7 +25,7 @@ async fn refresh_rejects_foreign_authenticated_caller_without_consuming() {
         "owner-jti-1",
         &["openid"],
         now,
-        Some(now + 86_400),
+        now + 86_400,
     );
     repo.create_token_family(&family).await.unwrap();
 
@@ -245,7 +245,7 @@ async fn initial_issuance_caps_access_at_family_deadline() {
             .unwrap(),
     )
     .await;
-    let deadline = stored.refresh_expires_at.unwrap();
+    let deadline = stored.refresh_expires_at;
     assert_eq!(deadline, stored.issued_at + 3600);
     assert_eq!(assert_access_lifetime(&state, &issued).await, deadline);
 }
@@ -336,7 +336,7 @@ async fn initial_issuance_reports_refresh_expiration_values() {
         .unwrap()
         .to_string();
     let stored = get_family(&repo, &family_id).await;
-    let deadline = stored.refresh_expires_at.unwrap();
+    let deadline = stored.refresh_expires_at;
     assert_eq!(deadline, stored.issued_at + ttl);
     assert_eq!(
         decode_exp(&state, issued.refresh_token.as_ref().unwrap()),

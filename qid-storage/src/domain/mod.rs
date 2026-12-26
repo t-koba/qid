@@ -132,8 +132,7 @@ pub fn validate_token_family_rotation(
     if family.current_refresh_hash != expected_refresh_hash {
         return Err(refresh_token_consumed(&family.id));
     }
-    if new_refresh_hash == expected_refresh_hash || family.current_refresh_hash == new_refresh_hash
-    {
+    if new_refresh_hash == expected_refresh_hash {
         return Err(QidError::Conflict {
             message: format!("token family {} refresh hash reuse detected", family.id),
         });
@@ -507,24 +506,17 @@ pub(crate) fn validate_code_selectors(code: &AuthorizationCode) -> QidResult<()>
     Ok(())
 }
 
-pub(crate) fn validate_family_selector(family: &TokenFamily) -> QidResult<()> {
-    if family.userinfo_verified_claims.is_some()
-        && (family.revoked
-            || family
-                .refresh_expires_at
-                .is_none_or(|t| i64::try_from(t).is_err()))
+pub(crate) fn validate_token_family(family: &TokenFamily) -> QidResult<()> {
+    if family.issued_at >= family.refresh_expires_at
+        || !timestamp_fits_signed(family.refresh_expires_at)
+        || !family.auth_time.is_none_or(timestamp_fits_signed)
+        || (family.revoked && family.userinfo_verified_claims.is_some())
     {
         return Err(QidError::Storage {
-            message: "selector requires an unrevoked family with a finite deadline".into(),
+            message: "invalid token family lifetime or selector".into(),
         });
     }
     Ok(())
-}
-
-pub(crate) fn refresh_deadline(t: u64) -> QidResult<i64> {
-    i64::try_from(t).map_err(|_| QidError::Storage {
-        message: "invalid refresh deadline".into(),
-    })
 }
 
 pub(crate) fn validate_iga_access_request_status(status: &str) -> QidResult<()> {

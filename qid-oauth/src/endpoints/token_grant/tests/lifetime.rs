@@ -51,7 +51,7 @@ async fn refresh_rotation_never_extends_past_initial_deadline() {
     let now = util::now_seconds();
     let deadline = now + 2600;
     let (state, _, client, _, token_1) =
-        setup_refresh_case("deadline", now - 1000, Some(deadline), None).await;
+        setup_refresh_case("deadline", now - 1000, deadline, None).await;
     let before_refresh = util::now_seconds();
     let rotated = grant_refresh(&state, token_1, &client, None, None)
         .await
@@ -74,7 +74,7 @@ async fn refresh_rejects_expired_family_without_rotating() {
     // rotating the hash, and expiry alone revokes nothing.
     let now = util::now_seconds();
     let (state, repo, client, family, token) =
-        setup_refresh_case("expired", now - 90000, Some(now - 10), None).await;
+        setup_refresh_case("expired", now - 90000, now - 10, None).await;
     let before = family.current_refresh_hash.clone();
     let err = grant_refresh(&state, token, &client, None, None)
         .await
@@ -98,7 +98,7 @@ async fn rotation_near_deadline_shrinks_both_values() {
     let now = util::now_seconds();
     let deadline = now + 600;
     let (state, _, client, _, token) =
-        setup_refresh_case("near-deadline", now - 100, Some(deadline), None).await;
+        setup_refresh_case("near-deadline", now - 100, deadline, None).await;
     let before = util::now_seconds();
     let rotated = grant_refresh(&state, token, &client, None, None)
         .await
@@ -131,8 +131,7 @@ async fn rotation_mid_life_reports_full_idle_window() {
         .tokens
         .refresh_token_ttl_seconds;
     let deadline = now + ttl + 10_000;
-    let (state, _, client, _, token) =
-        setup_refresh_case("mid-life", now, Some(deadline), None).await;
+    let (state, _, client, _, token) = setup_refresh_case("mid-life", now, deadline, None).await;
     let before = util::now_seconds();
     let rotated = grant_refresh(&state, token, &client, None, None)
         .await

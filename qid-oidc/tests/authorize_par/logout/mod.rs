@@ -50,7 +50,7 @@ async fn create_logout_participation(
             authorization_details: None,
             sender_constraint: None,
             issued_at,
-            refresh_expires_at: Some(issued_at + 3_600),
+            refresh_expires_at: issued_at + 3_600,
             session_id: Some(session_id.into()),
             pairwise_subject: pairwise_subject.map(str::to_owned),
             revoked: false,

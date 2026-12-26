@@ -120,7 +120,7 @@ pub async fn issue_token_pair<R: Repository>(
         authorization_details: claims.authorization_details.cloned(),
         sender_constraint: claims.cnf.cloned(),
         issued_at: now,
-        refresh_expires_at: Some(refresh_expires_at),
+        refresh_expires_at,
         session_id: claims.session_id.map(ToOwned::to_owned),
         pairwise_subject: pairwise_subject.map(ToOwned::to_owned),
         revoked: false,

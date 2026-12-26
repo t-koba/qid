@@ -70,14 +70,14 @@ async fn assert_scope(repo: &impl Repository) {
         authorization_details: Some(serde_json::json!([{"type": "example"}])),
         sender_constraint: Some(serde_json::json!({"jkt": "thumbprint"})),
         issued_at: 100,
-        refresh_expires_at: Some(200),
+        refresh_expires_at: 200,
         session_id: Some("session-b".into()),
         pairwise_subject: Some("pairwise-user-a".into()),
         revoked: false,
     };
     assert!(!format!("{expected:?}").contains("private_info"));
     let mut unbounded = expected.clone();
-    unbounded.refresh_expires_at = None;
+    unbounded.refresh_expires_at = u64::MAX;
     assert!(repo.create_token_family(&unbounded).await.is_err());
     repo.create_token_family(&expected).await.unwrap();
     assert_eq!(
@@ -97,7 +97,7 @@ async fn assert_scope(repo: &impl Repository) {
     );
     let mut duplicate = expected.clone();
     duplicate.current_refresh_hash = "other".into();
-    duplicate.refresh_expires_at = Some(400);
+    duplicate.refresh_expires_at = 400;
     assert!(matches!(
         repo.create_token_family(&duplicate).await,
         Err(QidError::Storage { .. })
@@ -107,19 +107,18 @@ async fn assert_scope(repo: &impl Repository) {
     // Same-owner reuse and CAS misses remain conflicts, not missing families.
     for (old, new) in [("hash", "hash"), ("stale", "new")] {
         assert!(matches!(
-            repo.update_token_family_refresh_hash(&expected.id, "b", old, new, 300)
+            repo.update_token_family_refresh_hash(&expected.id, "b", old, new)
                 .await,
             Err(QidError::Conflict { .. })
         ));
         assert_row(repo, &expected).await;
     }
-    repo.update_token_family_refresh_hash(&expected.id, "b", "hash", "rotated", 300)
+    repo.update_token_family_refresh_hash(&expected.id, "b", "hash", "rotated")
         .await
         .unwrap();
     expected.current_refresh_hash = "rotated".into();
-    expected.refresh_expires_at = Some(300);
     assert_eq!(
-        repo.cleanup_expired_verified_claims_selectors(200, 1)
+        repo.cleanup_expired_verified_claims_selectors(199, 1)
             .await
             .unwrap(),
         0
@@ -142,7 +141,7 @@ async fn assert_scope(repo: &impl Repository) {
     }
     for count in [1, 1, 0] {
         assert_eq!(
-            repo.cleanup_expired_verified_claims_selectors(300, 1)
+            repo.cleanup_expired_verified_claims_selectors(200, 1)
                 .await
                 .unwrap(),
             count
@@ -152,7 +151,7 @@ async fn assert_scope(repo: &impl Repository) {
     assert_row(repo, &expired).await;
     assert_rotation_misses(repo, &expected).await;
     assert!(matches!(
-        repo.update_token_family_refresh_hash(&expected.id, "b", "rotated", "next", 400)
+        repo.update_token_family_refresh_hash(&expected.id, "b", "rotated", "next")
             .await,
         Err(QidError::Conflict { .. })
     ));
@@ -169,7 +168,7 @@ async fn assert_concurrent_rotation(repo: &impl Repository, template: &TokenFami
     let mut racing = template.clone();
     racing.id = "family-race".into();
     racing.current_refresh_hash = "initial-race-hash".into();
-    racing.refresh_expires_at = Some(300);
+    racing.refresh_expires_at = 300;
     racing.revoked = false;
     repo.create_token_family(&racing).await.unwrap();
 
@@ -178,26 +177,33 @@ async fn assert_concurrent_rotation(repo: &impl Repository, template: &TokenFami
             &racing.id,
             &racing.realm_id,
             &racing.current_refresh_hash,
-            "successor-a",
-            400,
+            "successor-a"
         ),
         repo.update_token_family_refresh_hash(
             &racing.id,
             &racing.realm_id,
             &racing.current_refresh_hash,
-            "successor-b",
-            401,
+            "successor-b"
         )
     );
-    let (winner, expires_at) = match (first, second) {
-        (Ok(()), Err(QidError::Conflict { .. })) => ("successor-a", 400),
-        (Err(QidError::Conflict { .. }), Ok(())) => ("successor-b", 401),
+    let winner = match (first, second) {
+        (Ok(()), Err(QidError::Conflict { .. })) => "successor-a",
+        (Err(QidError::Conflict { .. }), Ok(())) => "successor-b",
         (first, second) => {
             panic!("expected exactly one refresh rotation to win: {first:?}, {second:?}")
         }
     };
+    assert!(matches!(
+        repo.update_token_family_refresh_hash(
+            &racing.id,
+            &racing.realm_id,
+            &racing.current_refresh_hash,
+            "stale"
+        )
+        .await,
+        Err(QidError::Conflict { .. })
+    ));
     racing.current_refresh_hash = winner.into();
-    racing.refresh_expires_at = Some(expires_at);
     assert_row(repo, &racing).await;
 }
 
@@ -210,8 +216,15 @@ async fn assert_row(repo: &impl Repository, expected: &TokenFamily) {
 
 #[tokio::test]
 async fn token_family_revocation_and_rotation_are_realm_bound_file_and_sql() {
-    let sql = support::sql_repo().await;
+    let (sql, url) = support::sql_repo_with_url().await;
     assert_scope(&sql).await;
+    let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
+    sqlx::query("UPDATE token_families SET refresh_expires_at = -1 WHERE id = 'family-race'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(sql.get_token_family("family-race").await.is_err());
+    pool.close().await;
     sql.close().await;
     let (file, path) = support::file_repo_with_path("token-family-scope").await;
     assert_scope(&file).await;
@@ -244,7 +257,7 @@ async fn assert_rotation_misses(repo: &impl Repository, expected: &TokenFamily) 
             ("stale", "stale"),
         ] {
             let result = repo
-                .update_token_family_refresh_hash(id, realm, old, new, 999)
+                .update_token_family_refresh_hash(id, realm, old, new)
                 .await;
             assert!(
                 matches!(result, Err(QidError::NotFound { .. })),

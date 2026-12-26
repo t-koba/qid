@@ -251,7 +251,7 @@ impl TokenRepository for SqlRepository {
     }
 
     async fn create_token_family(&self, family: &TokenFamily) -> QidResult<()> {
-        crate::domain::validate_family_selector(family)?;
+        crate::domain::validate_token_family(family)?;
         let mut transaction = self.pool.begin().await.map_err(storage_to_qid_error)?;
         if let Some(session_id) = family.session_id.as_deref() {
             // The session lock is shared with RP logout. Admit the family only
@@ -308,7 +308,7 @@ impl TokenRepository for SqlRepository {
         )
         .bind(family.sender_constraint.as_ref().map(|value| value.to_string()))
         .bind(family.issued_at as i64)
-        .bind(family.refresh_expires_at.map(|value| value as i64))
+        .bind(family.refresh_expires_at as i64)
         .bind(&family.session_id)
         .bind(&family.pairwise_subject)
         .bind(family.revoked as i64)
@@ -345,14 +345,11 @@ impl TokenRepository for SqlRepository {
         realm_id: &str,
         expected_refresh_hash: &str,
         refresh_hash: &str,
-        refresh_expires_at: u64,
     ) -> QidResult<()> {
-        let deadline = crate::domain::refresh_deadline(refresh_expires_at)?;
         let result = sqlx::query(
-            "UPDATE token_families SET current_refresh_hash = $1, refresh_expires_at = $2 WHERE id = $3 AND realm_id = $5 AND current_refresh_hash = $4 AND revoked = 0 AND $1 <> $4",
+            "UPDATE token_families SET current_refresh_hash = $1 WHERE id = $2 AND realm_id = $4 AND current_refresh_hash = $3 AND revoked = 0 AND $1 <> $3",
         )
         .bind(refresh_hash)
-        .bind(deadline)
         .bind(id)
         .bind(expected_refresh_hash)
         .bind(realm_id)

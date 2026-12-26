@@ -26,7 +26,6 @@ impl<R: TokenRepository> ObservedRotation<'_, R> {
         realm_id: &str,
         expected_hash: &str,
         new_hash: &str,
-        deadline: u64,
     ) -> QidResult<()> {
         let action = ROTATION_PROBE.with(|probe| {
             probe.borrow_mut().as_mut().map(|probe| {
@@ -42,7 +41,7 @@ impl<R: TokenRepository> ObservedRotation<'_, R> {
             });
         }
         self.0
-            .update_token_family_refresh_hash(id, realm_id, expected_hash, new_hash, deadline)
+            .update_token_family_refresh_hash(id, realm_id, expected_hash, new_hash)
             .await
     }
 }
@@ -71,7 +70,7 @@ async fn refresh_rotation_observes_validated_client_realm_and_does_not_revoke_on
             "original-jti",
             &["api"],
             now,
-            Some(now + 3600),
+            now + 3600,
         );
         expected.realm_id = client.realm_id.clone();
         repo.create_token_family(&expected).await.unwrap();

@@ -73,7 +73,7 @@ where
             authorization_details: None,
             sender_constraint: None,
             issued_at: 100,
-            refresh_expires_at: Some(200),
+            refresh_expires_at: 200,
             session_id: None,
             pairwise_subject: None,
             revoked: false,
@@ -93,15 +93,9 @@ where
             .expect("create refresh family failed");
     }
     // The old family is live before the registration is deleted.
-    repo.update_token_family_refresh_hash(
-        &old_family.id,
-        realm.as_str(),
-        "old",
-        "old-rotated",
-        200,
-    )
-    .await
-    .expect("rotate live family before delete failed");
+    repo.update_token_family_refresh_hash(&old_family.id, realm.as_str(), "old", "old-rotated")
+        .await
+        .expect("rotate live family before delete failed");
 
     // Neither a foreign realm nor a missing record ID ends any family.
     repo.delete_client(&other_realm, &old.id)
@@ -153,7 +147,6 @@ where
             realm.as_str(),
             "old-rotated",
             "after-delete",
-            200,
         )
         .await
         .expect_err("a deleted client's refresh credential must stay invalid");
@@ -179,7 +172,7 @@ where
     repo.create_token_family(&fresh)
         .await
         .expect("create fresh family failed");
-    repo.update_token_family_refresh_hash(&fresh.id, realm.as_str(), "fresh", "fresh-rotated", 200)
+    repo.update_token_family_refresh_hash(&fresh.id, realm.as_str(), "fresh", "fresh-rotated")
         .await
         .expect("fresh family of the recreated client must rotate");
     assert!(
@@ -204,7 +197,6 @@ where
             realm_id.as_str(),
             old_hash,
             expected_hash,
-            200,
         )
         .await
         .expect("unrelated family must keep rotating after client deletion");

@@ -120,7 +120,7 @@ async fn reregistered_client_cannot_refresh_deleted_client_family() {
         "reuse-jti-1",
         &["api"],
         now,
-        Some(now + 3600),
+        now + 3600,
     );
     family.session_id = None;
     repo.create_token_family(&family).await.unwrap();

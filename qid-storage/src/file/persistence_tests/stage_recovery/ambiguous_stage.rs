@@ -18,7 +18,7 @@ async fn ambiguous_stage_is_never_claimed_or_reclaimed() {
             std::fs::write(&owner, bytes).unwrap();
         }
         let err = repo
-            .create_token_family(&family("blocked", "h", None))
+            .create_token_family(&family("blocked", "h"))
             .await
             .unwrap_err();
         assert!(

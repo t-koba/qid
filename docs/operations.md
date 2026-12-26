@@ -47,6 +47,15 @@ This is deliberate. qid will not silently overwrite persisted identity objects f
 
 ## Storage and Migration
 
+Refresh families require an original `refresh_expires_at` later than `issued_at`.
+Before upgrading, stop writers and back up the store. Check `token_families`
+(SQL or the file document's `store.token_families`) for missing, null or invalid
+expiry times. Never infer deadlines from current TTL settings. If the original
+expiry cannot be established, retire those grants offline: remove their linked
+`access_tokens` by `family_id` and the affected families together, in one SQL
+transaction or atomic file replacement. Preserve audit records. Verify the store
+before restarting; affected clients must obtain new grants.
+
 Backend selection:
 
 - `sqlite:*` or `postgres:*`: SQL backend.

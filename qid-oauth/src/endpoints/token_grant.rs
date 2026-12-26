@@ -19,8 +19,8 @@ use std::collections::HashMap;
 
 use super::{
     TokenIssueClaims, TokenRequest, TokenResponse, access_token_type_for_cnf,
-    checked_capped_token_expiry, checked_token_expiry, format_access_token, generate_jti,
-    issue_access_token, issue_id_token, issue_token_pair, sign_refresh_token, token_ttl,
+    checked_capped_token_expiry, format_access_token, generate_jti, issue_access_token,
+    issue_id_token, issue_token_pair, sign_refresh_token, token_ttl,
 };
 
 fn log_token_issued(realm_id: &str, subject_id: &str) {

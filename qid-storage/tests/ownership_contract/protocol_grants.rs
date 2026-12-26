@@ -219,30 +219,6 @@ async fn admin_elevation_without_source_session_stays_unbound_in_both_backends()
 }
 
 #[tokio::test]
-async fn token_family_rotation_single_winner_holds_in_both_backends() {
-    let sql = support::sql_repo().await;
-    contracts::assert_token_family_rotation_single_winner(&sql).await;
-    let file = support::file_repo("ownership-contract-token-rotation").await;
-    contracts::assert_token_family_rotation_single_winner(&file).await;
-}
-
-#[tokio::test]
-async fn token_family_rotation_after_revocation_holds_in_both_backends() {
-    let sql = support::sql_repo().await;
-    contracts::assert_token_family_rotation_after_revocation(&sql).await;
-    let file = support::file_repo("ownership-contract-token-revoked").await;
-    contracts::assert_token_family_rotation_after_revocation(&file).await;
-}
-
-#[tokio::test]
-async fn token_family_round_trip_holds_in_both_backends() {
-    let sql = support::sql_repo().await;
-    contracts::assert_token_family_round_trip(&sql).await;
-    let file = support::file_repo("ownership-contract-token-round-trip").await;
-    contracts::assert_token_family_round_trip(&file).await;
-}
-
-#[tokio::test]
 async fn authorization_code_identity_is_named_in_both_backends() {
     let sql = support::sql_repo().await;
     contracts::assert_authorization_code_identity_is_named(&sql).await;

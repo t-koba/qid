@@ -173,7 +173,7 @@ impl Drop for TestFile {
     }
 }
 
-pub(crate) fn family(id: &str, hash: &str, deadline: Option<u64>) -> TokenFamily {
+pub(crate) fn family(id: &str, hash: &str) -> TokenFamily {
     TokenFamily {
         client_registration_id: Some("client".to_string()),
         userinfo_verified_claims: None,
@@ -191,20 +191,15 @@ pub(crate) fn family(id: &str, hash: &str, deadline: Option<u64>) -> TokenFamily
         authorization_details: None,
         sender_constraint: None,
         issued_at: 100,
-        refresh_expires_at: deadline,
+        refresh_expires_at: 200,
         session_id: None,
         pairwise_subject: None,
         revoked: false,
     }
 }
 
-pub(crate) async fn assert_family(
-    repo: &FileRepository,
-    id: &str,
-    hash: &str,
-    deadline: Option<u64>,
-) {
+pub(crate) async fn assert_family(repo: &FileRepository, id: &str, hash: &str) {
     let family = repo.get_token_family(id).await.unwrap().unwrap();
     assert_eq!(family.current_refresh_hash, hash);
-    assert_eq!(family.refresh_expires_at, deadline);
+    assert_eq!(family.refresh_expires_at, 200);
 }

@@ -4,7 +4,7 @@ use super::*;
 #[tokio::test]
 async fn abandoned_stage_file_is_removed_on_open_without_publish() {
     let (file, repo) = TestFile::new().await;
-    repo.create_token_family(&family("kept", "h", Some(200)))
+    repo.create_token_family(&family("kept", "h"))
         .await
         .unwrap();
     drop(repo);
@@ -32,7 +32,7 @@ async fn abandoned_stage_file_is_removed_on_open_without_publish() {
     std::fs::write(&peer_nested, b"peer-nested-bytes").unwrap();
     // Reopen clears only the exact owned stage artifact without reading it.
     let repo = file.reopen().await;
-    assert_family(&repo, "kept", "h", Some(200)).await;
+    assert_family(&repo, "kept", "h").await;
     assert!(!stage_file.exists(), "abandoned stage must be gone");
     assert_eq!(
         std::fs::read(&peer_main).unwrap(),
@@ -50,15 +50,15 @@ async fn abandoned_stage_file_is_removed_on_open_without_publish() {
         "legacy tmp must be preserved byte-for-byte"
     );
     // A new save succeeds and persists through another reopen.
-    repo.create_token_family(&family("next", "h2", None))
+    repo.create_token_family(&family("next", "h2"))
         .await
         .unwrap();
     assert!(!stage_file.exists());
     assert_eq!(std::fs::read(&legacy).unwrap(), b"legacy-garbage");
     drop(repo);
     let reopened = file.reopen().await;
-    assert_family(&reopened, "kept", "h", Some(200)).await;
-    assert_family(&reopened, "next", "h2", None).await;
+    assert_family(&reopened, "kept", "h").await;
+    assert_family(&reopened, "next", "h2").await;
     assert!(!stage_file.exists());
     assert_eq!(std::fs::read(&legacy).unwrap(), b"legacy-garbage");
     drop(reopened);
@@ -73,9 +73,9 @@ async fn abandoned_stage_file_is_removed_on_open_without_publish() {
         b"foreign-main",
         "blocking file must survive open"
     );
-    assert_family(&repo, "kept", "h", Some(200)).await;
+    assert_family(&repo, "kept", "h").await;
     let error = repo
-        .create_token_family(&family("blocked", "h3", None))
+        .create_token_family(&family("blocked", "h3"))
         .await
         .unwrap_err();
     assert!(
@@ -95,8 +95,8 @@ async fn abandoned_stage_file_is_removed_on_open_without_publish() {
     std::fs::remove_file(&stage_dir).unwrap();
     std::fs::remove_file(&legacy).unwrap();
     let repo = file.reopen().await;
-    assert_family(&repo, "kept", "h", Some(200)).await;
-    assert_family(&repo, "next", "h2", None).await;
+    assert_family(&repo, "kept", "h").await;
+    assert_family(&repo, "next", "h2").await;
 }
 
 #[tokio::test]
@@ -111,14 +111,14 @@ async fn stage_cleanup_leaves_live_peer_store_alone() {
     {
         let repo_a = family_repo(&path_a).await;
         repo_a
-            .create_token_family(&family("a-kept", "h-a", Some(200)))
+            .create_token_family(&family("a-kept", "h-a"))
             .await
             .unwrap();
     }
     {
         let repo_b = family_repo(&path_b).await;
         repo_b
-            .create_token_family(&family("b-kept", "h-b", Some(200)))
+            .create_token_family(&family("b-kept", "h-b"))
             .await
             .unwrap();
     }
@@ -152,7 +152,7 @@ async fn stage_cleanup_leaves_live_peer_store_alone() {
     // The persisted peer still opens as peer data.
     {
         let repo_b = FileRepository::new(path_b.to_str().unwrap()).await.unwrap();
-        assert_family(&repo_b, "b-kept", "h-b", Some(200)).await;
+        assert_family(&repo_b, "b-kept", "h-b").await;
     }
     assert_eq!(
         std::fs::read(&path_b).unwrap(),
@@ -163,19 +163,19 @@ async fn stage_cleanup_leaves_live_peer_store_alone() {
     // and goes, and A's saves no longer collide with B's live file.
     let repo_b = family_repo(&path_b).await;
     repo_b
-        .create_token_family(&family("b-next", "h-b2", None))
+        .create_token_family(&family("b-next", "h-b2"))
         .await
         .unwrap();
-    assert_family(&repo_b, "b-kept", "h-b", Some(200)).await;
-    assert_family(&repo_b, "b-next", "h-b2", None).await;
+    assert_family(&repo_b, "b-kept", "h-b").await;
+    assert_family(&repo_b, "b-next", "h-b2").await;
     assert!(path_b.exists());
     assert!(!b_stage_file.exists());
     repo_a
-        .create_token_family(&family("a-next", "h-a2", None))
+        .create_token_family(&family("a-next", "h-a2"))
         .await
         .unwrap();
-    assert_family(&repo_a, "a-kept", "h-a", Some(200)).await;
-    assert_family(&repo_a, "a-next", "h-a2", None).await;
+    assert_family(&repo_a, "a-kept", "h-a").await;
+    assert_family(&repo_a, "a-next", "h-a2").await;
     assert!(!a_stage_file.exists());
     assert!(!b_stage_file.exists());
     let persisted: serde_json::Value =

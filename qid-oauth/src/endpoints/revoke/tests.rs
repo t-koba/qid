@@ -257,7 +257,7 @@ async fn seed_families(repo: &(impl TokenRepository + qid_storage::ClientReposit
             authorization_details: None,
             sender_constraint: None,
             issued_at: 100,
-            refresh_expires_at: Some(qid_core::util::now_seconds() + 600),
+            refresh_expires_at: qid_core::util::now_seconds() + 600,
             session_id: None,
             pairwise_subject: None,
             revoked: false,

@@ -33,7 +33,7 @@ async fn dpop_bound_public_refresh_requires_same_key_proof() {
         "dpop-good-jti",
         &["api"],
         now,
-        Some(now + 86_400),
+        now + 86_400,
     );
     family.sender_constraint = Some(serde_json::json!({ "jkt": bound_jkt }));
     repo.create_token_family(&family).await.unwrap();
@@ -75,7 +75,7 @@ async fn dpop_bound_public_refresh_requires_same_key_proof() {
         "dpop-conf-jti",
         &["api"],
         now,
-        Some(now + 86_400),
+        now + 86_400,
     );
     conf_family.sender_constraint = Some(conf_binding.clone());
     repo.create_token_family(&conf_family).await.unwrap();

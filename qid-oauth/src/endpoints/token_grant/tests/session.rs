@@ -6,7 +6,7 @@ async fn refresh_follows_linked_session_lifetime() {
     // closed without rotating.
     let now = util::now_seconds();
     let (state, repo, client, family, token) =
-        setup_refresh_case("live", now, Some(now + 86_400), Some(now + 3600)).await;
+        setup_refresh_case("live", now, now + 86_400, Some(now + 3600)).await;
     grant_refresh(&state, token, &client, None, None)
         .await
         .unwrap();
@@ -14,7 +14,7 @@ async fn refresh_follows_linked_session_lifetime() {
     assert_ne!(rotated, family.current_refresh_hash);
 
     let (state, repo, client, family, token) =
-        setup_refresh_case("spent", now, Some(now + 86_400), Some(now - 10)).await;
+        setup_refresh_case("spent", now, now + 86_400, Some(now - 10)).await;
     let before = family.current_refresh_hash.clone();
     let err = grant_refresh(&state, token, &client, None, None)
         .await
@@ -30,7 +30,7 @@ async fn refresh_follows_linked_session_lifetime() {
     );
 
     let (state, repo, client, family, token) =
-        setup_refresh_case("idle", now, Some(now + 86_400), Some(now + 3600)).await;
+        setup_refresh_case("idle", now, now + 86_400, Some(now + 3600)).await;
     repo.update_session_idle_expiry("idle-session", now - 10, None)
         .await
         .unwrap();
@@ -69,7 +69,7 @@ async fn refresh_dies_with_revoked_session_but_spares_other_family() {
         "s1-jti",
         &["api"],
         now,
-        Some(now + 86_400),
+        now + 86_400,
     );
     first.session_id = Some("s1-session".to_string());
     repo.create_token_family(&first).await.unwrap();
@@ -80,7 +80,7 @@ async fn refresh_dies_with_revoked_session_but_spares_other_family() {
         "s2-jti",
         &["api"],
         now,
-        Some(now + 86_400),
+        now + 86_400,
     );
     second.session_id = Some("s2-session".to_string());
     repo.create_token_family(&second).await.unwrap();

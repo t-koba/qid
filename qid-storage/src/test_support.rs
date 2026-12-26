@@ -34,7 +34,7 @@ pub(crate) fn token_family(id: &str, session_id: &str) -> TokenFamily {
         authorization_details: None,
         sender_constraint: None,
         issued_at: 100,
-        refresh_expires_at: Some(200),
+        refresh_expires_at: 200,
         session_id: Some(session_id.into()),
         pairwise_subject: Some("pairwise-user-1".into()),
         revoked: false,

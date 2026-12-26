@@ -4,7 +4,7 @@ use super::*;
 #[tokio::test]
 async fn nonregular_owner_and_slot_are_not_replaced() {
     let (file, repo) = TestFile::new().await;
-    repo.create_token_family(&family("kept", "h", None))
+    repo.create_token_family(&family("kept", "h"))
         .await
         .unwrap();
     drop(repo);
@@ -14,7 +14,7 @@ async fn nonregular_owner_and_slot_are_not_replaced() {
     std::fs::create_dir(&slot).unwrap();
     let repo = file.reopen().await;
     assert!(
-        repo.create_token_family(&family("blocked", "h2", None))
+        repo.create_token_family(&family("blocked", "h2"))
             .await
             .is_err()
     );

@@ -51,46 +51,52 @@ async fn assert_session_scope(repo: &impl Repository) {
     ));
     repo.create_session(&expected).await.unwrap();
     assert!(matches!(
-        repo.update_session_idle_expiry(&expected.id, u64::MAX, None)
+        repo.update_session_idle_expiry(&expected.id, "b", 100, u64::MAX)
             .await,
         Err(qid_core::QidError::BadRequest { .. })
     ));
     assert_row(repo, &expected).await;
     for scope in [Some("a"), Some("b"), None] {
+        assert!(!repo.revoke_session("missing", scope).await.unwrap());
+    }
+    for (id, realm, now) in [
+        ("missing", "b", 100),
+        ("session-b", "a", 100),
+        ("session-b", "b", 201),
+    ] {
         assert!(
             !repo
-                .update_session_idle_expiry("missing", 300, scope)
+                .update_session_idle_expiry(id, realm, now, 300)
                 .await
                 .unwrap()
         );
-        assert!(!repo.revoke_session("missing", scope).await.unwrap());
+        assert_row(repo, &expected).await;
     }
-    assert!(
-        !repo
-            .update_session_idle_expiry(&expected.id, 300, Some("a"))
-            .await
-            .unwrap()
-    );
-    assert_row(repo, &expected).await;
     assert!(!repo.revoke_session(&expected.id, Some("a")).await.unwrap());
     assert_row(repo, &expected).await;
 
     assert!(
-        repo.update_session_idle_expiry(&expected.id, 300, Some("b"))
+        repo.update_session_idle_expiry(&expected.id, "b", 200, 600)
             .await
             .unwrap()
     );
-    expected.idle_expires_at = 300;
+    expected.idle_expires_at = 600;
     assert_row(repo, &expected).await;
     assert!(
-        repo.update_session_idle_expiry(&expected.id, 400, None)
+        !repo
+            .update_session_idle_expiry(&expected.id, "b", 501, 700)
             .await
             .unwrap()
     );
-    expected.idle_expires_at = 400;
     assert_row(repo, &expected).await;
     assert!(repo.revoke_session(&expected.id, Some("b")).await.unwrap());
     expected.revoked = true;
+    assert!(
+        !repo
+            .update_session_idle_expiry(&expected.id, "b", 250, 700)
+            .await
+            .unwrap()
+    );
     assert_row(repo, &expected).await;
     assert!(!repo.revoke_session(&expected.id, Some("b")).await.unwrap());
     assert_row(repo, &expected).await;

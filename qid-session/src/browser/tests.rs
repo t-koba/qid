@@ -38,9 +38,10 @@ impl SessionRepository for FailingSessionRepo {
 
     async fn update_session_idle_expiry(
         &self,
-        _id: &str,
-        _idle_expires_at: u64,
-        _realm_scope: Option<&str>,
+        _: &str,
+        _: &str,
+        _: u64,
+        _: u64,
     ) -> QidResult<bool> {
         Ok(false)
     }

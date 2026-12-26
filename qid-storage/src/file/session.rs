@@ -22,15 +22,17 @@ impl SessionRepository for FileRepository {
     async fn update_session_idle_expiry(
         &self,
         id: &str,
+        realm: &str,
+        now: u64,
         idle_expires_at: u64,
-        realm_scope: Option<&str>,
     ) -> QidResult<bool> {
+        crate::domain::validate_session_time(now)?;
         crate::domain::validate_session_time(idle_expires_at)?;
         let mut store = self.store.write().await;
         let Some(session) = store
             .sessions
             .get_mut(id)
-            .filter(|s| realm_scope.is_none_or(|realm| s.realm_id == realm))
+            .filter(|s| s.realm_id == realm && s.is_active(now))
         else {
             return Ok(false);
         };

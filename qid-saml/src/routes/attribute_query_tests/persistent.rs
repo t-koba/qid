@@ -164,39 +164,30 @@ async fn persistent_route_regressions<R: Repository>(repo: R) {
     .await
     .unwrap();
     let now = qid_core::util::now_seconds();
-    repo.create_session(&Session {
-        id: "persistent-session".into(),
-        realm_id: "test".into(),
-        user_id: "local-id".into(),
-        auth_time: now,
-        acr: None,
-        amr: vec!["pwd".into()],
-        idle_expires_at: now + 600,
-        absolute_expires_at: now + 600,
-        revoked: false,
-        created_at: now,
-        cnf: None,
-    })
-    .await
-    .unwrap();
     let second_expiry = now + 900;
-    repo.create_session(&Session {
-        id: "persistent-session-2".into(),
-        realm_id: "test".into(),
-        user_id: "local-id".into(),
-        auth_time: now,
-        acr: None,
-        amr: vec!["pwd".into()],
-        idle_expires_at: second_expiry,
-        absolute_expires_at: second_expiry,
-        revoked: false,
-        created_at: now,
-        cnf: None,
-    })
-    .await
-    .unwrap();
+    for (id, expiry) in [
+        ("persistent-session", now + 600),
+        ("persistent-session-2", second_expiry),
+        ("persistent-session-3", now + 1200),
+    ] {
+        repo.create_session(&Session {
+            id: id.into(),
+            realm_id: "test".into(),
+            user_id: "local-id".into(),
+            auth_time: now,
+            acr: None,
+            amr: vec!["pwd".into()],
+            idle_expires_at: expiry,
+            absolute_expires_at: expiry,
+            revoked: false,
+            created_at: now,
+            cnf: None,
+        })
+        .await
+        .unwrap();
+    }
     let (app, cookie_name) = persistent_app(repo.clone(), Some(PERSISTENT_SECRET));
-    // Both sessions must SSO successfully to the same SP with the persistent
+    // All sessions must SSO successfully to the same SP with the persistent
     // format; the helper asserts HTTP 200 for each issuance.
     let issued =
         issue_persistent_name_id(&app, &cookie_name, PERSISTENT_SP, "persistent-session").await;
@@ -339,20 +330,19 @@ async fn persistent_route_regressions<R: Repository>(repo: R) {
         Some(crate::PERSISTENT_NAME_ID_FORMAT),
         &[("email", LOCAL_EMAIL)],
     );
-    // Both expiry and revocation of the bound session end usability.
     assert!(
-        repo.update_session_idle_expiry("persistent-session-2", now - 1, Some("test"))
+        repo.update_session_idle_expiry("persistent-session-2", "test", now, now - 1)
             .await
             .unwrap()
     );
     assert_persistent_denied(&app, PERSISTENT_SP, &reissued).await;
-    assert!(
-        repo.update_session_idle_expiry("persistent-session-2", second_expiry, Some("test"))
-            .await
-            .unwrap()
+    // A new login, not an idle update, restores access after expiry.
+    assert_eq!(
+        issue_persistent_name_id(&app, &cookie_name, PERSISTENT_SP, "persistent-session-3").await,
+        issued
     );
     assert!(
-        repo.revoke_session("persistent-session-2", Some("test"))
+        repo.revoke_session("persistent-session-3", Some("test"))
             .await
             .unwrap()
     );

@@ -92,8 +92,9 @@ impl SessionRepository for FakeReadRepo {
     async fn update_session_idle_expiry(
         &self,
         _: &str,
+        _: &str,
         _: u64,
-        _: Option<&str>,
+        _: u64,
     ) -> QidResult<bool> {
         unreachable!()
     }

@@ -194,20 +194,27 @@ pub(crate) struct BrowserSessionContext<'a, R: Repository> {
     pub(crate) manager: SessionManager<R>,
 }
 
+fn browser_session_cookie<'a, R: Repository>(
+    state: &'a SharedState<R>,
+    realm: &str,
+    headers: &HeaderMap,
+) -> Result<(&'a RuntimeRealm, String), QidError> {
+    let config = state.require_realm(realm)?;
+    let id = extract_cookie(headers, &config.browser_session.cookie_name).ok_or_else(|| {
+        QidError::Unauthorized {
+            message: "missing session cookie".into(),
+        }
+    })?;
+    Ok((config, id))
+}
+
 pub(crate) async fn load_browser_session<'a, R: Repository>(
     state: &'a Arc<SharedState<R>>,
     realm: &str,
     headers: &HeaderMap,
 ) -> Result<BrowserSessionContext<'a, R>, axum::response::Response> {
-    let realm_config = state
-        .require_realm(realm)
-        .map_err(qid_http::error_response)?;
-    let session_id = extract_cookie(headers, &realm_config.browser_session.cookie_name)
-        .ok_or_else(|| {
-            qid_http::error_response(QidError::Unauthorized {
-                message: "missing session cookie".to_string(),
-            })
-        })?;
+    let (realm_config, session_id) =
+        browser_session_cookie(state, realm, headers).map_err(qid_http::error_response)?;
     let manager = SessionManager::from_browser_session_config(
         state.repo.clone(),
         &realm_config.browser_session,

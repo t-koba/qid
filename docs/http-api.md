@@ -430,6 +430,8 @@ and may replace that shared cookie, but regeneration only revokes an old
 session owned by A. A stored realm-B session is left unchanged. Session refresh
 and revoke require a session in the path realm: missing or foreign sessions
 return `401`, without clearing the cookie or evicting a foreign cache entry.
+Refresh checks realm, revocation and both deadlines atomically with the idle
+update. It never changes the absolute deadline.
 RP logout selects its realm from the validated hint/client, not from the cookie;
 a foreign session supplies neither user identity nor `sid` for notifications,
 is not revoked or evicted, is not used as a notification recipient, and its shared

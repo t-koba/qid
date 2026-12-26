@@ -16,28 +16,22 @@ pub async fn session_refresh<R: Repository>(
     Path(realm): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let BrowserSessionContext {
-        realm_config,
-        session_id,
-        ..
-    } = match load_browser_session(&state, &realm, &headers).await {
-        Ok(context) => context,
-        Err(response) => return response,
+    let (config, session_id) = match super::browser_session_cookie(&state, &realm, &headers) {
+        Ok(cookie) => cookie,
+        Err(e) => return qid_http::error_response(e),
     };
-
-    let Some(new_idle) = realm_config
-        .browser_session
-        .idle_timeout_minutes
-        .checked_mul(60)
-        .and_then(|seconds| qid_core::util::now_seconds().checked_add(seconds))
-    else {
-        return qid_http::error_response(QidError::Internal {
-            message: "browser session idle expiry is not representable".to_string(),
-        });
+    let now = qid_core::util::now_seconds();
+    let new_idle = match crate::browser::session_deadline(
+        now,
+        config.browser_session.idle_timeout_minutes,
+        60,
+    ) {
+        Ok(deadline) => deadline,
+        Err(e) => return qid_http::error_response(e),
     };
     match state
         .repo
-        .update_session_idle_expiry(&session_id, new_idle, Some(realm.as_str()))
+        .update_session_idle_expiry(&session_id, &realm, now, new_idle)
         .await
     {
         Ok(true) => state.session_cache_delete(&session_id),

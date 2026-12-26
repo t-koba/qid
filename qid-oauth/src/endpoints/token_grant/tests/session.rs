@@ -31,7 +31,7 @@ async fn refresh_follows_linked_session_lifetime() {
 
     let (state, repo, client, family, token) =
         setup_refresh_case("idle", now, now + 86_400, Some(now + 3600)).await;
-    repo.update_session_idle_expiry("idle-session", now - 10, None)
+    repo.update_session_idle_expiry("idle-session", "test", now, now - 10)
         .await
         .unwrap();
     let before = family.current_refresh_hash.clone();

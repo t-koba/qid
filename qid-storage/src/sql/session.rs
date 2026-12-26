@@ -46,16 +46,20 @@ impl SessionRepository for SqlRepository {
     async fn update_session_idle_expiry(
         &self,
         id: &str,
+        realm: &str,
+        now: u64,
         idle_expires_at: u64,
-        realm_scope: Option<&str>,
     ) -> QidResult<bool> {
+        crate::domain::validate_session_time(now)?;
         crate::domain::validate_session_time(idle_expires_at)?;
         let rows = sqlx::query(
-            "UPDATE sessions SET idle_expires_at = $1 WHERE id = $2 AND (CAST($3 AS TEXT) IS NULL OR realm_id = $3)",
+            "UPDATE sessions SET idle_expires_at = $1 WHERE id = $2 AND realm_id = $3
+             AND revoked = 0 AND idle_expires_at >= $4 AND absolute_expires_at >= $4",
         )
         .bind(idle_expires_at as i64)
         .bind(id)
-        .bind(realm_scope)
+        .bind(realm)
+        .bind(now as i64)
         .execute(&self.pool)
         .await
         .map_err(storage_to_qid_error)?

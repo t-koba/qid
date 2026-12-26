@@ -71,24 +71,6 @@ impl<R: SessionRepository + ?Sized> SessionManager<R> {
         }
     }
 
-    fn expiry_bounds(&self, now: u64) -> QidResult<(u64, u64)> {
-        let idle = self
-            .idle_timeout_minutes
-            .checked_mul(60)
-            .and_then(|seconds| now.checked_add(seconds))
-            .ok_or_else(|| qid_core::error::QidError::Internal {
-                message: "browser session idle expiry is not representable".to_string(),
-            })?;
-        let absolute = self
-            .absolute_timeout_hours
-            .checked_mul(3600)
-            .and_then(|seconds| now.checked_add(seconds))
-            .ok_or_else(|| qid_core::error::QidError::Internal {
-                message: "browser session absolute expiry is not representable".to_string(),
-            })?;
-        Ok((idle, absolute))
-    }
-
     pub async fn create(
         &self,
         realm_id: &str,
@@ -97,7 +79,8 @@ impl<R: SessionRepository + ?Sized> SessionManager<R> {
         amr: &[String],
     ) -> QidResult<Session> {
         let now = qid_core::util::now_seconds();
-        let (idle_expires_at, absolute_expires_at) = self.expiry_bounds(now)?;
+        let idle_expires_at = session_deadline(now, self.idle_timeout_minutes, 60)?;
+        let absolute_expires_at = session_deadline(now, self.absolute_timeout_hours, 3600)?;
         let session = Session {
             id: generate_session_id(),
             realm_id: realm_id.to_string(),
@@ -147,6 +130,16 @@ impl<R: SessionRepository + ?Sized> SessionManager<R> {
     pub async fn revoke(&self, id: &str, realm_scope: Option<&str>) -> QidResult<bool> {
         self.repo.revoke_session(id, realm_scope).await
     }
+}
+
+pub(crate) fn session_deadline(now: u64, count: u64, seconds_per_unit: u64) -> QidResult<u64> {
+    count
+        .checked_mul(seconds_per_unit)
+        .and_then(|seconds| now.checked_add(seconds))
+        .filter(|deadline| i64::try_from(*deadline).is_ok())
+        .ok_or_else(|| qid_core::error::QidError::Internal {
+            message: "browser session expiry is not representable".into(),
+        })
 }
 
 fn generate_session_id() -> String {

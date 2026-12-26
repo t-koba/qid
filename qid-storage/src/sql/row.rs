@@ -1,6 +1,6 @@
 use qid_core::{QidError, QidResult};
 
-fn stored_time(value: i64) -> QidResult<u64> {
+pub(super) fn stored_time(value: i64) -> QidResult<u64> {
     value.try_into().map_err(|_| QidError::Internal {
         message: "negative stored timestamp".into(),
     })

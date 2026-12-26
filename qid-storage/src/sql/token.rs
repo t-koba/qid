@@ -730,22 +730,62 @@ impl TokenRepository for SqlRepository {
             .await
     }
 
-    async fn record_device_authorization_poll(
+    async fn record_pending_poll(
         &self,
-        device_code_hash: &str,
-        polled_at: u64,
-        poll_interval_seconds: u64,
-    ) -> QidResult<()> {
-        sqlx::query(
-            "UPDATE device_authorization_grants SET last_poll_at = $1, poll_interval_seconds = $2 WHERE device_code_hash = $3",
-        )
-        .bind(polled_at as i64)
-        .bind(poll_interval_seconds as i64)
-        .bind(device_code_hash)
-        .execute(&self.pool)
+        target: crate::PollTarget,
+        now: u64,
+    ) -> QidResult<crate::PollOutcome> {
+        let (table, key, hash, pending_user) = match target {
+            crate::PollTarget::Device(hash) => (
+                "device_authorization_grants",
+                "device_code_hash",
+                hash,
+                " AND user_id IS NULL",
+            ),
+            crate::PollTarget::Backchannel(hash) => (
+                "backchannel_authentication_grants",
+                "auth_req_id_hash",
+                hash,
+                "",
+            ),
+        };
+        let lock = match self.database_kind {
+            SqlDatabaseKind::Postgres => " FOR UPDATE",
+            SqlDatabaseKind::Sqlite => "",
+        };
+        let mut tx = self
+            .begin_write("BEGIN ISOLATION LEVEL READ COMMITTED")
+            .await?;
+        let query = AssertSqlSafe(format!(
+            "SELECT last_poll_at, poll_interval_seconds FROM {table} WHERE {key} = $1 AND consumed = 0 AND approved_at IS NULL AND denied_at IS NULL AND created_at <= $2 AND expires_at > $2{pending_user}{lock}"
+        ));
+        let row: Option<(Option<i64>, i64)> = sqlx::query_as(query)
+            .bind(&hash)
+            .bind(i64::try_from(now).map_err(|_| QidError::Internal {
+                message: "invalid poll time".into(),
+            })?)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(storage_to_qid_error)?;
+        let Some((last, interval)) = row else {
+            return Ok(crate::PollOutcome::Pending);
+        };
+        let (at, interval, outcome) = crate::domain::next_poll(
+            last.map(row::stored_time).transpose()?,
+            row::stored_time(interval)?,
+            now,
+        )?;
+        sqlx::query(AssertSqlSafe(format!(
+            "UPDATE {table} SET last_poll_at = $1, poll_interval_seconds = $2 WHERE {key} = $3"
+        )))
+        .bind(at as i64)
+        .bind(interval as i64)
+        .bind(hash)
+        .execute(&mut *tx)
         .await
         .map_err(storage_to_qid_error)?;
-        Ok(())
+        tx.commit().await.map_err(storage_to_qid_error)?;
+        Ok(outcome)
     }
 
     async fn consume_device_authorization_grant(&self, device_code_hash: &str) -> QidResult<()> {
@@ -852,24 +892,6 @@ impl TokenRepository for SqlRepository {
     ) -> QidResult<Option<ClientNotificationToken>> {
         self.decide_backchannel_authentication_grant(auth_req_id_hash, user_id, denied_at, false)
             .await
-    }
-
-    async fn record_backchannel_authentication_poll(
-        &self,
-        auth_req_id_hash: &str,
-        polled_at: u64,
-        poll_interval_seconds: u64,
-    ) -> QidResult<()> {
-        sqlx::query(
-            "UPDATE backchannel_authentication_grants SET last_poll_at = $1, poll_interval_seconds = $2 WHERE auth_req_id_hash = $3",
-        )
-        .bind(polled_at as i64)
-        .bind(poll_interval_seconds as i64)
-        .bind(auth_req_id_hash)
-        .execute(&self.pool)
-        .await
-        .map_err(storage_to_qid_error)?;
-        Ok(())
     }
 
     async fn consume_backchannel_authentication_grant(

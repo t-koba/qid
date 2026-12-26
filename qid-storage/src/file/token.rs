@@ -686,19 +686,38 @@ impl TokenRepository for FileRepository {
             .await
     }
 
-    async fn record_device_authorization_poll(
+    async fn record_pending_poll(
         &self,
-        device_code_hash: &str,
-        polled_at: u64,
-        poll_interval_seconds: u64,
-    ) -> QidResult<()> {
-        self.map_write(|s| {
-            if let Some(grant) = s.device_authorization_grants.get_mut(device_code_hash) {
-                grant.last_poll_at = Some(polled_at);
-                grant.poll_interval_seconds = poll_interval_seconds;
+        target: crate::PollTarget,
+        now: u64,
+    ) -> QidResult<crate::PollOutcome> {
+        let repo = self.clone();
+        tokio::spawn(async move {
+            let guard = match repo.flush_mode {
+                FileFlushMode::Immediate => Some(repo.save_lock.lock().await),
+                FileFlushMode::Interval(_) => None,
+            };
+            let mut store = repo.store.write().await;
+            let Some((last, interval)) = store.pending_poll(&target, now) else {
+                return Ok(crate::PollOutcome::Pending);
+            };
+            let previous = (*last, *interval);
+            let (at, next, outcome) = crate::domain::next_poll(*last, *interval, now)?;
+            *last = Some(at);
+            *interval = next;
+            if let Err(e) = repo.persist_account_store(guard.as_ref(), &store).await {
+                let (last, interval) = store
+                    .pending_poll(&target, now)
+                    .expect("pending under store lock");
+                (*last, *interval) = previous;
+                return Err(e);
             }
+            Ok(outcome)
         })
         .await
+        .map_err(|e| QidError::Internal {
+            message: format!("grant poll persistence failed: {e}"),
+        })?
     }
 
     async fn consume_device_authorization_grant(&self, device_code_hash: &str) -> QidResult<()> {
@@ -761,24 +780,6 @@ impl TokenRepository for FileRepository {
             .await
     }
 
-    async fn record_backchannel_authentication_poll(
-        &self,
-        auth_req_id_hash: &str,
-        polled_at: u64,
-        poll_interval_seconds: u64,
-    ) -> QidResult<()> {
-        self.map_write(|s| {
-            if let Some(grant) = s
-                .backchannel_authentication_grants
-                .get_mut(auth_req_id_hash)
-            {
-                grant.last_poll_at = Some(polled_at);
-                grant.poll_interval_seconds = poll_interval_seconds;
-            }
-        })
-        .await
-    }
-
     async fn consume_backchannel_authentication_grant(
         &self,
         auth_req_id_hash: &str,
@@ -812,5 +813,32 @@ impl TokenRepository for FileRepository {
             |_, row| Ok(row.expires_at),
         )
         .await
+    }
+}
+
+impl Store {
+    fn pending_poll(
+        &mut self,
+        target: &crate::PollTarget,
+        now: u64,
+    ) -> Option<(&mut Option<u64>, &mut u64)> {
+        match target {
+            crate::PollTarget::Device(hash) => self
+                .device_authorization_grants
+                .get_mut(hash)
+                .filter(|g| {
+                    g.created_at <= now
+                        && crate::domain::validate_device_grant_decision(g, now).is_ok()
+                })
+                .map(|g| (&mut g.last_poll_at, &mut g.poll_interval_seconds)),
+            crate::PollTarget::Backchannel(hash) => self
+                .backchannel_authentication_grants
+                .get_mut(hash)
+                .filter(|g| {
+                    g.created_at <= now
+                        && crate::domain::validate_backchannel_grant_decision(g, now).is_ok()
+                })
+                .map(|g| (&mut g.last_poll_at, &mut g.poll_interval_seconds)),
+        }
     }
 }

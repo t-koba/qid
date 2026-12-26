@@ -303,7 +303,6 @@ mod dcr;
 mod device_flow;
 mod grant_approval;
 mod introspect;
-mod polling;
 mod revoke;
 mod token;
 mod token_grant;
@@ -393,4 +392,14 @@ fn validate_grant_target(
         });
     }
     Ok(scopes)
+}
+
+fn pending_response(outcome: qid_storage::PollOutcome) -> QidError {
+    let message = match outcome {
+        qid_storage::PollOutcome::Pending => "authorization_pending",
+        qid_storage::PollOutcome::SlowDown => "slow_down",
+    };
+    QidError::Unauthorized {
+        message: message.into(),
+    }
 }

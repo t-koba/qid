@@ -315,6 +315,33 @@ pub fn validate_authz_code_reuse(code: &AuthorizationCode) -> QidResult<()> {
     Ok(())
 }
 
+/// RFC 8628 §3.5: each slow_down adds five seconds for all future polls.
+/// A delayed writer must not move the reference point backwards.
+pub(crate) fn next_poll(
+    last: Option<u64>,
+    interval: u64,
+    now: u64,
+) -> QidResult<(u64, u64, crate::PollOutcome)> {
+    if interval == 0 {
+        return Err(QidError::Internal {
+            message: "zero grant poll interval".into(),
+        });
+    }
+    let early = last.is_some_and(|at| now < at.saturating_add(interval));
+    let at = now.max(last.unwrap_or_default());
+    let (interval, outcome) = if early {
+        (interval.saturating_add(5), crate::PollOutcome::SlowDown)
+    } else {
+        (interval, crate::PollOutcome::Pending)
+    };
+    if !timestamp_fits_signed(at) || !timestamp_fits_signed(interval) {
+        return Err(QidError::Internal {
+            message: "invalid grant polling time or interval".into(),
+        });
+    }
+    Ok((at, interval, outcome))
+}
+
 /// A backchannel grant may receive exactly one user decision while live.
 pub(crate) fn validate_backchannel_grant_decision(
     grant: &BackchannelAuthenticationGrant,

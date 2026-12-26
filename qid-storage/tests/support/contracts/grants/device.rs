@@ -65,12 +65,13 @@ where
     repo.store_device_authorization_grant(&incumbent)
         .await
         .expect("store initial device grant");
-    repo.record_device_authorization_poll(&incumbent.device_code_hash, 1100, 10)
-        .await
-        .expect("poll initial device grant");
+    let target = qid_storage::PollTarget::Device(incumbent.device_code_hash.clone());
+    assert_poll_pacing(repo, target.clone()).await;
     repo.approve_device_authorization_grant(&incumbent.user_code, "user-device-contract", 1200)
         .await
         .expect("approve initial device grant");
+    // A delayed poll after approval must leave the recorded pacing unchanged.
+    repo.record_pending_poll(target, 1201).await.unwrap();
     repo.consume_device_authorization_grant(&incumbent.device_code_hash)
         .await
         .expect("consume initial device grant");

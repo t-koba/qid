@@ -138,6 +138,18 @@ pub trait SessionRepository: Send + Sync + 'static {
     -> QidResult<Vec<Session>>;
 }
 
+#[derive(Clone)]
+pub enum PollTarget {
+    Device(String),
+    Backchannel(String),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum PollOutcome {
+    Pending,
+    SlowDown,
+}
+
 #[async_trait]
 pub trait TokenRepository: Send + Sync + 'static {
     async fn cleanup_expired_sessions(&self, now: u64, limit: u32) -> QidResult<u64>;
@@ -237,12 +249,13 @@ pub trait TokenRepository: Send + Sync + 'static {
         user_id: &str,
         denied_at: u64,
     ) -> QidResult<()>;
-    async fn record_device_authorization_poll(
+    /// Pace a previously observed pending grant. A concurrent decision leaves
+    /// the pending response unchanged and does not update the grant.
+    async fn record_pending_poll(
         &self,
-        device_code_hash: &str,
-        polled_at: u64,
-        poll_interval_seconds: u64,
-    ) -> QidResult<()>;
+        target: crate::PollTarget,
+        now: u64,
+    ) -> QidResult<crate::PollOutcome>;
     async fn consume_device_authorization_grant(&self, device_code_hash: &str) -> QidResult<()>;
     async fn store_backchannel_authentication_grant(
         &self,
@@ -273,12 +286,6 @@ pub trait TokenRepository: Send + Sync + 'static {
         user_id: &str,
         denied_at: u64,
     ) -> QidResult<Option<ClientNotificationToken>>;
-    async fn record_backchannel_authentication_poll(
-        &self,
-        auth_req_id_hash: &str,
-        polled_at: u64,
-        poll_interval_seconds: u64,
-    ) -> QidResult<()>;
     async fn consume_backchannel_authentication_grant(
         &self,
         auth_req_id_hash: &str,

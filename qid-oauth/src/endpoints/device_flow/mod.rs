@@ -518,25 +518,13 @@ pub(crate) async fn device_code_grant<R: Repository>(
             message: "device authorization request was denied".to_string(),
         });
     }
-    if grant.user_id.is_none() {
-        super::polling::record_poll_and_enforce(
-            grant.last_poll_at,
-            grant.poll_interval_seconds,
-            now,
-            |next_interval| {
-                state
-                    .repo
-                    .record_device_authorization_poll(&device_code_hash, now, next_interval)
-            },
-        )
-        .await?;
-    }
-    let user_id = grant
-        .user_id
-        .clone()
-        .ok_or_else(|| QidError::Unauthorized {
-            message: "authorization_pending".to_string(),
-        })?;
+    let Some(user_id) = grant.user_id.clone() else {
+        let outcome = state
+            .repo
+            .record_pending_poll(qid_storage::PollTarget::Device(device_code_hash), now)
+            .await?;
+        return Err(super::pending_response(outcome));
+    };
     let user = state
         .repo
         .get_user_by_id(&user_id)

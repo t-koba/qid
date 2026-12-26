@@ -66,9 +66,8 @@ where
     repo.store_backchannel_authentication_grant(&incumbent)
         .await
         .expect("store initial backchannel grant");
-    repo.record_backchannel_authentication_poll(&incumbent.auth_req_id_hash, 1100, 10)
-        .await
-        .expect("poll initial backchannel grant");
+    let target = qid_storage::PollTarget::Backchannel(incumbent.auth_req_id_hash.clone());
+    assert_poll_pacing(repo, target.clone()).await;
     repo.approve_backchannel_authentication_grant(
         &incumbent.auth_req_id_hash,
         "user-backchannel-contract",
@@ -76,6 +75,8 @@ where
     )
     .await
     .expect("approve initial backchannel grant");
+    // A delayed poll after approval must leave the recorded pacing unchanged.
+    repo.record_pending_poll(target, 1201).await.unwrap();
     repo.consume_backchannel_authentication_grant(&incumbent.auth_req_id_hash)
         .await
         .expect("consume initial backchannel grant");

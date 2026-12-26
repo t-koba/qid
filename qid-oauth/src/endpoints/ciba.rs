@@ -666,22 +666,11 @@ async fn load_ciba_grant<R: Repository>(
         });
     }
     if grant.approved_at.is_none() {
-        super::polling::record_poll_and_enforce(
-            grant.last_poll_at,
-            grant.poll_interval_seconds,
-            now,
-            |next_interval| {
-                state.repo.record_backchannel_authentication_poll(
-                    &auth_req_id_hash,
-                    now,
-                    next_interval,
-                )
-            },
-        )
-        .await?;
-        return Err(QidError::Unauthorized {
-            message: "authorization_pending".to_string(),
-        });
+        let outcome = state
+            .repo
+            .record_pending_poll(qid_storage::PollTarget::Backchannel(auth_req_id_hash), now)
+            .await?;
+        return Err(super::pending_response(outcome));
     }
     Ok((auth_req_id_hash, grant))
 }

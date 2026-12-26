@@ -2,7 +2,7 @@ use super::super::*;
 
 #[tokio::test]
 
-async fn test_device_authorization_grant_polling_crud() {
+async fn test_device_authorization_grant_crud() {
     let repo = sql_repo().await;
     realm_and_user(&repo, "realm-device", "user-device", None).await;
 
@@ -34,17 +34,6 @@ async fn test_device_authorization_grant_polling_crud() {
     repo.store_device_authorization_grant(&grant)
         .await
         .expect("store device grant failed");
-
-    repo.record_device_authorization_poll("device-code-hash", 1100, 10)
-        .await
-        .expect("record device poll failed");
-    let polled = repo
-        .get_device_authorization_grant("device-code-hash")
-        .await
-        .unwrap()
-        .expect("device grant not found");
-    assert_eq!(polled.last_poll_at, Some(1100));
-    assert_eq!(polled.poll_interval_seconds, 10);
 
     repo.approve_device_authorization_grant("QID-DEVICE", "user-device", 1200)
         .await
@@ -115,17 +104,6 @@ async fn test_backchannel_authentication_grant_crud() {
     assert_eq!(fetched.scopes, vec!["openid"]);
     assert!(fetched.approved_at.is_none());
     assert_eq!(fetched.poll_interval_seconds, 5);
-
-    repo.record_backchannel_authentication_poll("auth-req-hash", 1100, 10)
-        .await
-        .expect("record CIBA poll failed");
-    let polled = repo
-        .get_backchannel_authentication_grant("auth-req-hash")
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(polled.last_poll_at, Some(1100));
-    assert_eq!(polled.poll_interval_seconds, 10);
 
     repo.approve_backchannel_authentication_grant("auth-req-hash", "user-ciba", 1500)
         .await

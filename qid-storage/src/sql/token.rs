@@ -267,11 +267,17 @@ impl TokenRepository for SqlRepository {
         row.map(TryInto::try_into).transpose()
     }
 
-    async fn mark_authorization_code_used(&self, code: &AuthorizationCode) -> QidResult<()> {
+    async fn mark_authorization_code_used(
+        &self,
+        code: &AuthorizationCode,
+        now: u64,
+    ) -> QidResult<()> {
         let result =
-            sqlx::query("UPDATE authorization_codes SET used = 1, id_token_verified_claims = NULL, userinfo_verified_claims = NULL WHERE code_hash = $1 AND realm_id = $2 AND client_id = $3 AND user_id = $4 AND client_registration_id IS NOT DISTINCT FROM $5 AND used = 0")
+            sqlx::query("UPDATE authorization_codes SET used = 1, id_token_verified_claims = NULL, userinfo_verified_claims = NULL WHERE code_hash = $1 AND realm_id = $2 AND client_id = $3 AND user_id = $4 AND client_registration_id IS NOT DISTINCT FROM $5 AND used = 0 AND created_at BETWEEN 0 AND $6 AND expires_at > $6")
                 .bind(&code.code_hash).bind(&code.realm_id)
                 .bind(&code.client_id).bind(&code.user_id).bind(&code.client_registration_id)
+                // NULL cannot match a stored lifetime; diagnose the miss below.
+                .bind(i64::try_from(now).ok())
                 .execute(&self.pool)
                 .await
                 .map_err(storage_to_qid_error)?;
@@ -279,7 +285,7 @@ impl TokenRepository for SqlRepository {
             return Ok(());
         }
         let stored = owned_code(self, code).await?;
-        crate::domain::validate_authz_code_reuse(&stored)?;
+        crate::domain::check_code_spend(&stored, now)?;
         Err(QidError::Conflict {
             message: "authorization code changed while being used".to_string(),
         })

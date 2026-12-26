@@ -68,8 +68,11 @@ async fn assert_scope(repo: &impl Repository) {
     let now = qid_core::util::now_seconds();
     // A missing identity is NotFound and never creates a row.
     assert!(matches!(
-        repo.mark_authorization_code_used(&auth_code("missing", "b", "client-b", "user-b", now))
-            .await,
+        repo.mark_authorization_code_used(
+            &auth_code("missing", "b", "client-b", "user-b", now),
+            now
+        )
+        .await,
         Err(QidError::NotFound { .. })
     ));
     assert!(
@@ -134,15 +137,24 @@ async fn assert_scope(repo: &impl Repository) {
     ] {
         assert!(
             matches!(
-                repo.mark_authorization_code_used(&foreign).await,
+                repo.mark_authorization_code_used(&foreign, now).await,
                 Err(QidError::NotFound { .. })
             ),
             "wrong owner must be NotFound"
         );
         assert_row(repo, &expected).await;
     }
+    for at in [expected.created_at - 1, expected.expires_at] {
+        assert!(matches!(
+            repo.mark_authorization_code_used(&expected, at).await,
+            Err(QidError::Unauthorized { .. })
+        ));
+        assert_row(repo, &expected).await;
+    }
     // The validated owner consumes exactly once.
-    repo.mark_authorization_code_used(&expected).await.unwrap();
+    repo.mark_authorization_code_used(&expected, now)
+        .await
+        .unwrap();
     expected.used = true;
     expected.id_token_verified_claims = None;
     expected.userinfo_verified_claims = None;
@@ -170,7 +182,7 @@ async fn assert_scope(repo: &impl Repository) {
             .is_none()
     );
     // Sequential reuse is refused by the one shared decision.
-    let reuse = repo.mark_authorization_code_used(&expected).await;
+    let reuse = repo.mark_authorization_code_used(&expected, now).await;
     assert!(
         matches!(reuse, Err(QidError::BadRequest { .. })),
         "sequential reuse must be BadRequest, got {reuse:?}"
@@ -181,8 +193,8 @@ async fn assert_scope(repo: &impl Repository) {
     let race = auth_code("code-race", "b", "client-b", "user-b", now);
     repo.create_authorization_code(&race).await.unwrap();
     let (first, second) = tokio::join!(
-        repo.mark_authorization_code_used(&race),
-        repo.mark_authorization_code_used(&race)
+        repo.mark_authorization_code_used(&race, now),
+        repo.mark_authorization_code_used(&race, now)
     );
     assert!(matches!(
         (first, second),

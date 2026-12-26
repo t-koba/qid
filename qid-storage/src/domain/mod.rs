@@ -299,17 +299,28 @@ pub fn ensure_scim_mutation_keeps_identity(
 }
 
 /// Spending a code or invalidating its registration ends access to its selectors.
-pub(crate) fn invalidate_authorization_code(code: &mut AuthorizationCode) {
+pub(crate) fn invalidate_authorization_code(
+    code: &mut AuthorizationCode,
+) -> (
+    Option<qid_core::models::VerifiedClaimsSelector>,
+    Option<qid_core::models::VerifiedClaimsSelector>,
+) {
     code.used = true;
-    code.id_token_verified_claims = None;
-    code.userinfo_verified_claims = None;
+    (
+        code.id_token_verified_claims.take(),
+        code.userinfo_verified_claims.take(),
+    )
 }
 
-/// Validate that an authorization code has not already been used (reuse detection).
-pub fn validate_authz_code_reuse(code: &AuthorizationCode) -> QidResult<()> {
+pub(crate) fn check_code_spend(code: &AuthorizationCode, now: u64) -> QidResult<()> {
     if code.used {
         return Err(QidError::BadRequest {
-            message: format!("authorization code {} already used", code.code_hash),
+            message: "authorization code already used".into(),
+        });
+    }
+    if !code.is_live_at(now) {
+        return Err(QidError::Unauthorized {
+            message: "invalid code".into(),
         });
     }
     Ok(())

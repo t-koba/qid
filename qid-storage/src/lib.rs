@@ -259,7 +259,7 @@ delegate!(TokenRepository {
     create_authorization_code(&self, code: &qid_core::models::AuthorizationCode) -> QidResult<()>;
     create_cimd_authorization_code(&self, code: &qid_core::models::AuthorizationCode) -> QidResult<()>;
     get_authorization_code(&self, code_hash: &str) -> QidResult<Option<qid_core::models::AuthorizationCode>>;
-    mark_authorization_code_used(&self, code: &qid_core::models::AuthorizationCode) -> QidResult<()>;
+    mark_authorization_code_used(&self, code: &qid_core::models::AuthorizationCode, now: u64) -> QidResult<()>;
     create_token_family(&self, family: &qid_core::models::TokenFamily) -> QidResult<()>;
     get_token_family(&self, id: &str) -> QidResult<Option<qid_core::models::TokenFamily>>;
     update_token_family_refresh_hash(&self, id: &str, realm_id: &str, expected_refresh_hash: &str, refresh_hash: &str) -> QidResult<()>;

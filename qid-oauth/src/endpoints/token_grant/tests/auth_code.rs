@@ -24,7 +24,11 @@ struct AuthCodeProbe {
 
 pub(crate) struct ObservedAuthCode<'a, R>(pub &'a R);
 impl<R: TokenRepository> ObservedAuthCode<'_, R> {
-    pub async fn mark_authorization_code_used(&self, code: &AuthorizationCode) -> QidResult<()> {
+    pub async fn mark_authorization_code_used(
+        &self,
+        code: &AuthorizationCode,
+        now: u64,
+    ) -> QidResult<()> {
         let action = AUTH_CODE_PROBE.with(|probe| {
             probe.borrow_mut().as_mut().map(|probe| {
                 probe.calls.push((
@@ -61,9 +65,9 @@ impl<R: TokenRepository> ObservedAuthCode<'_, R> {
                     AuthCodeAction::StaleClient => replacement.client_id = "other-client".into(),
                     _ => replacement.user_id = "other-user".into(),
                 }
-                self.0.mark_authorization_code_used(&replacement).await
+                self.0.mark_authorization_code_used(&replacement, now).await
             }
-            _ => self.0.mark_authorization_code_used(code).await,
+            _ => self.0.mark_authorization_code_used(code, now).await,
         }
     }
 }

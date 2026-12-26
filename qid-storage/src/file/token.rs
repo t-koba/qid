@@ -135,39 +135,77 @@ impl Store {
 }
 
 impl FileRepository {
+    // Keep tentative changes private until persistence or rollback, even if
+    // the request is cancelled. A read-only outcome has no undo operation.
+    async fn commit_grant<T, U>(
+        &self,
+        change: impl FnOnce(&mut Store) -> QidResult<(T, Option<U>)> + Send + 'static,
+    ) -> QidResult<T>
+    where
+        T: Send + 'static,
+        U: FnOnce(&mut Store, T) + Send + 'static,
+    {
+        let repo = self.clone();
+        tokio::spawn(async move {
+            let guard = match repo.flush_mode {
+                FileFlushMode::Immediate => Some(repo.save_lock.lock().await),
+                FileFlushMode::Interval(_) => None,
+            };
+            let mut store = repo.store.write().await;
+            let (result, undo) = change(&mut store)?;
+            if let Some(undo) = undo
+                && let Err(error) = repo.persist_account_store(guard.as_ref(), &store).await
+            {
+                undo(&mut store, result);
+                return Err(error);
+            }
+            Ok(result)
+        })
+        .await
+        .map_err(|error| QidError::Internal {
+            message: format!("grant persistence failed: {error}"),
+        })?
+    }
+
     async fn insert_authorization_code(
         &self,
         code: &AuthorizationCode,
         cimd: bool,
     ) -> QidResult<()> {
         crate::ownership::validate_code_creation(code, cimd)?;
-        let mut store = self.store.write().await;
-        if cimd {
-            if store
-                .clients
-                .values()
-                .any(|c| c.realm_id == code.realm_id && c.client_id == code.client_id)
-            {
-                return Err(crate::ownership::cimd_client_registered());
+        let code = code.clone();
+        self.commit_grant(move |store| {
+            if cimd {
+                if store
+                    .clients
+                    .values()
+                    .any(|c| c.realm_id == code.realm_id && c.client_id == code.client_id)
+                {
+                    return Err(crate::ownership::cimd_client_registered());
+                }
+            } else {
+                Self::client_registration_live(
+                    &store.clients,
+                    code.client_registration_id.as_deref(),
+                    &code.realm_id,
+                    &code.client_id,
+                )?;
             }
-        } else {
-            Self::client_registration_live(
-                &store.clients,
-                code.client_registration_id.as_deref(),
-                &code.realm_id,
-                &code.client_id,
-            )?;
-        }
-        if store.authorization_codes.contains_key(&code.code_hash) {
-            return Err(QidError::Storage {
-                message: format!("duplicate code {}", code.code_hash),
-            });
-        }
-        store
-            .authorization_codes
-            .insert(code.code_hash.clone(), code.clone());
-        drop(store);
-        self.save().await
+            if store.authorization_codes.contains_key(&code.code_hash) {
+                return Err(QidError::Storage {
+                    message: format!("duplicate code {}", code.code_hash),
+                });
+            }
+            let hash = code.code_hash.clone();
+            store.authorization_codes.insert(hash.clone(), code);
+            Ok((
+                (),
+                Some(move |store: &mut Store, ()| {
+                    store.authorization_codes.remove(&hash);
+                }),
+            ))
+        })
+        .await
     }
 }
 
@@ -280,19 +318,34 @@ impl TokenRepository for FileRepository {
         Ok(self.map_get(|s| s.authorization_codes.get(code_hash)).await)
     }
 
-    async fn mark_authorization_code_used(&self, code: &AuthorizationCode) -> QidResult<()> {
-        let mut store = self.store.write().await;
-        let stored = store
-            .authorization_codes
-            .get_mut(&code.code_hash)
-            .filter(|stored| crate::domain::auth_code_owner_matches(stored, code))
-            .ok_or_else(|| QidError::NotFound {
-                resource: crate::domain::resource::authorization_code(&code.code_hash),
-            })?;
-        crate::domain::validate_authz_code_reuse(stored)?;
-        crate::domain::invalidate_authorization_code(stored);
-        drop(store);
-        self.save().await
+    async fn mark_authorization_code_used(
+        &self,
+        code: &AuthorizationCode,
+        now: u64,
+    ) -> QidResult<()> {
+        let code = code.clone();
+        self.commit_grant(move |store| {
+            let stored = store
+                .authorization_codes
+                .get_mut(&code.code_hash)
+                .filter(|stored| crate::domain::auth_code_owner_matches(stored, &code))
+                .ok_or_else(|| QidError::NotFound {
+                    resource: crate::domain::resource::authorization_code(&code.code_hash),
+                })?;
+            crate::domain::check_code_spend(stored, now)?;
+            let (id_token, userinfo) = crate::domain::invalidate_authorization_code(stored);
+            Ok((
+                (),
+                Some(move |store: &mut Store, ()| {
+                    if let Some(stored) = store.authorization_codes.get_mut(&code.code_hash) {
+                        stored.used = false;
+                        stored.id_token_verified_claims = id_token;
+                        stored.userinfo_verified_claims = userinfo;
+                    }
+                }),
+            ))
+        })
+        .await
     }
 
     async fn create_token_family(&self, family: &TokenFamily) -> QidResult<()> {
@@ -516,27 +569,19 @@ impl TokenRepository for FileRepository {
     }
 
     async fn mark_par_request_used(&self, request_uri: &str, now: u64) -> QidResult<()> {
-        let repo = self.clone();
         let uri = request_uri.to_owned();
-        tokio::spawn(async move {
-            let guard = match repo.flush_mode {
-                FileFlushMode::Immediate => Some(repo.save_lock.lock().await),
-                FileFlushMode::Interval(_) => None,
-            };
-            let mut store = repo.store.write().await;
+        self.commit_grant(move |store| {
             crate::domain::consume_par(store.par_requests.get_mut(&uri), &uri, now)?;
-            if let Err(error) = repo.persist_account_store(guard.as_ref(), &store).await {
-                if let Some(req) = store.par_requests.get_mut(&uri) {
-                    req.used = false;
-                }
-                return Err(error);
-            }
-            Ok(())
+            Ok((
+                (),
+                Some(move |store: &mut Store, _| {
+                    if let Some(req) = store.par_requests.get_mut(&uri) {
+                        req.used = false;
+                    }
+                }),
+            ))
         })
         .await
-        .map_err(|error| QidError::Internal {
-            message: format!("PAR consumption persistence failed: {error}"),
-        })?
     }
 
     async fn cleanup_expired_par_requests(&self, now: u64, limit: u32) -> QidResult<u64> {
@@ -609,16 +654,10 @@ impl TokenRepository for FileRepository {
         decided_at: u64,
         approved: bool,
     ) -> QidResult<()> {
-        let repo = self.clone();
         let hash = hash.to_owned();
         let code = user_code.to_owned();
         let user = user_id.to_owned();
-        tokio::spawn(async move {
-            let guard = match repo.flush_mode {
-                FileFlushMode::Immediate => Some(repo.save_lock.lock().await),
-                FileFlushMode::Interval(_) => None,
-            };
-            let mut store = repo.store.write().await;
+        self.commit_grant(move |store| {
             let snapshot = crate::domain::pending_device(
                 store.device_authorization_grants.get(&hash),
                 &code,
@@ -648,20 +687,18 @@ impl TokenRepository for FileRepository {
             grant.user_id = Some(user);
             grant.approved_at = approved.then_some(decided_at);
             grant.denied_at = (!approved).then_some(decided_at);
-            if let Err(error) = repo.persist_account_store(guard.as_ref(), &store).await {
-                if let Some(grant) = store.device_authorization_grants.get_mut(&hash) {
-                    grant.user_id = None;
-                    grant.approved_at = None;
-                    grant.denied_at = None;
-                }
-                return Err(error);
-            }
-            Ok(())
+            Ok((
+                (),
+                Some(move |store: &mut Store, _| {
+                    if let Some(grant) = store.device_authorization_grants.get_mut(&hash) {
+                        grant.user_id = None;
+                        grant.approved_at = None;
+                        grant.denied_at = None;
+                    }
+                }),
+            ))
         })
         .await
-        .map_err(|error| QidError::Internal {
-            message: format!("device decision persistence failed: {error}"),
-        })?
     }
 
     async fn record_pending_poll(
@@ -669,32 +706,24 @@ impl TokenRepository for FileRepository {
         target: crate::GrantKey,
         now: u64,
     ) -> QidResult<crate::PollOutcome> {
-        let repo = self.clone();
-        tokio::spawn(async move {
-            let guard = match repo.flush_mode {
-                FileFlushMode::Immediate => Some(repo.save_lock.lock().await),
-                FileFlushMode::Interval(_) => None,
-            };
-            let mut store = repo.store.write().await;
+        self.commit_grant(move |store| {
             let Some((last, interval)) = store.pending_poll(&target, now) else {
-                return Ok(crate::PollOutcome::Pending);
+                return Ok((crate::PollOutcome::Pending, None));
             };
             let previous = (*last, *interval);
             let (at, next, outcome) = crate::domain::next_poll(*last, *interval, now)?;
             *last = Some(at);
             *interval = next;
-            if let Err(e) = repo.persist_account_store(guard.as_ref(), &store).await {
-                if let Some((last, interval)) = store.pending_poll(&target, now) {
-                    (*last, *interval) = previous;
-                }
-                return Err(e);
-            }
-            Ok(outcome)
+            Ok((
+                outcome,
+                Some(move |store: &mut Store, _| {
+                    if let Some((last, interval)) = store.pending_poll(&target, now) {
+                        (*last, *interval) = previous;
+                    }
+                }),
+            ))
         })
         .await
-        .map_err(|e| QidError::Internal {
-            message: format!("grant poll persistence failed: {e}"),
-        })?
     }
 
     async fn consume_approved_grant(
@@ -704,13 +733,7 @@ impl TokenRepository for FileRepository {
         now: u64,
     ) -> QidResult<()> {
         let user = user.to_owned();
-        let repo = self.clone();
-        tokio::spawn(async move {
-            let guard = match repo.flush_mode {
-                FileFlushMode::Immediate => Some(repo.save_lock.lock().await),
-                FileFlushMode::Interval(_) => None,
-            };
-            let mut store = repo.store.write().await;
+        self.commit_grant(move |store| {
             let state = match &target {
                 crate::GrantKey::Device(hash) => {
                     store.device_authorization_grants.get(hash).map(Into::into)
@@ -722,16 +745,14 @@ impl TokenRepository for FileRepository {
             };
             target.check_redemption(state, &user, now)?;
             let previous = store.set_consumed(&target, true, None);
-            if let Err(e) = repo.persist_account_store(guard.as_ref(), &store).await {
-                store.set_consumed(&target, false, previous);
-                return Err(e);
-            }
-            Ok(())
+            Ok((
+                (),
+                Some(move |store: &mut Store, _| {
+                    store.set_consumed(&target, false, previous);
+                }),
+            ))
         })
         .await
-        .map_err(|e| QidError::Internal {
-            message: format!("grant redemption persistence failed: {e}"),
-        })?
     }
 
     async fn store_backchannel_authentication_grant(
@@ -767,35 +788,27 @@ impl TokenRepository for FileRepository {
         decided_at: u64,
         approved: bool,
     ) -> QidResult<Option<ClientNotificationToken>> {
-        let repo = self.clone();
         let hash = auth_req_id_hash.to_owned();
         let user = user_id.to_owned();
-        tokio::spawn(async move {
-            let guard = match repo.flush_mode {
-                FileFlushMode::Immediate => Some(repo.save_lock.lock().await),
-                FileFlushMode::Interval(_) => None,
-            };
-            let mut store = repo.store.write().await;
+        self.commit_grant(move |store| {
             let token = crate::domain::decide_backchannel(
                 store.backchannel_authentication_grants.get_mut(&hash),
                 &user,
                 decided_at,
                 approved,
             )?;
-            if let Err(error) = repo.persist_account_store(guard.as_ref(), &store).await {
-                if let Some(grant) = store.backchannel_authentication_grants.get_mut(&hash) {
-                    grant.approved_at = None;
-                    grant.denied_at = None;
-                    grant.client_notification_token = token;
-                }
-                return Err(error);
-            }
-            Ok(token)
+            Ok((
+                token,
+                Some(move |store: &mut Store, token| {
+                    if let Some(grant) = store.backchannel_authentication_grants.get_mut(&hash) {
+                        grant.approved_at = None;
+                        grant.denied_at = None;
+                        grant.client_notification_token = token;
+                    }
+                }),
+            ))
         })
         .await
-        .map_err(|error| QidError::Internal {
-            message: format!("CIBA decision persistence failed: {error}"),
-        })?
     }
 
     async fn cleanup_expired_backchannel_authentication_grants(

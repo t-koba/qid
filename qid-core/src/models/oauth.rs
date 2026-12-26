@@ -91,6 +91,12 @@ pub struct AuthorizationCode {
     pub dpop_jkt: Option<String>,
 }
 
+impl AuthorizationCode {
+    pub fn is_live_at(&self, now: u64) -> bool {
+        self.created_at <= now && now < self.expires_at
+    }
+}
+
 /// A refresh token family.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TokenFamily {

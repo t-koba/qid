@@ -175,7 +175,7 @@ fn validate_code_identity<R: Repository>(
     };
     if code.starts_with(crate::client_metadata::CODE_PREFIX) != cimd
         || auth_code.used
-        || auth_code.expires_at <= qid_core::util::now_seconds()
+        || !auth_code.is_live_at(qid_core::util::now_seconds())
         || !redirect_uri_matches
         || auth_code.client_id != client.client_id
         || auth_code.realm_id != client.realm_id
@@ -312,7 +312,8 @@ async fn consume_authorization_code<R: Repository>(
     let repo = &*state.repo;
     #[cfg(test)]
     let repo = tests::ObservedAuthCode(repo);
-    repo.mark_authorization_code_used(auth_code).await
+    repo.mark_authorization_code_used(auth_code, qid_core::util::now_seconds())
+        .await
 }
 
 fn issuance_identity(

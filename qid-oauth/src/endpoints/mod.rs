@@ -340,7 +340,7 @@ pub use token_grant::{authorization_code_grant, client_credentials_grant, refres
 pub use token_issue::{
     TokenIssueClaims, access_token_type_for_cnf, decode_opaque_access_token,
     encode_opaque_access_token, format_access_token, issue_access_token, issue_id_token,
-    issue_token_pair, sign_access_token, sign_refresh_token,
+    issue_token_pair, release_verified_claims, sign_access_token, sign_refresh_token,
 };
 
 pub(crate) use token_issue::{checked_capped_token_expiry, checked_token_expiry, generate_jti};

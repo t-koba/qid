@@ -61,8 +61,16 @@ pub(crate) async fn redeem_code<R: Repository>(
             &scopes,
         ));
     }
-    let id_token_verified_claims =
-        release_id_token_verified_claims(state, realm, client, &auth_code, &scopes, cimd).await;
+    let policy = qid_core::identity_assurance::release_policy(realm, client, &scopes, cimd);
+    let id_token_verified_claims = crate::endpoints::release_verified_claims(
+        state,
+        client,
+        &auth_code.user_id,
+        auth_code.id_token_verified_claims.as_ref(),
+        policy,
+        qid_core::util::now_seconds(),
+    )
+    .await;
     let pair = issue_token_pair_for_code(
         state,
         &issuer,
@@ -72,7 +80,12 @@ pub(crate) async fn redeem_code<R: Repository>(
         &scopes,
         claims,
         sub_override.as_deref(),
-        release_userinfo_verified_claims(realm, client, &auth_code, &scopes, cimd),
+        policy.and_then(|policy| {
+            qid_core::identity_assurance::select(
+                auth_code.userinfo_verified_claims.clone()?.0,
+                policy,
+            )
+        }),
     )
     .await?;
     log_token_issued(&auth_code.realm_id, &user.id);
@@ -376,80 +389,6 @@ fn cimd_token_response(
         scope: Some(scopes.join(" ")),
         issued_token_type: None,
     }
-}
-
-async fn release_id_token_verified_claims<R: Repository>(
-    state: &SharedState<R>,
-    realm: &RealmConfig,
-    client: &Client,
-    auth_code: &AuthorizationCode,
-    scopes: &[String],
-    cimd: bool,
-) -> Option<serde_json::Value> {
-    // Opt-in verified_claims for the ID Token only. The stored selector is
-    // narrowed against the current policy, then projected against a current
-    // attestation and active exact consent grants. Absence, withdrawal and
-    // lookup errors omit silently: optional claims must never fail an otherwise
-    // valid redemption. Selectors and envelopes never enter access, refresh,
-    // introspection, audit, or logs.
-    let selector = auth_code.id_token_verified_claims.clone()?;
-    let policy = qid_core::identity_assurance::release_policy(realm, client, scopes, cimd)?;
-    let narrowed = qid_core::identity_assurance::select(selector.0, policy)?;
-    let now = qid_core::util::now_seconds();
-    let realm_id = RealmId::from(realm.id.clone());
-    let snapshot = state
-        .repo
-        .current_ciam_attestation(&realm_id, &auth_code.user_id, now)
-        .await
-        .ok()??;
-    let grants = state
-        .repo
-        .list_ciam_consent_grants(
-            &realm_id,
-            &auth_code.user_id,
-            Some(auth_code.client_id.as_str()),
-        )
-        .await
-        .ok()?
-        .into_iter()
-        .filter(|grant| {
-            qid_core::oauth::client_registration_matches(
-                grant.client_registration_id.as_deref(),
-                client,
-            )
-        })
-        .collect::<Vec<_>>();
-    let allowed_frameworks: Vec<&str> = policy
-        .allowed_frameworks
-        .iter()
-        .map(String::as_str)
-        .collect();
-    let allowed_claims: Vec<&str> = policy.allowed_claims.iter().map(String::as_str).collect();
-    qid_core::identity_assurance::release(
-        &serde_json::Value::Object(narrowed.0),
-        Some(&snapshot),
-        &qid_core::identity_assurance::Release {
-            realm_id: &realm.id,
-            user_id: &auth_code.user_id,
-            client_id: &auth_code.client_id,
-            allowed_frameworks: &allowed_frameworks,
-            allowed_claims: &allowed_claims,
-            grants: &grants,
-            now_epoch_seconds: now,
-        },
-    )
-}
-
-fn release_userinfo_verified_claims(
-    realm: &RealmConfig,
-    client: &Client,
-    auth_code: &AuthorizationCode,
-    scopes: &[String],
-    cimd: bool,
-) -> Option<VerifiedClaimsSelector> {
-    qid_core::identity_assurance::release_policy(realm, client, scopes, cimd).and_then(|policy| {
-        qid_core::identity_assurance::select(auth_code.userinfo_verified_claims.clone()?.0, policy)
-    })
 }
 
 #[expect(

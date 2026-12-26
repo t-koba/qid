@@ -268,10 +268,8 @@ async fn userinfo_verified_claims<R: Repository>(
     if now >= deadline {
         return None;
     }
-    let selector = family.userinfo_verified_claims.clone()?;
-    if !family.scopes.iter().any(|s| s == "openid")
-        || !decoded.scope.split(' ').any(|s| s == "openid")
-    {
+    let selector = family.userinfo_verified_claims.as_ref()?;
+    if !decoded.scope.split(' ').any(|s| s == "openid") {
         return None;
     }
     let client = state
@@ -286,45 +284,13 @@ async fn userinfo_verified_claims<R: Repository>(
     ) {
         return None;
     }
-    let policy =
-        qid_core::identity_assurance::release_policy(realm, &client, &family.scopes, false)?;
-    let narrowed = qid_core::identity_assurance::select(selector.0, policy)?;
-    let snapshot = state
-        .repo
-        .current_ciam_attestation(&RealmId::from(realm.id.clone()), &decoded.user_id, now)
-        .await
-        .ok()??;
-    let grants = state
-        .repo
-        .list_ciam_consent_grants(
-            &RealmId::from(realm.id.clone()),
-            &decoded.user_id,
-            Some(decoded.client_id.as_str()),
-        )
-        .await
-        .ok()?
-        .into_iter()
-        .filter(|grant| {
-            qid_core::oauth::client_registration_matches(
-                grant.client_registration_id.as_deref(),
-                &client,
-            )
-        })
-        .collect::<Vec<_>>();
-    let allowed_frameworks: Vec<&str> = policy
-        .allowed_frameworks
-        .iter()
-        .map(String::as_str)
-        .collect();
-    let allowed_claims: Vec<&str> = policy.allowed_claims.iter().map(String::as_str).collect();
-    let context = qid_core::identity_assurance::Release {
-        realm_id: &realm.id,
-        user_id: &decoded.user_id,
-        client_id: &decoded.client_id,
-        allowed_frameworks: &allowed_frameworks,
-        allowed_claims: &allowed_claims,
-        grants: &grants,
-        now_epoch_seconds: now,
-    };
-    qid_core::identity_assurance::release(&Value::Object(narrowed.0), Some(&snapshot), &context)
+    qid_oauth::endpoints::release_verified_claims(
+        state,
+        &client,
+        &decoded.user_id,
+        Some(selector),
+        qid_core::identity_assurance::release_policy(realm, &client, &family.scopes, false),
+        now,
+    )
+    .await
 }

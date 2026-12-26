@@ -21,6 +21,25 @@ pub struct CiamConsentGrant {
 }
 
 impl CiamConsentGrant {
+    /// A grant applies only to its original registered client, never a recycled public ID.
+    pub fn active_for(
+        &self,
+        realm: &str,
+        user: &str,
+        client: &str,
+        registration: &str,
+        now: u64,
+    ) -> bool {
+        !self.revoked
+            && self.granted_at_epoch_seconds <= now
+            && self.realm_id == realm
+            && self.user_id == user
+            && self.client_id == client
+            && !registration.is_empty()
+            && self.client_registration_id.as_deref() == Some(registration)
+            && self.validate().is_ok()
+    }
+
     pub fn validate(&self) -> QidResult<()> {
         require_non_empty("CIAM consent id", &self.id)?;
         require_non_empty("CIAM consent realm_id", &self.realm_id)?;

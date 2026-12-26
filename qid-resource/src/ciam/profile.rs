@@ -230,44 +230,37 @@ pub async fn consent_evaluate<R: Repository>(
     Path(realm): Path<String>,
     JsonObject(req): JsonObject<ConsentEvaluationRequest>,
 ) -> Response {
-    if let Some(user_id) = &req.user_id
-        && let Err(e) = session_auth::require_session(&headers, &state, &realm, user_id).await
-    {
-        return e;
-    }
-    let mut effective = req.clone();
-    if let Some(user_id) = &req.user_id {
-        match state
+    let mut effective = req;
+    if let Some(user_id) = &effective.user_id {
+        if let Err(e) = session_auth::require_session(&headers, &state, &realm, user_id).await {
+            return e;
+        }
+        let realm_id = RealmId::from(realm.as_str());
+        let client_id = &effective.client_id;
+        let live = match state
             .repo
-            .list_ciam_consent_grants(&RealmId(realm.clone()), user_id, Some(&req.client_id))
+            .get_client_by_client_id(&realm_id, client_id)
             .await
         {
-            Ok(grants) => {
-                // Only the live registration's grants count: a recycled public
-                // ID under a new registration starts without consent, and
-                // legacy rows without a registration never count.
-                let live = state
-                    .repo
-                    .get_client_by_client_id(&RealmId(realm.clone()), &req.client_id)
-                    .await;
-                let granted = match live {
-                    Ok(Some(client)) => grants
-                        .into_iter()
-                        .filter(|grant| {
-                            !grant.revoked
-                                && qid_core::oauth::client_registration_matches(
-                                    grant.client_registration_id.as_deref(),
-                                    &client,
-                                )
-                        })
-                        .flat_map(|grant| grant.granted_claims)
-                        .collect::<BTreeSet<_>>(),
-                    Ok(None) => BTreeSet::new(),
-                    Err(err) => return qid_http::error_response(err),
-                };
-                effective.granted_claims.extend(granted);
-            }
+            Ok(client) => client,
             Err(err) => return qid_http::error_response(err),
+        };
+        if let Some(client) = live {
+            let grants = match state
+                .repo
+                .list_ciam_consent_grants(&realm_id, user_id, Some(client_id))
+                .await
+            {
+                Ok(grants) => grants,
+                Err(err) => return qid_http::error_response(err),
+            };
+            let now = util::now_seconds();
+            effective.granted_claims.extend(
+                grants
+                    .into_iter()
+                    .filter(|grant| grant.active_for(&realm, user_id, client_id, &client.id, now))
+                    .flat_map(|grant| grant.granted_claims),
+            );
         }
     }
     Json(serde_json::json!({

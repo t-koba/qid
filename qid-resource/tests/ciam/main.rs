@@ -191,7 +191,7 @@ fn consent_grant(id: &str, user_id: &str, client_id: &str, granted_claims: &[&st
         "client_id": client_id,
         "granted_claims": granted_claims,
         "terms_version": "2026-06",
-        "granted_at_epoch_seconds": 1800000000u64,
+        "granted_at_epoch_seconds": qid_core::util::now_seconds(),
         "revoked": false
     })
     .to_string()

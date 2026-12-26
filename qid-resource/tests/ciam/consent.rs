@@ -79,6 +79,25 @@ async fn ciam_consent_grant_id_is_bound_to_owner() {
     );
     assert_eq!(dashboard["identity_links"], serde_json::json!([]));
 
+    // A stored grant is visible to the account but not effective before its grant time.
+    let mut future: serde_json::Value = serde_json::from_str(&consent_grant(
+        "future",
+        "user-ciam",
+        "client-ciam",
+        &["phone"],
+    ))
+    .unwrap();
+    future["granted_at_epoch_seconds"] = (qid_core::util::now_seconds() + 3600).into();
+    let response = send(
+        &app,
+        Method::POST,
+        "/api/v1/test/ciam/consent/grants",
+        Some(&victim_cookie),
+        Some(&future.to_string()),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+
     let body = consent_evaluate(
         "user-ciam",
         "client-ciam",

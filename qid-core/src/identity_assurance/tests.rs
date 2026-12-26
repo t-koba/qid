@@ -19,6 +19,7 @@ fn release(grants: &[CiamConsentGrant]) -> Release<'_> {
         realm_id: "r",
         user_id: "u",
         client_id: "c",
+        client_registration_id: "reg-c",
         allowed_frameworks: &["tf"],
         allowed_claims: &["given_name", "family_name", "time"],
         grants,
@@ -148,6 +149,10 @@ fn account_validity_policy_and_active_grants_are_mandatory() {
         assert!(project(&request, &wrong, &valid).is_none());
     }
     let invalid = [
+        CiamConsentGrant {
+            client_registration_id: Some("prior".into()),
+            ..base.clone()
+        },
         CiamConsentGrant {
             revoked: true,
             ..base.clone()

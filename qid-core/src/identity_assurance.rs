@@ -114,6 +114,7 @@ pub struct Release<'a> {
     pub realm_id: &'a str,
     pub user_id: &'a str,
     pub client_id: &'a str,
+    pub client_registration_id: &'a str,
     pub allowed_frameworks: &'a [&'a str],
     pub allowed_claims: &'a [&'a str],
     pub grants: &'a [CiamConsentGrant],
@@ -205,12 +206,13 @@ pub fn project(request: &Value, snapshot: &Attestation, release: &Release<'_>) -
         .grants
         .iter()
         .filter(|g| {
-            !g.revoked
-                && g.granted_at_epoch_seconds <= now
-                && g.realm_id == release.realm_id
-                && g.user_id == release.user_id
-                && g.client_id == release.client_id
-                && g.validate().is_ok()
+            g.active_for(
+                release.realm_id,
+                release.user_id,
+                release.client_id,
+                release.client_registration_id,
+                now,
+            )
         })
         .flat_map(|g| g.granted_claims.iter().map(String::as_str))
         .collect();

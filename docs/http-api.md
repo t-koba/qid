@@ -1613,7 +1613,7 @@ realms return HTTP 404.
 | `POST` | `/api/v1/:realm/ciam/profile/submit` | Submit progressive profile. |
 | `POST` | `/api/v1/:realm/ciam/passwordless/migrate` | Passwordless migration. |
 | `GET` | `/api/v1/:realm/ciam/passwordless/campaign` | Passwordless campaign. |
-| `POST` | `/api/v1/:realm/ciam/consent/evaluate` | Evaluate consent. |
+| `POST` | `/api/v1/:realm/ciam/consent/evaluate` | Preview consent using supplied claim lists. With a user session, add only valid, unrevoked grants for the current registration whose grant time has arrived. |
 | `POST` | `/api/v1/:realm/ciam/consent/grants` | Grant consent. Grant IDs are global and bound to `(realm, user, client)`; foreign-owner ID reuse returns `409 Conflict` without changing the incumbent. Same-owner updates remain supported. |
 | `POST` | `/api/v1/:realm/ciam/identity-links` | Session authentication required; all writes return `400 Bad Request` because this surface has no provider proof. No link or create audit is persisted. |
 | `POST` | `/api/v1/:realm/ciam/identity-links/lookup` | Lookup a verified identity link only. |

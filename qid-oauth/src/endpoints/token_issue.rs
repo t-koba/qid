@@ -499,6 +499,54 @@ fn token_amr(claims: TokenIssueClaims<'_>) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// ID Token and UserInfo both narrow the stored selector under current policy.
+/// Missing evidence or a failed lookup omits only the optional claim.
+pub async fn release_verified_claims<R: Repository>(
+    state: &SharedState<R>,
+    client: &qid_core::models::Client,
+    user_id: &str,
+    selector: Option<&qid_core::models::VerifiedClaimsSelector>,
+    policy: Option<&qid_core::config::AttestationPolicy>,
+    now: u64,
+) -> Option<serde_json::Value> {
+    use qid_core::identity_assurance::{Release, release, select};
+    let policy = policy?;
+    let narrowed = select(selector?.0.clone(), policy)?;
+    let realm = qid_core::tenant::RealmId::from(client.realm_id.as_str());
+    let snapshot = state
+        .repo
+        .current_ciam_attestation(&realm, user_id, now)
+        .await
+        .ok()??;
+    let grants = state
+        .repo
+        .list_ciam_consent_grants(&realm, user_id, Some(&client.client_id))
+        .await
+        .ok()?;
+    release(
+        &serde_json::Value::Object(narrowed.0),
+        Some(&snapshot),
+        &Release {
+            realm_id: &client.realm_id,
+            user_id,
+            client_id: &client.client_id,
+            client_registration_id: &client.id,
+            allowed_frameworks: &policy
+                .allowed_frameworks
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            allowed_claims: &policy
+                .allowed_claims
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            grants: &grants,
+            now_epoch_seconds: now,
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::checked_capped_token_expiry;

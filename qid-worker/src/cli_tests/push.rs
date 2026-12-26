@@ -50,10 +50,6 @@ async fn push_cleanup_command_is_bounded_and_independent_of_audit() {
     let mut stored: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&store).unwrap()).unwrap();
     stored["store"]["realm_issuers"]["r"] = serde_json::json!("https://r.example.org");
-    stored["store"]["access_tokens"]["expired"] = serde_json::json!({
-        "jti":"expired", "user_id":"u", "client_id":"client", "client_registration_id":null,
-        "realm_id":"r", "scopes":[], "token_format":"opaque", "revoked":true, "issued_at":1, "expires_at":2
-    });
     stored["store"]["users"]["u"] = serde_json::json!({
         "id": "u",
         "realm_id": "r",
@@ -98,6 +94,13 @@ async fn push_cleanup_command_is_bounded_and_independent_of_audit() {
             PersonTokenInteractionStatus,
         };
         let seeded = AnyRepository::connect(store.to_str().unwrap())
+            .await
+            .unwrap();
+        let expired = serde_json::from_value(serde_json::json!({
+        "jti":"expired", "user_id":"u", "client_id":"client", "client_registration_id":null,
+        "realm_id":"r", "scopes":[], "token_format":"opaque", "revoked":true, "issued_at":1, "expires_at":2
+    })).unwrap();
+        qid_storage::TokenRepository::create_access_token(&seeded, &expired)
             .await
             .unwrap();
         let agent_jwk = serde_json::json!({"kty":"OKP","crv":"Ed25519","x":"abc"});

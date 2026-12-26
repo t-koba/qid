@@ -454,7 +454,7 @@ impl FileRepository {
         &self,
         id: &str,
         select: fn(&mut Store) -> &mut HashMap<String, T>,
-        matches: impl FnOnce(&T) -> bool + Send + 'static,
+        matches: impl FnOnce(&T) -> bool + Send,
     ) -> QidResult<()> {
         let id = id.to_owned();
         self.commit_change(move |store| {

@@ -1,7 +1,7 @@
 use super::*;
 
 /// Custom-domain IDs remain tenant-owned through lifecycle updates and deletes.
-pub async fn assert_delegated_admin_lifecycle<R>(repo: &R)
+pub async fn assert_delegated_admin_lifecycle<R>(repo: &R) -> DelegatedTenantAdmin
 where
     R: SaasRepository + RealmRepository,
 {
@@ -133,4 +133,5 @@ where
         repo.list_delegated_tenant_admins(tenant_a).await.unwrap(),
         vec![revoked]
     );
+    updated
 }

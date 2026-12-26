@@ -54,37 +54,40 @@ impl SaasRepository for FileRepository {
 
     async fn store_custom_domain(&self, domain: &CustomDomain) -> QidResult<()> {
         domain.validate()?;
-        let mut store = self.store.write().await;
-        crate::domain::validate_realm_placement(
-            store
-                .realm_tenants
-                .get(&domain.realm_id)
-                .map(String::as_str),
-            &domain.tenant_id,
-            crate::domain::resource::CUSTOM_DOMAIN,
-        )?;
-        if store.custom_domains.values().any(|stored| {
-            stored.id != domain.id && stored.hostname.eq_ignore_ascii_case(&domain.hostname)
-        }) {
-            return Err(QidError::Storage {
-                message: "custom domain hostname already exists".to_string(),
-            });
-        }
-        crate::ownership::ensure_same_binding(
-            store
-                .custom_domains
-                .get(&domain.id)
-                .map(|existing| &existing.tenant_id),
-            &domain.tenant_id,
-            crate::domain::conflict::custom_domain_other_tenant,
-        )?;
-        let mut stored = domain.clone();
-        if let Some(existing) = store.custom_domains.get(&domain.id) {
-            stored.realm_id.clone_from(&existing.realm_id);
-        }
-        store.custom_domains.insert(stored.id.clone(), stored);
-        drop(store);
-        self.save().await
+        self.put_record(
+            |s| &mut s.custom_domains,
+            |store| {
+                crate::domain::validate_realm_placement(
+                    store
+                        .realm_tenants
+                        .get(&domain.realm_id)
+                        .map(String::as_str),
+                    &domain.tenant_id,
+                    crate::domain::resource::CUSTOM_DOMAIN,
+                )?;
+                if store.custom_domains.values().any(|stored| {
+                    stored.id != domain.id && stored.hostname.eq_ignore_ascii_case(&domain.hostname)
+                }) {
+                    return Err(QidError::Storage {
+                        message: "custom domain hostname already exists".to_string(),
+                    });
+                }
+                crate::ownership::ensure_same_binding(
+                    store
+                        .custom_domains
+                        .get(&domain.id)
+                        .map(|existing| &existing.tenant_id),
+                    &domain.tenant_id,
+                    crate::domain::conflict::custom_domain_other_tenant,
+                )?;
+                let mut stored = domain.clone();
+                if let Some(existing) = store.custom_domains.get(&domain.id) {
+                    stored.realm_id.clone_from(&existing.realm_id);
+                }
+                Ok(Some((stored.id.clone(), stored)))
+            },
+        )
+        .await
     }
 
     async fn list_custom_domains(&self, tenant_id: &str) -> QidResult<Vec<CustomDomain>> {
@@ -100,38 +103,40 @@ impl SaasRepository for FileRepository {
     }
 
     async fn delete_custom_domain(&self, tenant_id: &str, id: &str) -> QidResult<()> {
-        let owner = tenant_id.to_string();
         self.remove_where(
             id,
             |store| &mut store.custom_domains,
-            move |row| row.tenant_id == owner,
+            |row| row.tenant_id == tenant_id,
         )
         .await
     }
 
     async fn store_ciam_brand(&self, brand: &CiamBrand) -> QidResult<()> {
         brand.validate()?;
-        let mut store = self.store.write().await;
-        crate::domain::validate_realm_placement(
-            store.realm_tenants.get(&brand.realm_id).map(String::as_str),
-            &brand.tenant_id,
-            crate::domain::resource::CIAM_BRAND,
-        )?;
-        crate::ownership::ensure_same_binding(
-            store
-                .ciam_brands
-                .get(&brand.id)
-                .map(|existing| &existing.tenant_id),
-            &brand.tenant_id,
-            crate::domain::conflict::ciam_brand_other_tenant,
-        )?;
-        let mut stored = brand.clone();
-        if let Some(existing) = store.ciam_brands.get(&brand.id) {
-            stored.realm_id.clone_from(&existing.realm_id);
-        }
-        store.ciam_brands.insert(stored.id.clone(), stored);
-        drop(store);
-        self.save().await
+        self.put_record(
+            |s| &mut s.ciam_brands,
+            |store| {
+                crate::domain::validate_realm_placement(
+                    store.realm_tenants.get(&brand.realm_id).map(String::as_str),
+                    &brand.tenant_id,
+                    crate::domain::resource::CIAM_BRAND,
+                )?;
+                crate::ownership::ensure_same_binding(
+                    store
+                        .ciam_brands
+                        .get(&brand.id)
+                        .map(|existing| &existing.tenant_id),
+                    &brand.tenant_id,
+                    crate::domain::conflict::ciam_brand_other_tenant,
+                )?;
+                let mut stored = brand.clone();
+                if let Some(existing) = store.ciam_brands.get(&brand.id) {
+                    stored.realm_id.clone_from(&existing.realm_id);
+                }
+                Ok(Some((stored.id.clone(), stored)))
+            },
+        )
+        .await
     }
 
     async fn list_ciam_brands(&self, tenant_id: &str) -> QidResult<Vec<CiamBrand>> {
@@ -147,46 +152,45 @@ impl SaasRepository for FileRepository {
     }
 
     async fn delete_ciam_brand(&self, tenant_id: &str, id: &str) -> QidResult<()> {
-        let owner = tenant_id.to_string();
         self.remove_where(
             id,
             |store| &mut store.ciam_brands,
-            move |row| row.tenant_id == owner,
+            |row| row.tenant_id == tenant_id,
         )
         .await
     }
 
     async fn store_app_catalog_entry(&self, entry: &AppCatalogEntry) -> QidResult<()> {
-        let mut store = self.store.write().await;
-        crate::domain::validate_app_catalog_entry(
-            entry,
-            crate::domain::AppCatalogFacts {
-                realm_tenant: store.realm_tenants.get(&entry.realm_id).map(String::as_str),
-                oidc_client_exists: entry.oidc_client_id.as_ref().is_some_and(|id| {
-                    store
-                        .clients
-                        .values()
-                        .any(|client| client.realm_id == entry.realm_id && client.client_id == *id)
-                }),
-                connector: entry
-                    .marketplace_connector_id
-                    .as_ref()
-                    .and_then(|id| store.marketplace_connectors.get(id))
-                    .map(|connector| crate::domain::AppCatalogConnectorFacts {
-                        tenant_id: &connector.tenant_id,
-                        connector_type: connector.connector_type.clone(),
-                        saml_entity_id: connector.config_json["entity_id"].as_str(),
-                    }),
+        self.put_record(
+            |s| &mut s.app_catalog_entries,
+            |store| {
+                crate::domain::validate_app_catalog_entry(
+                    entry,
+                    crate::domain::AppCatalogFacts {
+                        realm_tenant: store.realm_tenants.get(&entry.realm_id).map(String::as_str),
+                        oidc_client_exists: entry.oidc_client_id.as_ref().is_some_and(|id| {
+                            store.clients.values().any(|client| {
+                                client.realm_id == entry.realm_id && client.client_id == *id
+                            })
+                        }),
+                        connector: entry
+                            .marketplace_connector_id
+                            .as_ref()
+                            .and_then(|id| store.marketplace_connectors.get(id))
+                            .map(|connector| crate::domain::AppCatalogConnectorFacts {
+                                tenant_id: &connector.tenant_id,
+                                connector_type: connector.connector_type.clone(),
+                                saml_entity_id: connector.config_json["entity_id"].as_str(),
+                            }),
+                    },
+                )?;
+                reject_duplicate_id(store.app_catalog_entries.contains_key(&entry.id), || {
+                    crate::domain::conflict::app_catalog_entry()
+                })?;
+                Ok(Some((entry.id.clone(), entry.clone())))
             },
-        )?;
-        reject_duplicate_id(store.app_catalog_entries.contains_key(&entry.id), || {
-            crate::domain::conflict::app_catalog_entry()
-        })?;
-        store
-            .app_catalog_entries
-            .insert(entry.id.clone(), entry.clone());
-        drop(store);
-        self.save().await
+        )
+        .await
     }
 
     async fn list_app_catalog_entries(&self, tenant_id: &str) -> QidResult<Vec<AppCatalogEntry>> {
@@ -202,11 +206,10 @@ impl SaasRepository for FileRepository {
     }
 
     async fn delete_app_catalog_entry(&self, tenant_id: &str, id: &str) -> QidResult<()> {
-        let owner = tenant_id.to_string();
         self.remove_where(
             id,
             |store| &mut store.app_catalog_entries,
-            move |row| row.tenant_id == owner,
+            |row| row.tenant_id == tenant_id,
         )
         .await
     }
@@ -238,9 +241,14 @@ impl SaasRepository for FileRepository {
     }
 
     async fn delete_marketplace_connector(&self, tenant_id: &str, id: &str) -> QidResult<()> {
-        let mut store = self.store.write().await;
-        let connector = store.marketplace_connectors.get(id);
-        if connector.is_some_and(|c| c.tenant_id == tenant_id) {
+        self.commit_change(|store| {
+            if store
+                .marketplace_connectors
+                .get(id)
+                .is_none_or(|c| c.tenant_id != tenant_id)
+            {
+                return Ok(((), None));
+            }
             if store
                 .app_catalog_entries
                 .values()
@@ -248,30 +256,36 @@ impl SaasRepository for FileRepository {
             {
                 return Err(crate::domain::marketplace_connector_referenced());
             }
-            store.marketplace_connectors.remove(id);
-        }
-        drop(store);
-        self.save().await
+            let removed = store.marketplace_connectors.remove_entry(id);
+            Ok((
+                (),
+                Some(move |store: &mut Store, ()| store.marketplace_connectors.extend(removed)),
+            ))
+        })
+        .await
     }
 
     async fn store_usage_billing_event(&self, event: &UsageBillingEvent) -> QidResult<()> {
         event.validate()?;
-        let mut store = self.store.write().await;
-        reject_duplicate_id(store.usage_billing_events.contains_key(&event.id), || {
-            crate::domain::conflict::usage_billing_event()
-        })?;
-        if store.usage_billing_events.values().any(|stored| {
-            stored.tenant_id == event.tenant_id && stored.idempotency_key == event.idempotency_key
-        }) {
-            return Err(QidError::Storage {
-                message: "usage billing idempotency key already exists for tenant".to_string(),
-            });
-        }
-        store
-            .usage_billing_events
-            .insert(event.id.clone(), event.clone());
-        drop(store);
-        self.save().await
+        self.put_record(
+            |s| &mut s.usage_billing_events,
+            |store| {
+                reject_duplicate_id(store.usage_billing_events.contains_key(&event.id), || {
+                    crate::domain::conflict::usage_billing_event()
+                })?;
+                if store.usage_billing_events.values().any(|stored| {
+                    stored.tenant_id == event.tenant_id
+                        && stored.idempotency_key == event.idempotency_key
+                }) {
+                    return Err(QidError::Storage {
+                        message: "usage billing idempotency key already exists for tenant"
+                            .to_string(),
+                    });
+                }
+                Ok(Some((event.id.clone(), event.clone())))
+            },
+        )
+        .await
     }
 
     async fn list_usage_billing_events(
@@ -327,27 +341,26 @@ impl SaasRepository for FileRepository {
 
     async fn store_delegated_tenant_admin(&self, admin: &DelegatedTenantAdmin) -> QidResult<()> {
         admin.validate()?;
-        let store = self.store.read().await;
-        crate::domain::validate_delegated_admin_realms(
-            &admin.tenant_id,
-            admin
-                .allowed_realm_ids
-                .iter()
-                .map(|realm_id| store.realm_tenants.get(realm_id).map(String::as_str)),
-        )?;
-        drop(store);
-        let mut store = self.store.write().await;
-        let existing = store.delegated_tenant_admins.get(&admin.id);
-        crate::ownership::ensure_same_binding(
-            existing.map(|existing| (&existing.tenant_id, !existing.revoked)),
-            (&admin.tenant_id, true),
-            crate::domain::conflict::delegated_admin_foreign_or_revoked,
-        )?;
-        store
-            .delegated_tenant_admins
-            .insert(admin.id.clone(), admin.clone());
-        drop(store);
-        self.save().await
+        self.put_record(
+            |s| &mut s.delegated_tenant_admins,
+            |store| {
+                crate::domain::validate_delegated_admin_realms(
+                    &admin.tenant_id,
+                    admin
+                        .allowed_realm_ids
+                        .iter()
+                        .map(|realm_id| store.realm_tenants.get(realm_id).map(String::as_str)),
+                )?;
+                let existing = store.delegated_tenant_admins.get(&admin.id);
+                crate::ownership::ensure_same_binding(
+                    existing.map(|existing| (&existing.tenant_id, !existing.revoked)),
+                    (&admin.tenant_id, true),
+                    crate::domain::conflict::delegated_admin_foreign_or_revoked,
+                )?;
+                Ok(Some((admin.id.clone(), admin.clone())))
+            },
+        )
+        .await
     }
 
     async fn list_delegated_tenant_admins(
@@ -370,16 +383,17 @@ impl SaasRepository for FileRepository {
     }
 
     async fn revoke_delegated_tenant_admin(&self, tenant_id: &str, id: &str) -> QidResult<()> {
-        let mut store = self.store.write().await;
-        let admin = store
-            .delegated_tenant_admins
-            .get_mut(id)
-            .filter(|admin| admin.tenant_id == tenant_id)
-            .ok_or_else(|| QidError::NotFound {
-                resource: crate::domain::resource::delegated_tenant_admin(id),
-            })?;
-        admin.revoked = true;
-        drop(store);
-        self.save().await
+        let found = self
+            .set_tenant_field(
+                tenant_id,
+                id,
+                |s| &mut s.delegated_tenant_admins,
+                |a| (&a.tenant_id, &mut a.revoked),
+                true,
+            )
+            .await?;
+        crate::ownership::ensure_row_present(u64::from(found), || {
+            crate::domain::resource::delegated_tenant_admin(id)
+        })
     }
 }

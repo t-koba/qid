@@ -133,8 +133,18 @@ async fn delegated_admin_lifecycle_holds_in_both_backends() {
     let sql = support::sql_repo().await;
     contracts::assert_delegated_admin_lifecycle(&sql).await;
     sql.close().await;
-    let file = support::file_repo("ownership-contract-delegated-admin").await;
-    contracts::assert_delegated_admin_lifecycle(&file).await;
+    use qid_storage::SaasRepository;
+    let (file, path) = support::file_repo_with_path("ownership-contract-delegated-admin").await;
+    let mut fresh = contracts::assert_delegated_admin_lifecycle(&file).await;
+    fresh.id = "new-grant".into();
+    support::assert_staging_failure(&path, file.store_delegated_tenant_admin(&fresh)).await;
+    assert!(
+        file.list_delegated_tenant_admins(&fresh.tenant_id)
+            .await
+            .unwrap()
+            .iter()
+            .all(|a| a.revoked)
+    );
 }
 
 #[tokio::test]

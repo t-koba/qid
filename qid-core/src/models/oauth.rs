@@ -291,9 +291,7 @@ pub struct DeviceAuthorizationGrant {
     pub client_registration_id: Option<String>,
     pub realm_id: String,
     pub scopes: Vec<String>,
-    #[serde(default)]
     pub resource: Vec<String>,
-    #[serde(default)]
     pub audience: Vec<String>,
     pub user_id: Option<String>,
     pub expires_at: u64,
@@ -301,15 +299,9 @@ pub struct DeviceAuthorizationGrant {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub denied_at: Option<u64>,
     pub consumed: bool,
-    #[serde(default)]
     pub last_poll_at: Option<u64>,
-    #[serde(default = "default_device_poll_interval_seconds")]
     pub poll_interval_seconds: u64,
     pub created_at: u64,
-}
-
-pub fn default_device_poll_interval_seconds() -> u64 {
-    5
 }
 
 /// Bearer credential returned to a CIBA Ping client notification endpoint.
@@ -349,9 +341,7 @@ pub struct BackchannelAuthenticationGrant {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_notification_token: Option<ClientNotificationToken>,
     pub scopes: Vec<String>,
-    #[serde(default)]
     pub resource: Vec<String>,
-    #[serde(default)]
     pub audience: Vec<String>,
     pub user_id: Option<String>,
     pub expires_at: u64,
@@ -359,9 +349,7 @@ pub struct BackchannelAuthenticationGrant {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub denied_at: Option<u64>,
     pub consumed: bool,
-    #[serde(default)]
     pub last_poll_at: Option<u64>,
-    #[serde(default = "default_device_poll_interval_seconds")]
     pub poll_interval_seconds: u64,
     pub created_at: u64,
 }

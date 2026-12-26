@@ -91,27 +91,27 @@ async fn file_siem_delivery_queue_survives_reload() {
 }
 
 #[tokio::test]
-async fn file_polling_grant_targets_survive_reopen_and_legacy_records_default_empty() {
-    use qid_core::models::{BackchannelAuthenticationGrant, DeviceAuthorizationGrant};
-    let path = std::env::temp_dir().join(format!("qid_grant_targets_{}.json", ulid::Ulid::new()));
+async fn file_polling_grants_preserve_authorization_bindings() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.json");
     let repo = setup_at(path.clone()).await;
-    let mut device: DeviceAuthorizationGrant = serde_json::from_value(serde_json::json!({
-        "client_registration_id": "record", "device_code_hash": "device", "user_code": "user-code", "client_id": "client", "realm_id": "test",
-        "scopes": ["read"], "user_id": null, "expires_at": 3000, "approved_at": null, "consumed": false, "created_at": 1
-    })).unwrap();
-    let mut ciba: BackchannelAuthenticationGrant = serde_json::from_value(serde_json::json!({
-        "client_registration_id": "record", "auth_req_id_hash": "ciba", "client_id": "client", "realm_id": "test", "login_hint": "user@example.com",
-        "binding_message": null, "scopes": ["read"], "user_id": null, "expires_at": 3000,
-        "approved_at": null, "consumed": false, "created_at": 1
-    })).unwrap();
-    assert!(device.resource.is_empty() && device.audience.is_empty());
-    assert!(ciba.resource.is_empty() && ciba.audience.is_empty());
-    let client = sample_client("record", "test", "client");
-    repo.create_client(&client).await.unwrap();
-    device.resource = vec!["https://api.example.com/bound".into()];
-    device.audience = vec!["api://bound".into()];
-    ciba.resource = device.resource.clone();
-    ciba.audience = device.audience.clone();
+    let device = serde_json::from_value(serde_json::json!({
+        "client_registration_id": "record", "client_id": "client", "realm_id": "test",
+        "device_code_hash": "device", "user_code": "user-code", "scopes": ["read"],
+        "resource": ["https://api.example.com/bound"], "audience": ["api://bound"],
+        "poll_interval_seconds": 9, "expires_at": 3000, "consumed": false, "created_at": 1
+    }))
+    .unwrap();
+    let ciba = serde_json::from_value(serde_json::json!({
+        "client_registration_id": "record", "client_id": "client", "realm_id": "test",
+        "auth_req_id_hash": "ciba", "login_hint": "user@example.com", "scopes": ["read"],
+        "resource": ["https://api.example.com/ciba"], "audience": ["api://ciba"],
+        "poll_interval_seconds": 7, "expires_at": 3000, "consumed": false, "created_at": 1
+    }))
+    .unwrap();
+    repo.create_client(&sample_client("record", "test", "client"))
+        .await
+        .unwrap();
     repo.store_device_authorization_grant(&device)
         .await
         .unwrap();
@@ -135,15 +135,25 @@ async fn file_polling_grant_targets_survive_reopen_and_legacy_records_default_em
     assert_eq!(loaded.resource, ciba.resource);
     assert_eq!(loaded.audience, ciba.audience);
     drop(repo);
-    let mut stored: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    stored["store"]["device_authorization_grants"]["device"]
-        .as_object_mut()
-        .unwrap()
-        .remove("client_registration_id");
-    std::fs::write(&path, serde_json::to_vec(&stored).unwrap()).unwrap();
-    assert!(FileRepository::new(path.to_str().unwrap()).await.is_err());
-    std::fs::remove_file(path).unwrap();
+    let stored: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    for (table, id, field) in [
+        (
+            "device_authorization_grants",
+            "device",
+            "client_registration_id",
+        ),
+        ("device_authorization_grants", "device", "resource"),
+        ("backchannel_authentication_grants", "ciba", "audience"),
+    ] {
+        let mut damaged = stored.clone();
+        damaged["store"][table][id]
+            .as_object_mut()
+            .unwrap()
+            .remove(field)
+            .unwrap();
+        std::fs::write(&path, serde_json::to_vec(&damaged).unwrap()).unwrap();
+        assert!(FileRepository::new(path.to_str().unwrap()).await.is_err());
+    }
 }
 
 #[tokio::test]

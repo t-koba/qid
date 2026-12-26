@@ -68,6 +68,14 @@ them. On Unix, store and replacement files are requested with owner-only mode
 service identity that must access the store. Other platforms use the filesystem's
 inherited access controls.
 
+### File polling grants
+
+Device and CIBA records must include `resource` and `audience` arrays (empty
+for no requested targets) and `poll_interval_seconds`. Stop writers and back
+up the store. On the working copy, remove incomplete entries from
+`store.device_authorization_grants` and `store.backchannel_authentication_grants`
+and restart those flows rather than guessing their targets or timing.
+
 ### VC status slots
 
 Stop writers and back up the store before upgrading. Every credential status

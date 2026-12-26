@@ -38,7 +38,7 @@ pub use oauth::{
     AccessToken, AuthorizationCode, BackchannelAuthenticationGrant, ClientNotificationToken,
     Device, DeviceAuthorizationGrant, ParRequest, ServiceAccount, Session, TokenFamily,
     TokenFormat, TotpCredential, VcCredentialStatusRecord, VerifiedClaimsSelector,
-    WebAuthnCredential, default_device_poll_interval_seconds,
+    WebAuthnCredential,
 };
 pub use oidc_continuation::{OIDC_CONTINUATION_CONTEXT_MAX_BYTES, OidcAuthorizationContinuation};
 pub use push::{

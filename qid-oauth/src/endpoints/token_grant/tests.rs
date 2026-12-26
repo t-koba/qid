@@ -3,8 +3,8 @@ use std::sync::Arc;
 use qid_core::{
     error::{QidError, QidResult},
     models::{
-        AuthorizationCode, BackchannelAuthenticationGrant, Client, ClientType,
-        DeviceAuthorizationGrant, ParRequest, ServiceAccount, Session, TokenFamily, User,
+        AuthorizationCode, Client, ClientType, ParRequest, ServiceAccount, Session, TokenFamily,
+        User,
     },
     state::SharedState,
     tenant::{RealmId, TenantId},

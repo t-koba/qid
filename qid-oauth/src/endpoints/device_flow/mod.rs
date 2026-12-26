@@ -521,7 +521,7 @@ pub(crate) async fn device_code_grant<R: Repository>(
     let Some(user_id) = grant.user_id.clone() else {
         let outcome = state
             .repo
-            .record_pending_poll(qid_storage::PollTarget::Device(device_code_hash), now)
+            .record_pending_poll(qid_storage::GrantKey::Device(device_code_hash), now)
             .await?;
         return Err(super::pending_response(outcome));
     };
@@ -573,7 +573,11 @@ pub(crate) async fn device_code_grant<R: Repository>(
     let pairwise_subject = super::token::pairwise_sub_override(realm_config, &client, &user.id)?;
     state
         .repo
-        .consume_device_authorization_grant(&device_code_hash)
+        .consume_approved_grant(
+            qid_storage::GrantKey::Device(device_code_hash),
+            &user.id,
+            qid_core::util::now_seconds(),
+        )
         .await?;
     let pair = issue_token_pair(
         state,

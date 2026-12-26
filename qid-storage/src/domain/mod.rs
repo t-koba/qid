@@ -315,6 +315,124 @@ pub fn validate_authz_code_reuse(code: &AuthorizationCode) -> QidResult<()> {
     Ok(())
 }
 
+/// Fields shared by the device and backchannel grant state machines.
+pub(crate) struct GrantState<'a> {
+    device: bool,
+    user: Option<&'a str>,
+    created: u64,
+    expires: u64,
+    approved: Option<u64>,
+    denied: Option<u64>,
+    consumed: bool,
+    last: Option<u64>,
+    interval: u64,
+}
+
+macro_rules! grant_state {
+    ($grant:ty,$device:literal) => {
+        impl<'a> From<&'a $grant> for GrantState<'a> {
+            fn from(g: &'a $grant) -> Self {
+                Self {
+                    device: $device,
+                    user: g.user_id.as_deref(),
+                    created: g.created_at,
+                    expires: g.expires_at,
+                    approved: g.approved_at,
+                    denied: g.denied_at,
+                    consumed: g.consumed,
+                    last: g.last_poll_at,
+                    interval: g.poll_interval_seconds,
+                }
+            }
+        }
+    };
+}
+grant_state!(DeviceAuthorizationGrant, true);
+grant_state!(BackchannelAuthenticationGrant, false);
+
+impl GrantState<'_> {
+    pub(crate) fn pending(&self, now: u64) -> bool {
+        !self.consumed
+            && self.denied.is_none()
+            && self.approved.is_none()
+            && (!self.device || self.user.is_none())
+            && self.created <= now
+            && now < self.expires
+    }
+
+    pub(crate) fn require_pending(&self, now: u64) -> QidResult<()> {
+        if self.pending(now) {
+            return Ok(());
+        }
+        let message = match (self.device, self.denied.is_some()) {
+            (true, true) => conflict::device_grant_already_denied(),
+            (false, true) => conflict::backchannel_grant_already_denied(),
+            (true, false) => conflict::device_grant_already_approved(),
+            (false, false) => conflict::backchannel_grant_already_approved(),
+        };
+        Err(QidError::Conflict { message })
+    }
+
+    pub(crate) fn validate(&self) -> QidResult<()> {
+        if ![
+            Some(self.created),
+            Some(self.expires),
+            self.approved,
+            self.denied,
+            self.last,
+            Some(self.interval),
+        ]
+        .into_iter()
+        .flatten()
+        .all(timestamp_fits_signed)
+            || self.interval == 0
+        {
+            return Err(QidError::BadRequest {
+                message: "invalid grant time or interval".into(),
+            });
+        }
+        Ok(())
+    }
+}
+
+impl crate::GrantKey {
+    pub(crate) fn check_redemption(
+        &self,
+        state: Option<GrantState<'_>>,
+        user: &str,
+        now: u64,
+    ) -> QidResult<()> {
+        let consumed = state.as_ref().is_some_and(|s| s.consumed);
+        let s = crate::ownership::ensure_consumable(
+            state,
+            consumed,
+            || match self {
+                Self::Device(hash) => resource::device_authorization_grant(hash),
+                Self::Backchannel(hash) => resource::backchannel_authentication_grant(hash),
+            },
+            || match self {
+                Self::Device(_) => conflict::device_grant_consumed(),
+                Self::Backchannel(_) => conflict::backchannel_grant_consumed(),
+            },
+        )?;
+        if now >= s.expires {
+            return Err(QidError::Unauthorized {
+                message: "expired_token".into(),
+            });
+        }
+        if s.user != Some(user)
+            || user.is_empty()
+            || s.denied.is_some()
+            || !s.approved.is_some_and(|at| s.created <= at && at <= now)
+        {
+            return Err(QidError::Unauthorized {
+                message: "invalid_grant".into(),
+            });
+        }
+        Ok(())
+    }
+}
+
 /// RFC 8628 §3.5: each slow_down adds five seconds for all future polls.
 /// A delayed writer must not move the reference point backwards.
 pub(crate) fn next_poll(
@@ -340,46 +458,6 @@ pub(crate) fn next_poll(
         });
     }
     Ok((at, interval, outcome))
-}
-
-/// A backchannel grant may receive exactly one user decision while live.
-pub(crate) fn validate_backchannel_grant_decision(
-    grant: &BackchannelAuthenticationGrant,
-    decided_at: u64,
-) -> QidResult<()> {
-    if grant.denied_at.is_some() {
-        return Err(QidError::Conflict {
-            message: conflict::backchannel_grant_already_denied(),
-        });
-    }
-    if grant.approved_at.is_some() || grant.consumed || grant.expires_at <= decided_at {
-        return Err(QidError::Conflict {
-            message: conflict::backchannel_grant_already_approved(),
-        });
-    }
-    Ok(())
-}
-
-/// A device grant may receive exactly one user decision while live.
-pub(crate) fn validate_device_grant_decision(
-    grant: &DeviceAuthorizationGrant,
-    decided_at: u64,
-) -> QidResult<()> {
-    if grant.denied_at.is_some() {
-        return Err(QidError::Conflict {
-            message: conflict::device_grant_already_denied(),
-        });
-    }
-    if grant.user_id.is_some()
-        || grant.approved_at.is_some()
-        || grant.consumed
-        || grant.expires_at <= decided_at
-    {
-        return Err(QidError::Conflict {
-            message: conflict::device_grant_already_approved(),
-        });
-    }
-    Ok(())
 }
 
 pub fn auth_code_owner_matches(cur: &AuthorizationCode, exp: &AuthorizationCode) -> bool {

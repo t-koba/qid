@@ -65,16 +65,16 @@ where
     repo.store_device_authorization_grant(&incumbent)
         .await
         .expect("store initial device grant");
-    let target = qid_storage::PollTarget::Device(incumbent.device_code_hash.clone());
+    let target = qid_storage::GrantKey::Device(incumbent.device_code_hash.clone());
     assert_poll_pacing(repo, target.clone()).await;
     repo.approve_device_authorization_grant(&incumbent.user_code, "user-device-contract", 1200)
         .await
         .expect("approve initial device grant");
     // A delayed poll after approval must leave the recorded pacing unchanged.
-    repo.record_pending_poll(target, 1201).await.unwrap();
-    repo.consume_device_authorization_grant(&incumbent.device_code_hash)
+    repo.record_pending_poll(target.clone(), 1201)
         .await
-        .expect("consume initial device grant");
+        .unwrap();
+    assert_approved_redemption(repo, target, "user-device-contract").await;
 
     // A second grant for the same device code hash is refused, even with a
     // changed owner and payload and reset lifecycle fields.
@@ -473,9 +473,18 @@ where
     repo.store_device_authorization_grant(&consumed)
         .await
         .expect("store consumable grant");
-    repo.consume_device_authorization_grant(&consumed.device_code_hash)
+    let key = qid_storage::GrantKey::Device(consumed.device_code_hash.clone());
+    assert!(matches!(
+        repo.consume_approved_grant(key.clone(), "device-liveness-user", 1100)
+            .await,
+        Err(qid_core::QidError::Unauthorized { .. })
+    ));
+    repo.approve_device_authorization_grant(&consumed.user_code, "device-liveness-user", 1100)
         .await
-        .expect("consume grant");
+        .unwrap();
+    repo.consume_approved_grant(key, "device-liveness-user", 1101)
+        .await
+        .unwrap();
     let error = repo
         .approve_device_authorization_grant(&consumed.user_code, "device-liveness-user", 1200)
         .await

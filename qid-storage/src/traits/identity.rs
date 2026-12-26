@@ -139,7 +139,7 @@ pub trait SessionRepository: Send + Sync + 'static {
 }
 
 #[derive(Clone)]
-pub enum PollTarget {
+pub enum GrantKey {
     Device(String),
     Backchannel(String),
 }
@@ -253,10 +253,15 @@ pub trait TokenRepository: Send + Sync + 'static {
     /// the pending response unchanged and does not update the grant.
     async fn record_pending_poll(
         &self,
-        target: crate::PollTarget,
+        target: crate::GrantKey,
         now: u64,
     ) -> QidResult<crate::PollOutcome>;
-    async fn consume_device_authorization_grant(&self, device_code_hash: &str) -> QidResult<()>;
+    async fn consume_approved_grant(
+        &self,
+        target: crate::GrantKey,
+        user: &str,
+        now: u64,
+    ) -> QidResult<()>;
     async fn store_backchannel_authentication_grant(
         &self,
         grant: &BackchannelAuthenticationGrant,
@@ -286,10 +291,6 @@ pub trait TokenRepository: Send + Sync + 'static {
         user_id: &str,
         denied_at: u64,
     ) -> QidResult<Option<ClientNotificationToken>>;
-    async fn consume_backchannel_authentication_grant(
-        &self,
-        auth_req_id_hash: &str,
-    ) -> QidResult<()>;
 }
 
 #[async_trait]

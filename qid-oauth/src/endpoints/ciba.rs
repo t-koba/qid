@@ -560,7 +560,11 @@ pub(crate) async fn ciba_grant<R: Repository>(
     let sub_override = super::token::pairwise_sub_override(realm_config, &client, &user.id)?;
     state
         .repo
-        .consume_backchannel_authentication_grant(&auth_req_id_hash)
+        .consume_approved_grant(
+            qid_storage::GrantKey::Backchannel(auth_req_id_hash),
+            &user.id,
+            qid_core::util::now_seconds(),
+        )
         .await?;
     let ciba_amr = vec!["ciba".to_string()];
     let pair = issue_token_pair(
@@ -668,7 +672,7 @@ async fn load_ciba_grant<R: Repository>(
     if grant.approved_at.is_none() {
         let outcome = state
             .repo
-            .record_pending_poll(qid_storage::PollTarget::Backchannel(auth_req_id_hash), now)
+            .record_pending_poll(qid_storage::GrantKey::Backchannel(auth_req_id_hash), now)
             .await?;
         return Err(super::pending_response(outcome));
     }

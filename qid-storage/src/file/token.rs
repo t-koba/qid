@@ -189,7 +189,7 @@ impl FileRepository {
         .ok_or(QidError::NotFound {
             resource: crate::domain::resource::DEVICE_AUTHORIZATION_GRANT.into(),
         })?;
-        crate::domain::validate_device_grant_decision(&snapshot, decided_at)?;
+        crate::domain::GrantState::from(&snapshot).require_pending(decided_at)?;
         if !snapshot
             .client_registration_id
             .as_deref()
@@ -205,17 +205,12 @@ impl FileRepository {
                 &snapshot.realm_id,
             ));
         }
-        let grant = unique_match(
-            store
-                .device_authorization_grants
-                .values_mut()
-                .filter(|grant| grant.user_code == user_code),
-            "ambiguous device user code",
-        )?
-        .ok_or(QidError::NotFound {
-            resource: crate::domain::resource::DEVICE_AUTHORIZATION_GRANT.into(),
-        })?;
-        crate::domain::validate_device_grant_decision(grant, decided_at)?;
+        let grant = store
+            .device_authorization_grants
+            .get_mut(&snapshot.device_code_hash)
+            .ok_or_else(|| QidError::Internal {
+                message: "inconsistent device grant key".into(),
+            })?;
         grant.user_id = Some(user_id.to_string());
         if approved {
             grant.approved_at = Some(decided_at);
@@ -240,7 +235,7 @@ impl FileRepository {
             .ok_or_else(|| QidError::NotFound {
                 resource: "backchannel authentication grant".to_string(),
             })?;
-        crate::domain::validate_backchannel_grant_decision(grant, decided_at)?;
+        crate::domain::GrantState::from(&*grant).require_pending(decided_at)?;
         if approved {
             grant.user_id = Some(user_id.to_string());
             grant.approved_at = Some(decided_at);
@@ -630,6 +625,7 @@ impl TokenRepository for FileRepository {
         &self,
         grant: &DeviceAuthorizationGrant,
     ) -> QidResult<()> {
+        crate::domain::GrantState::from(grant).validate()?;
         let mut store = self.store.write().await;
         Self::client_registration_live(
             &store.clients,
@@ -688,7 +684,7 @@ impl TokenRepository for FileRepository {
 
     async fn record_pending_poll(
         &self,
-        target: crate::PollTarget,
+        target: crate::GrantKey,
         now: u64,
     ) -> QidResult<crate::PollOutcome> {
         let repo = self.clone();
@@ -706,10 +702,9 @@ impl TokenRepository for FileRepository {
             *last = Some(at);
             *interval = next;
             if let Err(e) = repo.persist_account_store(guard.as_ref(), &store).await {
-                let (last, interval) = store
-                    .pending_poll(&target, now)
-                    .expect("pending under store lock");
-                (*last, *interval) = previous;
+                if let Some((last, interval)) = store.pending_poll(&target, now) {
+                    (*last, *interval) = previous;
+                }
                 return Err(e);
             }
             Ok(outcome)
@@ -720,25 +715,48 @@ impl TokenRepository for FileRepository {
         })?
     }
 
-    async fn consume_device_authorization_grant(&self, device_code_hash: &str) -> QidResult<()> {
-        let mut store = self.store.write().await;
-        let grant = store.device_authorization_grants.get_mut(device_code_hash);
-        let consumed = grant.as_ref().is_some_and(|grant| grant.consumed);
-        let grant = crate::ownership::ensure_consumable(
-            grant,
-            consumed,
-            || crate::domain::resource::device_authorization_grant(device_code_hash),
-            crate::domain::conflict::device_grant_consumed,
-        )?;
-        grant.consumed = true;
-        drop(store);
-        self.save().await
+    async fn consume_approved_grant(
+        &self,
+        target: crate::GrantKey,
+        user: &str,
+        now: u64,
+    ) -> QidResult<()> {
+        let user = user.to_owned();
+        let repo = self.clone();
+        tokio::spawn(async move {
+            let guard = match repo.flush_mode {
+                FileFlushMode::Immediate => Some(repo.save_lock.lock().await),
+                FileFlushMode::Interval(_) => None,
+            };
+            let mut store = repo.store.write().await;
+            let state = match &target {
+                crate::GrantKey::Device(hash) => {
+                    store.device_authorization_grants.get(hash).map(Into::into)
+                }
+                crate::GrantKey::Backchannel(hash) => store
+                    .backchannel_authentication_grants
+                    .get(hash)
+                    .map(Into::into),
+            };
+            target.check_redemption(state, &user, now)?;
+            let previous = store.set_consumed(&target, true, None);
+            if let Err(e) = repo.persist_account_store(guard.as_ref(), &store).await {
+                store.set_consumed(&target, false, previous);
+                return Err(e);
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| QidError::Internal {
+            message: format!("grant redemption persistence failed: {e}"),
+        })?
     }
 
     async fn store_backchannel_authentication_grant(
         &self,
         grant: &BackchannelAuthenticationGrant,
     ) -> QidResult<()> {
+        crate::domain::GrantState::from(grant).validate()?;
         let mut store = self.store.write().await;
         Self::client_registration_live(
             &store.clients,
@@ -780,27 +798,6 @@ impl TokenRepository for FileRepository {
             .await
     }
 
-    async fn consume_backchannel_authentication_grant(
-        &self,
-        auth_req_id_hash: &str,
-    ) -> QidResult<()> {
-        let mut store = self.store.write().await;
-        let grant = store
-            .backchannel_authentication_grants
-            .get_mut(auth_req_id_hash);
-        let consumed = grant.as_ref().is_some_and(|grant| grant.consumed);
-        let grant = crate::ownership::ensure_consumable(
-            grant,
-            consumed,
-            || crate::domain::resource::backchannel_authentication_grant(auth_req_id_hash),
-            crate::domain::conflict::backchannel_grant_consumed,
-        )?;
-        grant.consumed = true;
-        grant.client_notification_token = None;
-        drop(store);
-        self.save().await
-    }
-
     async fn cleanup_expired_backchannel_authentication_grants(
         &self,
         now: u64,
@@ -817,27 +814,40 @@ impl TokenRepository for FileRepository {
 }
 
 impl Store {
+    fn set_consumed(
+        &mut self,
+        target: &crate::GrantKey,
+        consumed: bool,
+        token: Option<ClientNotificationToken>,
+    ) -> Option<ClientNotificationToken> {
+        match target {
+            crate::GrantKey::Device(hash) => {
+                self.device_authorization_grants.get_mut(hash)?.consumed = consumed;
+                None
+            }
+            crate::GrantKey::Backchannel(hash) => {
+                let grant = self.backchannel_authentication_grants.get_mut(hash)?;
+                grant.consumed = consumed;
+                std::mem::replace(&mut grant.client_notification_token, token)
+            }
+        }
+    }
+
     fn pending_poll(
         &mut self,
-        target: &crate::PollTarget,
+        target: &crate::GrantKey,
         now: u64,
     ) -> Option<(&mut Option<u64>, &mut u64)> {
         match target {
-            crate::PollTarget::Device(hash) => self
+            crate::GrantKey::Device(hash) => self
                 .device_authorization_grants
                 .get_mut(hash)
-                .filter(|g| {
-                    g.created_at <= now
-                        && crate::domain::validate_device_grant_decision(g, now).is_ok()
-                })
+                .filter(|g| crate::domain::GrantState::from(&**g).pending(now))
                 .map(|g| (&mut g.last_poll_at, &mut g.poll_interval_seconds)),
-            crate::PollTarget::Backchannel(hash) => self
+            crate::GrantKey::Backchannel(hash) => self
                 .backchannel_authentication_grants
                 .get_mut(hash)
-                .filter(|g| {
-                    g.created_at <= now
-                        && crate::domain::validate_backchannel_grant_decision(g, now).is_ok()
-                })
+                .filter(|g| crate::domain::GrantState::from(&**g).pending(now))
                 .map(|g| (&mut g.last_poll_at, &mut g.poll_interval_seconds)),
         }
     }

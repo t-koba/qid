@@ -387,7 +387,7 @@ impl TryFrom<DeviceAuthorizationGrantRow> for DeviceAuthorizationGrant {
     type Error = QidError;
 
     fn try_from(row: DeviceAuthorizationGrantRow) -> QidResult<Self> {
-        Ok(Self {
+        let grant = Self {
             device_code_hash: row.device_code_hash,
             user_code: row.user_code,
             client_id: row.client_id,
@@ -397,14 +397,20 @@ impl TryFrom<DeviceAuthorizationGrantRow> for DeviceAuthorizationGrant {
             resource: parse_grant_values(&row.resource, "resource")?,
             audience: parse_grant_values(&row.audience, "audience")?,
             user_id: row.user_id,
-            expires_at: row.expires_at as u64,
-            approved_at: row.approved_at.map(|approved_at| approved_at as u64),
-            denied_at: row.denied_at.map(|denied_at| denied_at as u64),
-            consumed: row.consumed != 0,
-            last_poll_at: row.last_poll_at.map(|polled_at| polled_at as u64),
-            poll_interval_seconds: row.poll_interval_seconds as u64,
-            created_at: row.created_at as u64,
-        })
+            expires_at: super::stored_time(row.expires_at)?,
+            approved_at: row.approved_at.map(super::stored_time).transpose()?,
+            denied_at: row.denied_at.map(super::stored_time).transpose()?,
+            consumed: super::stored_flag(row.consumed)?,
+            last_poll_at: row.last_poll_at.map(super::stored_time).transpose()?,
+            poll_interval_seconds: super::stored_time(row.poll_interval_seconds)?,
+            created_at: super::stored_time(row.created_at)?,
+        };
+        crate::domain::GrantState::from(&grant)
+            .validate()
+            .map_err(|_| QidError::Internal {
+                message: "invalid stored grant interval".into(),
+            })?;
+        Ok(grant)
     }
 }
 
@@ -434,7 +440,7 @@ impl TryFrom<BackchannelAuthenticationGrantRow> for BackchannelAuthenticationGra
     type Error = QidError;
 
     fn try_from(row: BackchannelAuthenticationGrantRow) -> QidResult<Self> {
-        Ok(Self {
+        let grant = Self {
             auth_req_id_hash: row.auth_req_id_hash,
             client_id: row.client_id,
             client_registration_id: row.client_registration_id,
@@ -445,17 +451,23 @@ impl TryFrom<BackchannelAuthenticationGrantRow> for BackchannelAuthenticationGra
             resource: parse_grant_values(&row.resource, "resource")?,
             audience: parse_grant_values(&row.audience, "audience")?,
             user_id: row.user_id,
-            expires_at: row.expires_at as u64,
-            approved_at: row.approved_at.map(|approved_at| approved_at as u64),
-            denied_at: row.denied_at.map(|denied_at| denied_at as u64),
-            consumed: row.consumed != 0,
-            last_poll_at: row.last_poll_at.map(|polled_at| polled_at as u64),
-            poll_interval_seconds: row.poll_interval_seconds as u64,
+            expires_at: super::stored_time(row.expires_at)?,
+            approved_at: row.approved_at.map(super::stored_time).transpose()?,
+            denied_at: row.denied_at.map(super::stored_time).transpose()?,
+            consumed: super::stored_flag(row.consumed)?,
+            last_poll_at: row.last_poll_at.map(super::stored_time).transpose()?,
+            poll_interval_seconds: super::stored_time(row.poll_interval_seconds)?,
             client_notification_token: row
                 .client_notification_token
                 .map(ClientNotificationToken::new),
-            created_at: row.created_at as u64,
-        })
+            created_at: super::stored_time(row.created_at)?,
+        };
+        crate::domain::GrantState::from(&grant)
+            .validate()
+            .map_err(|_| QidError::Internal {
+                message: "invalid stored grant interval".into(),
+            })?;
+        Ok(grant)
     }
 }
 

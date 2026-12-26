@@ -1,9 +1,8 @@
 use super::super::*;
 
 #[tokio::test]
-
 async fn test_device_authorization_grant_crud() {
-    let repo = sql_repo().await;
+    let (repo, url) = sql_repo_with_url().await;
     realm_and_user(&repo, "realm-device", "user-device", None).await;
 
     repo.create_client(&sample_cross_realm_client(
@@ -45,22 +44,22 @@ async fn test_device_authorization_grant_crud() {
         .unwrap();
     assert_eq!(approved.user_id.as_deref(), Some("user-device"));
     assert_eq!(approved.approved_at, Some(1200));
-
-    repo.consume_device_authorization_grant("device-code-hash")
+    let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
+    sqlx::query("UPDATE device_authorization_grants SET expires_at = -1")
+        .execute(&pool)
         .await
         .unwrap();
-    let consumed = repo
-        .get_device_authorization_grant("device-code-hash")
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(consumed.consumed);
+    pool.close().await;
+    assert!(
+        repo.get_device_authorization_grant("device-code-hash")
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
-
 async fn test_backchannel_authentication_grant_crud() {
-    let repo = sql_repo().await;
+    let (repo, url) = sql_repo_with_url().await;
     realm_and_user(&repo, "realm-ciba", "user-ciba", None).await;
 
     repo.create_client(&sample_cross_realm_client(
@@ -115,14 +114,15 @@ async fn test_backchannel_authentication_grant_crud() {
         .unwrap();
     assert_eq!(approved.user_id.as_deref(), Some("user-ciba"));
     assert_eq!(approved.approved_at, Some(1500));
-
-    repo.consume_backchannel_authentication_grant("auth-req-hash")
+    let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
+    sqlx::query("UPDATE backchannel_authentication_grants SET expires_at = -1")
+        .execute(&pool)
         .await
         .unwrap();
-    let consumed = repo
-        .get_backchannel_authentication_grant("auth-req-hash")
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(consumed.consumed);
+    pool.close().await;
+    assert!(
+        repo.get_backchannel_authentication_grant("auth-req-hash")
+            .await
+            .is_err()
+    );
 }

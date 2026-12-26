@@ -66,7 +66,7 @@ where
     repo.store_backchannel_authentication_grant(&incumbent)
         .await
         .expect("store initial backchannel grant");
-    let target = qid_storage::PollTarget::Backchannel(incumbent.auth_req_id_hash.clone());
+    let target = qid_storage::GrantKey::Backchannel(incumbent.auth_req_id_hash.clone());
     assert_poll_pacing(repo, target.clone()).await;
     repo.approve_backchannel_authentication_grant(
         &incumbent.auth_req_id_hash,
@@ -76,10 +76,10 @@ where
     .await
     .expect("approve initial backchannel grant");
     // A delayed poll after approval must leave the recorded pacing unchanged.
-    repo.record_pending_poll(target, 1201).await.unwrap();
-    repo.consume_backchannel_authentication_grant(&incumbent.auth_req_id_hash)
+    repo.record_pending_poll(target.clone(), 1201)
         .await
-        .expect("consume initial backchannel grant");
+        .unwrap();
+    assert_approved_redemption(repo, target, "user-backchannel-contract").await;
 
     // A second grant for the same hash is refused, even with a changed owner
     // and payload and reset lifecycle fields.
@@ -433,7 +433,7 @@ where
         .expect_err("expired grant must not deny");
     assert!(matches!(error, qid_core::error::QidError::Conflict { .. }));
 
-    // Consumed grants stay consumed and undecided by a late approval or denial.
+    // Consumed grants stay consumed and unchanged by a late approval or denial.
     let consumable = BackchannelAuthenticationGrant {
         auth_req_id_hash: "auth-req-approval-consumed".into(),
         ..pending.clone()
@@ -441,9 +441,22 @@ where
     repo.store_backchannel_authentication_grant(&consumable)
         .await
         .expect("store consumable backchannel grant");
-    repo.consume_backchannel_authentication_grant(&consumable.auth_req_id_hash)
+    let key = qid_storage::GrantKey::Backchannel(consumable.auth_req_id_hash.clone());
+    assert!(matches!(
+        repo.consume_approved_grant(key.clone(), "backchannel-approval-first", 1100)
+            .await,
+        Err(qid_core::QidError::Unauthorized { .. })
+    ));
+    repo.approve_backchannel_authentication_grant(
+        &consumable.auth_req_id_hash,
+        "backchannel-approval-first",
+        1100,
+    )
+    .await
+    .unwrap();
+    repo.consume_approved_grant(key, "backchannel-approval-first", 1101)
         .await
-        .expect("consume backchannel grant");
+        .unwrap();
     let error = repo
         .approve_backchannel_authentication_grant(
             &consumable.auth_req_id_hash,

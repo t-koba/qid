@@ -8,7 +8,11 @@ where
     R: TokenRepository,
 {
     let error = repo
-        .consume_device_authorization_grant("absent-device-code")
+        .consume_approved_grant(
+            qid_storage::GrantKey::Device("absent-device-code".into()),
+            "user",
+            100,
+        )
         .await
         .expect_err("consuming a missing device grant must fail");
     assert!(
@@ -20,7 +24,11 @@ where
         "missing device grant returned {error:?}"
     );
     let error = repo
-        .consume_backchannel_authentication_grant("absent-auth-req")
+        .consume_approved_grant(
+            qid_storage::GrantKey::Backchannel("absent-auth-req".into()),
+            "user",
+            100,
+        )
         .await
         .expect_err("consuming a missing backchannel grant must fail");
     assert!(

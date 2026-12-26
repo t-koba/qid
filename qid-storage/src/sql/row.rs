@@ -1,3 +1,21 @@
+use qid_core::{QidError, QidResult};
+
+fn stored_time(value: i64) -> QidResult<u64> {
+    value.try_into().map_err(|_| QidError::Internal {
+        message: "negative stored timestamp".into(),
+    })
+}
+
+fn stored_revoked(value: i64) -> QidResult<bool> {
+    match value {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(QidError::Internal {
+            message: "invalid stored revocation status".into(),
+        }),
+    }
+}
+
 mod ciam;
 mod identity;
 mod iga;

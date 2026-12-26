@@ -437,6 +437,7 @@ impl TokenRepository for SqlRepository {
     }
 
     async fn create_access_token(&self, token: &AccessToken) -> QidResult<()> {
+        crate::domain::validate_access_token_times(token)?;
         // The insert and the registration check form one statement, so a
         // client deleted between authentication and access-token creation
         // leaves no token behind under a recycled public client id.
@@ -486,7 +487,7 @@ impl TokenRepository for SqlRepository {
                 .fetch_optional(&self.pool)
                 .await
                 .map_err(storage_to_qid_error)?;
-        Ok(row.map(Into::into))
+        row.map(TryInto::try_into).transpose()
     }
 
     async fn cleanup_expired_access_tokens(&self, now: u64, limit: u32) -> QidResult<u64> {

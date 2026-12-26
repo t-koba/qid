@@ -54,6 +54,16 @@ async fn assert_scope(repo: &impl Repository) {
         revoked: false,
         issued_at: 100,
     };
+    for expires_at in [expected.issued_at, u64::MAX] {
+        let invalid = AccessToken {
+            expires_at,
+            ..expected.clone()
+        };
+        assert!(matches!(
+            repo.create_access_token(&invalid).await,
+            Err(QidError::BadRequest { .. })
+        ));
+    }
     repo.create_access_token(&expected).await.unwrap();
     // Compare the complete stored token, not just the revocation flag.
     assert_row(repo, &expected).await;
@@ -107,8 +117,18 @@ async fn assert_row(repo: &impl Repository, expected: &AccessToken) {
 
 #[tokio::test]
 async fn access_token_revocation_is_realm_bound_file_and_sql() {
-    let sql = support::sql_repo().await;
+    let (sql, url) = support::sql_repo_with_url().await;
     assert_scope(&sql).await;
+    let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
+    sqlx::query("UPDATE access_tokens SET expires_at = -1, revoked = 0 WHERE jti = 'token-b'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        sql.get_access_token("token-b").await,
+        Err(QidError::Internal { .. })
+    ));
+    pool.close().await;
     sql.close().await;
     let (file, path) = support::file_repo_with_path("access-token-scope").await;
     assert_scope(&file).await;

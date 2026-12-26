@@ -458,10 +458,7 @@ where
 
 #[tokio::test]
 async fn test_sql_workload_certificate_round_trip() {
-    let url = db_url();
-    let path = std::path::Path::new(url.strip_prefix("sqlite:").unwrap());
-    support::copy_schema_template(path).await;
-    let repo = SqlRepository::connect(&url).await.unwrap();
+    let (repo, url) = support::sql_repo_with_url().await;
     assert_workload_certificate_round_trip(&repo).await;
     let realm = RealmId::from("realm-workload");
     let expected = repo.list_workload_certificates(&realm, None).await.unwrap();

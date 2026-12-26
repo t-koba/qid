@@ -1,7 +1,7 @@
 #![cfg(test)]
 
 use qid_core::models::{
-    AccessToken, AppCatalogEntry, AuditEvent, AuditRetentionConfig, AuthorizationCode,
+    AppCatalogEntry, AuditEvent, AuditRetentionConfig, AuthorizationCode,
     BackchannelAuthenticationGrant, CiamBrand, CiamConsentGrant, CiamIdentityLink,
     CiamProgressiveProfile, CiamVerificationChallengeRecord, Client, ClientType,
     ComplianceEvidencePack, CustomDomain, DelegatedTenantAdmin, DeviceAuthorizationGrant,

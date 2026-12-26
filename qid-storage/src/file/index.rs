@@ -6,6 +6,13 @@ use super::*;
 pub(in crate::file) fn index_loaded_store(store: &mut Store) -> QidResult<()> {
     store.dcr_rebuild_index();
     store.index_selectors()?;
+    for (jti, token) in &store.access_tokens {
+        if jti != &token.jti || crate::domain::validate_access_token_times(token).is_err() {
+            return Err(QidError::Config {
+                message: "invalid stored access token binding or timestamps".into(),
+            });
+        }
+    }
     store.oidc_logout_delivery_due.clear();
     store.oidc_logout_delivery_expiries.clear();
     for (id, delivery) in &store.oidc_logout_deliveries {

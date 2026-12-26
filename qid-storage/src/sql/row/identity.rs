@@ -300,9 +300,10 @@ pub(in crate::sql) struct AccessTokenRow {
     issued_at: i64,
 }
 
-impl From<AccessTokenRow> for AccessToken {
-    fn from(row: AccessTokenRow) -> Self {
-        Self {
+impl TryFrom<AccessTokenRow> for AccessToken {
+    type Error = QidError;
+    fn try_from(row: AccessTokenRow) -> QidResult<Self> {
+        let token = Self {
             jti: row.jti,
             family_id: row.family_id,
             user_id: row.user_id,
@@ -314,17 +315,21 @@ impl From<AccessTokenRow> for AccessToken {
             resource: row.resource.0,
             authorization_details: row.authorization_details.0,
             cnf: row.cnf.0,
-            auth_time: row.auth_time.map(|value| value as u64),
+            auth_time: row.auth_time.map(super::stored_time).transpose()?,
             acr: row.acr,
             amr: row.amr.0,
             nonce: row.nonce,
             sender_constraint: row.sender_constraint.0,
             pairwise_subject: row.pairwise_subject,
             token_format: token_format_from_str(row.token_format.as_deref()),
-            expires_at: row.expires_at as u64,
-            revoked: row.revoked != 0,
-            issued_at: row.issued_at as u64,
-        }
+            expires_at: super::stored_time(row.expires_at)?,
+            revoked: super::stored_revoked(row.revoked)?,
+            issued_at: super::stored_time(row.issued_at)?,
+        };
+        crate::domain::validate_access_token_times(&token).map_err(|_| QidError::Internal {
+            message: "invalid stored access token timestamps".into(),
+        })?;
+        Ok(token)
     }
 }
 

@@ -109,6 +109,10 @@ pub fn db_url() -> String {
 }
 
 pub async fn sql_repo() -> SqlRepository {
+    sql_repo_with_url().await.0
+}
+
+pub async fn sql_repo_with_url() -> (SqlRepository, String) {
     let url = db_url();
     let path = Path::new(
         url.strip_prefix("sqlite:")
@@ -120,7 +124,7 @@ pub async fn sql_repo() -> SqlRepository {
     copy_schema_template(path).await;
     let repo = SqlRepository::connect(&url).await.expect("connect failed");
     DATABASES.with(|databases| databases.borrow_mut().repositories.push(repo.clone()));
-    repo
+    (repo, url)
 }
 
 pub async fn file_repo(prefix: &str) -> FileRepository {

@@ -6,9 +6,9 @@ use qid_core::{
     QidError, QidResult,
     aauth::{PersonTokenInteraction, PersonTokenInteractionStatus},
     models::{
-        AppCatalogEntry, AuditEvent, AuthorizationCode, BackchannelAuthenticationGrant,
-        CiamConsentGrant, CiamIdentityLink, DeviceAuthorizationGrant, MarketplaceConnectorType,
-        TokenFamily, User,
+        AccessToken, AppCatalogEntry, AuditEvent, AuthorizationCode,
+        BackchannelAuthenticationGrant, CiamConsentGrant, CiamIdentityLink,
+        DeviceAuthorizationGrant, MarketplaceConnectorType, TokenFamily, User,
     },
 };
 
@@ -100,6 +100,19 @@ pub fn refresh_token_consumed(family_id: &str) -> QidError {
     QidError::Conflict {
         message: format!("token family {family_id} refresh token already consumed"),
     }
+}
+
+/// Both storage formats must round-trip the same OAuth timestamps.
+pub(crate) fn validate_access_token_times(token: &AccessToken) -> QidResult<()> {
+    if token.issued_at >= token.expires_at
+        || !timestamp_fits_signed(token.expires_at)
+        || !token.auth_time.is_none_or(timestamp_fits_signed)
+    {
+        return Err(QidError::BadRequest {
+            message: "invalid access token timestamps".into(),
+        });
+    }
+    Ok(())
 }
 
 /// Validate an atomic token family rotation:

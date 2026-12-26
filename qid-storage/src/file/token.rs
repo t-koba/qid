@@ -521,6 +521,7 @@ impl TokenRepository for FileRepository {
     }
 
     async fn create_access_token(&self, token: &AccessToken) -> QidResult<()> {
+        crate::domain::validate_access_token_times(token)?;
         let mut store = self.store.write().await;
         Self::client_registration_live(
             &store.clients,

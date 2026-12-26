@@ -9,11 +9,7 @@ use qid_core::{
     state::SharedState,
     util::now_seconds,
 };
-use qid_proxy::{
-    capport_routes_enabled,
-    captive_portal::{get_binding, remove_binding},
-    captive_portal_routes,
-};
+use qid_proxy::{capport_routes_enabled, captive_portal_routes};
 use qid_storage::{FileRepository, SessionRepository};
 use std::sync::Arc;
 use tower::ServiceExt;
@@ -145,23 +141,6 @@ fn capport_deployment_docs_disclose_process_local_bindings() {
     }
 }
 
-// Keep process-local bindings and repository files isolated, including on assertion failure.
-struct CapportBindCleanup {
-    path: std::path::PathBuf,
-    realm: String,
-    src_ips: Vec<String>,
-}
-
-impl Drop for CapportBindCleanup {
-    fn drop(&mut self) {
-        for src_ip in &self.src_ips {
-            remove_binding(&self.realm, src_ip);
-        }
-        let _ = std::fs::remove_file(&self.path);
-        let _ = std::fs::remove_file(self.path.with_added_extension("tmp"));
-    }
-}
-
 fn capport_session(realm: &str, now: u64) -> Session {
     Session {
         id: ulid::Ulid::new().to_string(),
@@ -197,7 +176,7 @@ async fn bind_capport_session(
                     serde_json::json!({
                         "src_ip": src_ip,
                         "session_id": session.id,
-                        "ttl_seconds": 300,
+                        "ttl_seconds": 1800,
                     })
                     .to_string(),
                 ))
@@ -214,13 +193,7 @@ async fn capport_bind_validates_sessions_before_creating_or_replacing_bindings()
     let unique = ulid::Ulid::new().to_string().to_ascii_lowercase();
     let realm = format!("capport-{unique}");
     let other_realm = format!("other-{unique}");
-    let cleanup = CapportBindCleanup {
-        path: std::env::temp_dir().join(format!("qid-capport-bind-{unique}.json")),
-        realm: realm.clone(),
-        src_ips: [1, 2, 10, 11, 12, 13, 20, 21]
-            .map(|last| format!("198.51.100.{last}"))
-            .to_vec(),
-    };
+    let dir = tempfile::tempdir().unwrap();
     let mut config = config_with_capport(&[(&realm, true), (&other_realm, true)]);
     for realm_config in &mut config.realms {
         realm_config.pep_registrations.enabled = true;
@@ -237,9 +210,14 @@ async fn capport_bind_validates_sessions_before_creating_or_replacing_bindings()
     }
     config.validate().expect("valid CAPPORT bind config");
     let repo = Arc::new(
-        FileRepository::new(cleanup.path.to_str().expect("valid temp path"))
-            .await
-            .expect("file repository"),
+        FileRepository::new(
+            dir.path()
+                .join("store.json")
+                .to_str()
+                .expect("valid temp path"),
+        )
+        .await
+        .expect("file repository"),
     );
     repo.migrate().await.expect("file repository migration");
     let signer = Arc::new(qid_crypto::LocalSigner::from_secret(
@@ -273,15 +251,41 @@ async fn capport_bind_validates_sessions_before_creating_or_replacing_bindings()
     let active = capport_session(&realm, now);
     repo.create_session(&active).await.expect("active session");
 
-    let src_ip = "198.51.100.1";
-    assert!(get_binding(&realm, src_ip).is_none());
+    let lookup = |ip: &str| {
+        let response = app.clone().oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/{realm}/captive-portal/lookup?src_ip={ip}"))
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        );
+        async move {
+            let response = response.await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert!(
+                response.headers()["cache-control"]
+                    .to_str()
+                    .unwrap()
+                    .contains("no-store")
+            );
+            serde_json::from_slice::<serde_json::Value>(
+                &axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap()
+        }
+    };
+    let ip = "198.51.100.1";
     assert_eq!(
-        bind_capport_session(&app, &token, &realm, src_ip, &active).await,
+        bind_capport_session(&app, &token, &realm, ip, &active).await,
         StatusCode::OK
     );
-    let binding = get_binding(&realm, src_ip).expect("same-realm binding");
-    assert_eq!(binding.session_id, active.id);
-    assert_eq!(binding.user_id, active.user_id);
+    let bound = lookup(ip).await;
+    assert_eq!(bound["status"], "bound");
+    assert_eq!(bound["session_id"], active.id);
+    assert_eq!(bound["user_id"], active.user_id);
+    assert_eq!(bound["expires_at"], active.idle_expires_at);
 
     let foreign = capport_session(&other_realm, now);
     let mut revoked = capport_session(&realm, now);
@@ -290,54 +294,18 @@ async fn capport_bind_validates_sessions_before_creating_or_replacing_bindings()
     idle_expired.idle_expires_at = now - 60;
     let mut absolute_expired = capport_session(&realm, now);
     absolute_expired.absolute_expires_at = now - 60;
-    for (label, session, src_ip) in [
-        ("foreign realm", foreign, "198.51.100.10"),
-        ("revoked", revoked, "198.51.100.11"),
-        ("idle expired", idle_expired, "198.51.100.12"),
-        ("absolute expired", absolute_expired, "198.51.100.13"),
-    ] {
-        repo.create_session(&session)
-            .await
-            .expect("invalid session");
-        assert!(get_binding(&realm, src_ip).is_none(), "{label}");
-        assert!(
-            !bind_capport_session(&app, &token, &realm, src_ip, &session)
-                .await
-                .is_success(),
-            "{label} must not create a binding"
+    for session in [foreign, revoked, idle_expired, absolute_expired] {
+        repo.create_session(&session).await.unwrap();
+        assert_eq!(
+            bind_capport_session(&app, &token, &realm, ip, &session).await,
+            StatusCode::UNAUTHORIZED
         );
-        assert!(get_binding(&realm, src_ip).is_none(), "{label}");
-
-        assert!(
-            !bind_capport_session(&app, &token, &realm, "198.51.100.1", &session)
-                .await
-                .is_success(),
-            "{label} must not replace a binding"
-        );
-        let binding = get_binding(&realm, "198.51.100.1").expect("original binding preserved");
-        assert_eq!(binding.session_id, active.id, "{label}");
-        assert_eq!(binding.user_id, active.user_id, "{label}");
+        assert_eq!(lookup(ip).await, bound);
     }
-
-    let warmed = capport_session(&realm, now);
-    repo.create_session(&warmed)
-        .await
-        .expect("session to revoke");
+    // Another process or admin can revoke between bind and lookup.
+    assert!(repo.revoke_session(&active.id, Some(&realm)).await.unwrap());
     assert_eq!(
-        bind_capport_session(&app, &token, &realm, "198.51.100.20", &warmed).await,
-        StatusCode::OK
+        lookup(ip).await,
+        serde_json::json!({"status":"not_bound","src_ip":ip})
     );
-    assert!(repo.revoke_session(&warmed.id, Some(&realm)).await.unwrap());
-    assert!(get_binding(&realm, "198.51.100.21").is_none());
-    for src_ip in ["198.51.100.21", "198.51.100.1"] {
-        assert!(
-            !bind_capport_session(&app, &token, &realm, src_ip, &warmed)
-                .await
-                .is_success()
-        );
-    }
-    assert!(get_binding(&realm, "198.51.100.21").is_none());
-    let binding = get_binding(&realm, "198.51.100.1").expect("original binding after revocation");
-    assert_eq!(binding.session_id, active.id);
-    assert_eq!(binding.user_id, active.user_id);
 }

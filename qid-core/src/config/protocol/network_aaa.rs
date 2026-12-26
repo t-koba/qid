@@ -191,6 +191,10 @@ pub struct NetworkAaaProtocolConfig {
     pub eap_tls_user_mappings: Vec<EapTlsUserMappingConfig>,
     #[serde(default)]
     pub capport: bool,
+    #[serde(default = "default_capport_binding_ttl")]
+    pub capport_binding_ttl_seconds: std::num::NonZeroU64,
+    #[serde(default = "default_capport_binding_max_ttl")]
+    pub capport_binding_max_ttl_seconds: std::num::NonZeroU64,
     #[serde(default)]
     pub coa: bool,
     #[serde(default)]
@@ -245,6 +249,14 @@ fn default_accounting_sink_record_timeout_seconds() -> u64 {
     5
 }
 
+fn default_capport_binding_ttl() -> std::num::NonZeroU64 {
+    std::num::NonZeroU64::new(3600).unwrap_or(std::num::NonZeroU64::MIN)
+}
+
+fn default_capport_binding_max_ttl() -> std::num::NonZeroU64 {
+    std::num::NonZeroU64::new(86400).unwrap_or(std::num::NonZeroU64::MIN)
+}
+
 impl Default for NetworkAaaProtocolConfig {
     fn default() -> Self {
         Self {
@@ -272,6 +284,8 @@ impl Default for NetworkAaaProtocolConfig {
             eap_tls_server_ocsp_response_path: None,
             eap_tls_user_mappings: Vec::new(),
             capport: false,
+            capport_binding_ttl_seconds: default_capport_binding_ttl(),
+            capport_binding_max_ttl_seconds: default_capport_binding_max_ttl(),
             coa: false,
             coa_bind: None,
             coa_tls: false,

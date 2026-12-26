@@ -690,6 +690,17 @@ CAPPORT routes are mounted only when at least one realm enables
 `network_aaa.capport` (default `false`), and every CAPPORT handler rejects
 realms without the flag, so enabling one realm never enables another.
 
+CAPPORT control requires a bearer token for a registered adapter with the
+`captive_portal` capability. Bind accepts JSON `src_ip` (IPv4 or IPv6),
+`session_id`, optional `device_id` and optional positive `ttl_seconds`.
+Lookup takes `src_ip` as a query parameter. A `bound` response's `expires_at`
+is an exclusive upper bound, never later than the session's idle or absolute
+deadline. Renewal does not extend an existing binding. Lookup checks the
+current session and returns `not_bound` after logout or expiry. Do not cache
+these responses or treat a failed lookup as authorization. Unbind accepts
+JSON `src_ip`; supplying `session_id` also selects **all** addresses for that
+session in the realm instead of just the given IP.
+
 CAPPORT bind/unbind/lookup state is process-local and not shared across qidd
 instances. A restart drops bindings, and a lookup routed to another instance can
 report `not_bound`; use one qidd instance while CAPPORT is enabled. The RFC 8908

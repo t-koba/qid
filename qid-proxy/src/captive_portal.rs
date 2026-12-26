@@ -1,5 +1,5 @@
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{Path, Query, State},
     http::HeaderMap,
     response::{IntoResponse, Response},
@@ -7,14 +7,18 @@ use axum::{
 };
 use qid_core::web::JsonObject;
 use qid_core::{
-    config::{CAPPORT_BIND_PATH, CAPPORT_LOOKUP_PATH, CAPPORT_UNBIND_PATH, QidConfig, ServerPaths},
+    config::{
+        CAPPORT_BIND_PATH, CAPPORT_LOOKUP_PATH, CAPPORT_UNBIND_PATH, NetworkAaaProtocolConfig,
+        QidConfig, ServerPaths,
+    },
     error::{QidError, QidResult},
     state::SharedState,
     util::now_seconds,
 };
 use qid_storage::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::Mutex;
 
@@ -43,90 +47,63 @@ pub struct CaptivePortalApiResponse {
     pub seconds_remaining: Option<u64>,
 }
 
-/// A binding between a src_ip, a session, and optionally a device.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CaptivePortalBinding {
-    pub realm_id: String,
-    pub src_ip: String,
-    pub user_id: String,
-    pub session_id: String,
-    pub device_id: Option<String>,
-    pub created_at: u64,
-    pub expires_at: u64,
-}
+type Key = (String, IpAddr);
+type Bindings = Arc<Mutex<Leases>>;
 
-static CAPTIVE_PORTAL_BINDINGS: std::sync::LazyLock<Mutex<HashMap<String, CaptivePortalBinding>>> =
-    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
-
-fn binding_key(realm_id: &str, src_ip: &str) -> String {
-    format!("{}:{}", realm_id, src_ip)
-}
-
-pub fn set_binding(binding: CaptivePortalBinding) {
-    let key = binding_key(&binding.realm_id, &binding.src_ip);
-    let mut store = CAPTIVE_PORTAL_BINDINGS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    store.insert(key, binding);
-    cleanup_expired_bindings_internal(&mut store);
-}
-
-pub fn get_binding(realm_id: &str, src_ip: &str) -> Option<CaptivePortalBinding> {
-    let key = binding_key(realm_id, src_ip);
-    let mut store = CAPTIVE_PORTAL_BINDINGS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    cleanup_expired_bindings_internal(&mut store);
-    let binding = store.get(&key)?;
-    if now_seconds() > binding.expires_at {
-        store.remove(&key);
-        return None;
-    }
-    Some(binding.clone())
-}
-
-pub fn remove_binding(realm_id: &str, src_ip: &str) {
-    let key = binding_key(realm_id, src_ip);
-    let mut store = CAPTIVE_PORTAL_BINDINGS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    store.remove(&key);
-}
-
-pub fn remove_bindings_for_session(realm_id: &str, session_id: &str) -> usize {
-    let mut store = CAPTIVE_PORTAL_BINDINGS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let before = store.len();
-    store.retain(|_, b| b.realm_id != realm_id || b.session_id != session_id);
-    before - store.len()
-}
-
-fn cleanup_expired_bindings_internal(store: &mut HashMap<String, CaptivePortalBinding>) {
-    let now = now_seconds();
-    store.retain(|_, b| b.expires_at > now);
-}
-
-#[derive(Debug, Deserialize)]
-struct BindRequest {
-    src_ip: String,
-    session_id: String,
-    device_id: Option<String>,
-    ttl_seconds: Option<u64>,
-}
-
-#[derive(Debug, Serialize)]
-struct BindResponse {
-    status: String,
-    src_ip: String,
+struct Binding {
     user_id: String,
     session_id: String,
+    device_id: Option<String>,
+    created_at: u64,
     expires_at: u64,
 }
 
-#[derive(Debug, Deserialize)]
+// Router clones share leases. Keep one expiry entry per live key, including
+// across renewals, so a lookup need not scan every other client.
+#[derive(Default)]
+struct Leases {
+    clients: HashMap<Key, Arc<Binding>>,
+    expiry: BTreeSet<(u64, Key)>,
+}
+
+impl Leases {
+    fn expire(&mut self, now: u64) {
+        while self
+            .expiry
+            .first()
+            .is_some_and(|(deadline, _)| *deadline <= now)
+        {
+            if let Some((_, key)) = self.expiry.pop_first() {
+                self.clients.remove(&key);
+            }
+        }
+    }
+
+    fn remove(&mut self, key: Key) {
+        if let Some(old) = self.clients.remove(&key) {
+            self.expiry.remove(&(old.expires_at, key));
+        }
+    }
+
+    fn bind(&mut self, key: Key, binding: Binding) {
+        self.expire(binding.created_at);
+        self.remove(key.clone());
+        self.expiry.insert((binding.expires_at, key.clone()));
+        self.clients.insert(key, Arc::new(binding));
+    }
+}
+
+#[derive(Deserialize)]
+struct BindRequest {
+    src_ip: IpAddr,
+    session_id: String,
+    device_id: Option<String>,
+    ttl_seconds: Option<std::num::NonZeroU64>,
+}
+
+#[derive(Deserialize)]
 struct LookupQuery {
-    src_ip: String,
+    src_ip: IpAddr,
 }
 
 /// Returns true when at least one realm enables `network_aaa.capport`.
@@ -144,7 +121,10 @@ pub fn capport_routes_enabled(config: &QidConfig) -> bool {
 ///
 /// Route mounting is global per process, so each handler re-checks the
 /// requested realm: enabling CAPPORT for one realm must not enable another.
-fn require_capport_realm<R: Repository>(state: &SharedState<R>, realm_id: &str) -> QidResult<()> {
+fn require_capport_realm<'a, R: Repository>(
+    state: &'a SharedState<R>,
+    realm_id: &str,
+) -> QidResult<&'a NetworkAaaProtocolConfig> {
     let Some(realm) = state
         .config
         .realms
@@ -160,23 +140,14 @@ fn require_capport_realm<R: Repository>(state: &SharedState<R>, realm_id: &str) 
             resource: format!("capport disabled for realm {realm_id}"),
         });
     }
-    Ok(())
+    Ok(&realm.protocols.network_aaa)
 }
 
-/// Reject sessions that do not belong to the target realm or are no longer
-/// active before creating or replacing a binding.
-fn validate_capport_session(session: &qid_core::Session, realm: &str, now: u64) -> QidResult<()> {
-    if session.realm_id != realm {
-        return Err(QidError::Unauthorized {
-            message: "session realm mismatch".to_string(),
-        });
-    }
-    if !session.is_active(now) {
-        return Err(QidError::Unauthorized {
-            message: "session is not active".to_string(),
-        });
-    }
-    Ok(())
+fn lease_deadline(session: &qid_core::Session, realm: &str, now: u64, limit: u64) -> Option<u64> {
+    let end = limit
+        .min(session.idle_expires_at)
+        .min(session.absolute_expires_at);
+    (session.realm_id == realm && session.is_active(now) && now < end).then_some(end)
 }
 
 pub fn captive_portal_routes<R: Repository>(paths: &ServerPaths) -> Router<Arc<SharedState<R>>> {
@@ -184,65 +155,80 @@ pub fn captive_portal_routes<R: Repository>(paths: &ServerPaths) -> Router<Arc<S
         .route(CAPPORT_BIND_PATH, post(captive_portal_bind::<R>))
         .route(CAPPORT_UNBIND_PATH, post(captive_portal_unbind::<R>))
         .route(CAPPORT_LOOKUP_PATH, get(captive_portal_lookup::<R>))
+        .layer(Extension(Bindings::default()))
         // RFC 8908 §4.1 CAPPORT API path (configurable via server.paths).
         .route(&paths.capport_details, get(captive_portal_details::<R>))
+        .layer(axum::middleware::map_response(no_store))
 }
 
 async fn captive_portal_bind<R: Repository>(
     Path(realm): Path<String>,
     State(state): State<Arc<SharedState<R>>>,
+    Extension(bindings): Extension<Bindings>,
     headers: HeaderMap,
     JsonObject(req): JsonObject<BindRequest>,
 ) -> Response {
     if let Err(error) = authenticate_capport_control_adapter(&headers, &state, &realm) {
         return qid_http::error_response(error);
     }
-    if let Err(error) = require_capport_realm(&state, &realm) {
-        return qid_http::error_response(error);
-    }
-
+    let policy = match require_capport_realm(&state, &realm) {
+        Ok(policy) => policy,
+        Err(error) => return qid_http::error_response(error),
+    };
     let session = match state.repo.get_session(&req.session_id).await {
         Ok(Some(session)) => session,
         Ok(None) => {
             return qid_http::error_response(QidError::NotFound {
-                resource: format!("session {}", req.session_id),
+                resource: "session".into(),
             });
         }
         Err(e) => return qid_http::error_response(e),
     };
 
     let now = now_seconds();
-    if let Err(error) = validate_capport_session(&session, &realm, now) {
-        return qid_http::error_response(error);
-    }
-    let ttl = req.ttl_seconds.unwrap_or(3600).min(86400);
-    let binding = CaptivePortalBinding {
-        realm_id: realm,
-        src_ip: req.src_ip.clone(),
-        user_id: session.user_id.clone(),
-        session_id: session.id.clone(),
-        device_id: req.device_id,
-        created_at: now,
-        expires_at: now + ttl,
+    let ttl = req
+        .ttl_seconds
+        .unwrap_or(policy.capport_binding_ttl_seconds)
+        .min(policy.capport_binding_max_ttl_seconds);
+    let Some(expires_at) = lease_deadline(&session, &realm, now, now.saturating_add(ttl.get()))
+    else {
+        return qid_http::error_response(QidError::Unauthorized {
+            message: "no active session in this realm".into(),
+        });
     };
-
-    set_binding(binding);
-
-    Json(BindResponse {
-        status: "bound".to_string(),
-        src_ip: req.src_ip,
-        user_id: session.user_id,
-        session_id: session.id,
-        expires_at: now + ttl,
-    })
+    let src_ip = req.src_ip;
+    bindings.lock().unwrap_or_else(|e| e.into_inner()).bind(
+        (realm, src_ip),
+        Binding {
+            user_id: session.user_id.clone(),
+            session_id: session.id.clone(),
+            device_id: req.device_id,
+            created_at: now,
+            expires_at,
+        },
+    );
+    Json(serde_json::json!({
+        "status": "bound",
+        "src_ip": src_ip,
+        "user_id": session.user_id,
+        "session_id": session.id,
+        "expires_at": expires_at,
+    }))
     .into_response()
+}
+
+#[derive(Deserialize)]
+struct UnbindRequest {
+    src_ip: IpAddr,
+    session_id: Option<String>,
 }
 
 async fn captive_portal_unbind<R: Repository>(
     Path(realm): Path<String>,
     State(state): State<Arc<SharedState<R>>>,
+    Extension(bindings): Extension<Bindings>,
     headers: HeaderMap,
-    JsonObject(req): JsonObject<serde_json::Value>,
+    JsonObject(req): JsonObject<UnbindRequest>,
 ) -> Response {
     if let Err(error) = authenticate_capport_control_adapter(&headers, &state, &realm) {
         return qid_http::error_response(error);
@@ -250,16 +236,20 @@ async fn captive_portal_unbind<R: Repository>(
     if let Err(error) = require_capport_realm(&state, &realm) {
         return qid_http::error_response(error);
     }
-    let src_ip = req.get("src_ip").and_then(|v| v.as_str()).unwrap_or("");
-    if src_ip.is_empty() {
-        return qid_http::error_response(QidError::BadRequest {
-            message: "src_ip required".to_string(),
-        });
-    }
-
-    let session_id = req.get("session_id").and_then(|v| v.as_str());
-    if let Some(sid) = session_id {
-        let removed = remove_bindings_for_session(&realm, sid);
+    let mut store = bindings.lock().unwrap_or_else(|e| e.into_inner());
+    store.expire(now_seconds());
+    let src_ip = req.src_ip;
+    if let Some(sid) = req.session_id {
+        let keys: Vec<_> = store
+            .clients
+            .iter()
+            .filter(|((id, _), b)| id == &realm && b.session_id == sid)
+            .map(|(key, _)| key.clone())
+            .collect();
+        let removed = keys.len();
+        for key in keys {
+            store.remove(key);
+        }
         let msg = if removed > 0 {
             "unbound"
         } else {
@@ -268,13 +258,14 @@ async fn captive_portal_unbind<R: Repository>(
         return Json(serde_json::json!({"status": msg, "removed": removed})).into_response();
     }
 
-    remove_binding(&realm, src_ip);
+    store.remove((realm, src_ip));
     Json(serde_json::json!({"status": "unbound", "src_ip": src_ip})).into_response()
 }
 
 async fn captive_portal_lookup<R: Repository>(
     Path(realm): Path<String>,
     State(state): State<Arc<SharedState<R>>>,
+    Extension(bindings): Extension<Bindings>,
     headers: HeaderMap,
     Query(query): Query<LookupQuery>,
 ) -> Response {
@@ -284,24 +275,49 @@ async fn captive_portal_lookup<R: Repository>(
     if let Err(error) = require_capport_realm(&state, &realm) {
         return qid_http::error_response(error);
     }
-    match get_binding(&realm, &query.src_ip) {
-        Some(binding) => Json(serde_json::json!({
-            "status": "bound",
-            "realm_id": binding.realm_id,
-            "src_ip": binding.src_ip,
-            "user_id": binding.user_id,
-            "session_id": binding.session_id,
-            "device_id": binding.device_id,
-            "created_at": binding.created_at,
-            "expires_at": binding.expires_at,
-        }))
-        .into_response(),
-        None => Json(serde_json::json!({
-            "status": "not_bound",
-            "src_ip": query.src_ip,
-        }))
-        .into_response(),
+    let key = (realm, query.src_ip);
+    let not_bound =
+        || Json(serde_json::json!({"status":"not_bound","src_ip":query.src_ip})).into_response();
+    let binding = {
+        let mut store = bindings.lock().unwrap_or_else(|e| e.into_inner());
+        store.expire(now_seconds());
+        store.clients.get(&key).cloned()
+    };
+    let Some(binding) = binding else {
+        return not_bound();
+    };
+    let session = match state.repo.get_session(&binding.session_id).await {
+        Ok(s) => s,
+        Err(error) => return qid_http::error_response(error),
+    };
+    // Unbind or replacement during the read wins. Never remove a newer lease.
+    let mut store = bindings.lock().unwrap_or_else(|e| e.into_inner());
+    if !store
+        .clients
+        .get(&key)
+        .is_some_and(|current| Arc::ptr_eq(current, &binding))
+    {
+        return not_bound();
     }
+    let Some(expires_at) = session
+        .filter(|s| s.user_id == binding.user_id && s.id == binding.session_id)
+        .and_then(|s| lease_deadline(&s, &key.0, now_seconds(), binding.expires_at))
+    else {
+        store.remove(key);
+        return not_bound();
+    };
+    drop(store);
+    Json(serde_json::json!({
+        "status": "bound",
+        "realm_id": key.0,
+        "src_ip": key.1,
+        "user_id": binding.user_id,
+        "session_id": binding.session_id,
+        "device_id": binding.device_id,
+        "created_at": binding.created_at,
+        "expires_at": expires_at,
+    }))
+    .into_response()
 }
 
 fn authenticate_capport_control_adapter<R: Repository>(
@@ -361,7 +377,10 @@ async fn captive_portal_details<R: Repository>(
         )),
         seconds_remaining: None,
     };
-    let mut response = Json(body).into_response();
+    Json(body).into_response()
+}
+
+async fn no_store(mut response: Response) -> Response {
     // The `Cache-Control` header on CAPPORT responses must forbid
     // shared caching to avoid leaking session state across users.
     response.headers_mut().insert(
@@ -370,9 +389,6 @@ async fn captive_portal_details<R: Repository>(
     );
     response
 }
-
-#[cfg(test)]
-mod validation_tests;
 
 #[cfg(test)]
 mod control_adapter_tests;

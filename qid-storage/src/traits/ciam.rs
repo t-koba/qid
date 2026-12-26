@@ -231,20 +231,8 @@ pub trait CiamRepository: Send + Sync + 'static {
         realm_id: &RealmId,
         id: &str,
     ) -> QidResult<Option<CiamVerificationChallengeRecord>>;
-    /// Atomically records an attempt against the exact challenge snapshot read by the caller.
-    /// Active attempts increment the persisted count; a verified attempt consumes the challenge.
-    /// Expired, consumed, stale or exhausted rows conflict; unknown/foreign IDs are `NotFound`.
-    async fn attempt_ciam_verification_challenge(
-        &self,
-        realm_id: &RealmId,
-        id: &str,
-        expected_code_hash: &str,
-        verified: bool,
-        attempted_at: u64,
-        max_attempts: u32,
-    ) -> QidResult<()>;
     /// Atomically confirm email ownership and consume its challenge. Returns false
-    /// for unavailable/foreign/expired (including equality)/stale-email challenges.
+    /// for unavailable/foreign/expired (strictly after the deadline)/stale-email challenges.
     /// Active mismatches increment the durable bounded counter and return false.
     /// Success increments once, consumes once and verifies only the bound current
     /// email of this realm/user, in the same lock/transaction. Candidate hashes

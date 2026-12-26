@@ -415,7 +415,6 @@ delegate!(CiamRepository {
     revoke_ciam_consent_grant(&self, id: &str, revoked_at: u64) -> QidResult<()>;
     store_ciam_verification_challenge(&self, challenge: &qid_core::models::CiamVerificationChallengeRecord) -> QidResult<()>;
     get_ciam_verification_challenge(&self, realm_id: &qid_core::tenant::RealmId, id: &str) -> QidResult<Option<qid_core::models::CiamVerificationChallengeRecord>>;
-    attempt_ciam_verification_challenge(&self, realm_id: &qid_core::tenant::RealmId, id: &str, expected_code_hash: &str, verified: bool, attempted_at: u64, max_attempts: u32) -> QidResult<()>;
     confirm_ciam_email_verification(&self, realm_id: &qid_core::tenant::RealmId, id: &str, user_id: &str, candidate_hash: &str, attempted_at: u64, max_attempts: u32) -> QidResult<bool>;
     try_issue_email_challenge(&self, challenge: &qid_core::models::CiamVerificationChallengeRecord, max_issuances: u32, window_seconds: u64) -> QidResult<bool>;
     try_issue_delivery_challenge(&self, challenge: &qid_core::models::CiamVerificationChallengeRecord, max_issuances: u32, window_seconds: u64) -> QidResult<bool>;

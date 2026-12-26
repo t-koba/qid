@@ -61,68 +61,6 @@ async fn assert_ciam_repository_round_trip(
         vec![consent]
     );
 
-    let challenge = CiamVerificationChallengeRecord {
-        id: "verify-1".to_string(),
-        realm_id: "realm-ciam".to_string(),
-        user_id: "user-ciam".to_string(),
-        channel: "email".to_string(),
-        address: "ciam@example.com".to_string(),
-        purpose: "email_verification".to_string(),
-        code_hash: "hash".to_string(),
-        attempt_count: 0,
-        expires_at_epoch_seconds: 1_800_000_600,
-        consumed_at_epoch_seconds: None,
-        created_at_epoch_seconds: 1_800_000_000,
-    };
-    repo.store_ciam_verification_challenge(&challenge)
-        .await
-        .expect("store CIAM verification failed");
-    let realm = RealmId::from("realm-ciam");
-    let wrong_realm = RealmId::from("realm-other");
-    assert!(
-        repo.get_ciam_verification_challenge(&wrong_realm, "verify-1")
-            .await
-            .expect("wrong-realm CIAM verification lookup failed")
-            .is_none(),
-        "verification challenges must be hidden outside their realm"
-    );
-    assert!(
-        repo.attempt_ciam_verification_challenge(
-            &wrong_realm,
-            "verify-1",
-            &challenge.code_hash,
-            false,
-            1_800_000_040,
-            5,
-        )
-        .await
-        .is_err(),
-        "wrong realm must not consume a verification challenge"
-    );
-    let unconsumed = repo
-        .get_ciam_verification_challenge(&realm, "verify-1")
-        .await
-        .expect("get CIAM verification after wrong-realm attempt failed")
-        .expect("CIAM verification missing");
-    assert_eq!(unconsumed.consumed_at_epoch_seconds, None);
-
-    repo.attempt_ciam_verification_challenge(
-        &realm,
-        "verify-1",
-        &challenge.code_hash,
-        true,
-        1_800_000_050,
-        5,
-    )
-    .await
-    .expect("consume CIAM verification failed");
-    let consumed = repo
-        .get_ciam_verification_challenge(&realm, "verify-1")
-        .await
-        .expect("get CIAM verification failed")
-        .expect("CIAM verification missing");
-    assert_eq!(consumed.consumed_at_epoch_seconds, Some(1_800_000_050));
-
     let link = CiamIdentityLink {
         id: "link-1".to_string(),
         realm_id: "realm-ciam".to_string(),

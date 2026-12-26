@@ -118,68 +118,6 @@ impl CiamRepository for FileRepository {
             .cloned())
     }
 
-    async fn attempt_ciam_verification_challenge(
-        &self,
-        realm_id: &RealmId,
-        id: &str,
-        expected_code_hash: &str,
-        verified: bool,
-        attempted_at: u64,
-        max_attempts: u32,
-    ) -> QidResult<()> {
-        let repo = self.clone();
-        let (realm_id, id, expected_code_hash) = (
-            realm_id.clone(),
-            id.to_owned(),
-            expected_code_hash.to_owned(),
-        );
-        tokio::spawn(async move {
-            let save_guard = if repo.flush_mode == FileFlushMode::Immediate {
-                Some(repo.save_lock.lock().await)
-            } else {
-                None
-            };
-            let mut store = repo.store.write().await;
-            let challenge = store
-                .ciam_verification_challenges
-                .get_mut(&id)
-                .filter(|challenge| challenge.realm_id == realm_id.0)
-                .ok_or_else(|| QidError::NotFound {
-                    resource: crate::domain::resource::ciam_verification_challenge(&id),
-                })?;
-            if !(qid_core::util::constant_time_eq(
-                challenge.code_hash.as_bytes(),
-                expected_code_hash.as_bytes(),
-            ) && challenge.consumed_at_epoch_seconds.is_none()
-                && attempted_at <= challenge.expires_at_epoch_seconds
-                && challenge.attempt_count < max_attempts)
-            {
-                return Err(QidError::Conflict {
-                    message: crate::domain::conflict::ciam_verification_challenge_unavailable(),
-                });
-            }
-            let previous = challenge.clone();
-            challenge.attempt_count += 1;
-            if verified {
-                challenge.consumed_at_epoch_seconds = Some(attempted_at);
-            }
-            if let Some(save_guard) = save_guard.as_ref() {
-                let result = repo.write_locked_store(save_guard, &store).await;
-                if result.is_err() {
-                    store.ciam_verification_challenges.insert(id, previous);
-                }
-                result
-            } else {
-                repo.dirty.store(true, Ordering::Release);
-                Ok(())
-            }
-        })
-        .await
-        .map_err(|_| QidError::Internal {
-            message: "CIAM attempt task failed".into(),
-        })?
-    }
-
     async fn confirm_ciam_email_verification(
         &self,
         realm_id: &RealmId,
@@ -200,65 +138,44 @@ impl CiamRepository for FileRepository {
             // Persist both mutations together, even with interval-flush config.
             let save_guard = repo.save_lock.lock().await;
             let mut store = repo.store.write().await;
-            let Some(challenge) = store
-                .ciam_verification_challenges
-                .get(&id)
-                .filter(|c| {
-                    c.realm_id == realm_id.0
-                        && c.user_id == user_id
-                        && c.channel == "email"
-                        && c.purpose == "email_verification"
-                        && c.consumed_at_epoch_seconds.is_none()
-                        && attempted_at <= c.expires_at_epoch_seconds
-                        && c.attempt_count < max_attempts
-                })
-                .cloned()
-            else {
+            let Store {
+                ciam_verification_challenges,
+                users,
+                ..
+            } = &mut *store;
+            let Some(challenge) = ciam_verification_challenges.get_mut(&id).filter(|c| {
+                c.realm_id == realm_id.0
+                    && c.user_id == user_id
+                    && c.channel == "email"
+                    && c.purpose == "email_verification"
+                    && c.consumed_at_epoch_seconds.is_none()
+                    && attempted_at <= c.expires_at_epoch_seconds
+                    && c.attempt_count < max_attempts
+            }) else {
                 return Ok(false);
             };
-            let Some(user) = store
-                .users
-                .get(&user_id)
-                .filter(|u| {
-                    u.realm_id == challenge.realm_id
-                        && u.email.as_deref() == Some(challenge.address.as_str())
-                })
-                .cloned()
-            else {
+            let Some(user) = users.get_mut(&user_id).filter(|u| {
+                u.realm_id == challenge.realm_id
+                    && u.email.as_deref() == Some(challenge.address.as_str())
+            }) else {
                 return Ok(false);
             };
             let verified = qid_core::util::constant_time_eq(
                 challenge.code_hash.as_bytes(),
                 candidate_hash.as_bytes(),
             );
-            {
-                let Some(current) = store.ciam_verification_challenges.get_mut(&id) else {
-                    return Err(QidError::Internal {
-                        message: "CIAM verification challenge disappeared during confirmation"
-                            .into(),
-                    });
-                };
-                current.attempt_count += 1;
-                if verified {
-                    current.consumed_at_epoch_seconds = Some(attempted_at);
-                }
-            }
+            let previous = challenge.clone();
+            let was_verified = user.email_verified;
+            challenge.attempt_count += 1;
             if verified {
-                let Some(current_user) = store.users.get_mut(&user_id) else {
-                    store
-                        .ciam_verification_challenges
-                        .insert(id.clone(), challenge.clone());
-                    store.put_user(user.clone());
-                    return Err(QidError::Internal {
-                        message: "CIAM verification owner disappeared during confirmation".into(),
-                    });
-                };
-                current_user.email_verified = true;
+                challenge.consumed_at_epoch_seconds = Some(attempted_at);
+                user.email_verified = true;
             }
-            let result = repo.write_locked_store(&save_guard, &store).await;
-            if let Err(error) = result {
-                store.ciam_verification_challenges.insert(id, challenge);
-                store.put_user(user);
+            if let Err(error) = repo.write_locked_store(&save_guard, &store).await {
+                store.ciam_verification_challenges.insert(id, previous);
+                if let Some(user) = store.users.get_mut(&user_id) {
+                    user.email_verified = was_verified;
+                }
                 return Err(error);
             }
             Ok(verified)

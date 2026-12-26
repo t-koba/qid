@@ -134,48 +134,6 @@ impl CiamRepository for SqlRepository {
         Ok(row.map(Into::into))
     }
 
-    async fn attempt_ciam_verification_challenge(
-        &self,
-        realm_id: &RealmId,
-        id: &str,
-        expected_code_hash: &str,
-        verified: bool,
-        attempted_at: u64,
-        max_attempts: u32,
-    ) -> QidResult<()> {
-        let result = sqlx::query(
-            "UPDATE ciam_verification_challenges SET attempt_count = attempt_count + 1, consumed_at_epoch_seconds = CASE WHEN $1 != 0 THEN $2 ELSE consumed_at_epoch_seconds END WHERE realm_id = $3 AND id = $4 AND code_hash = $5 AND consumed_at_epoch_seconds IS NULL AND expires_at_epoch_seconds >= $6 AND attempt_count < $7",
-        )
-        .bind(verified as i64)
-        .bind(attempted_at as i64)
-        .bind(realm_id.as_str())
-        .bind(id)
-        .bind(expected_code_hash)
-        .bind(attempted_at as i64)
-        .bind(max_attempts as i64)
-        .execute(&self.pool)
-        .await
-        .map_err(storage_to_qid_error)?;
-        if result.rows_affected() == 0 {
-            let owner: Option<String> = sqlx::query_scalar(
-                "SELECT realm_id FROM ciam_verification_challenges WHERE id = $1",
-            )
-            .bind(id)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(storage_to_qid_error)?;
-            if owner.as_deref() != Some(realm_id.as_str()) {
-                return Err(QidError::NotFound {
-                    resource: crate::domain::resource::ciam_verification_challenge(id),
-                });
-            }
-            return Err(QidError::Conflict {
-                message: crate::domain::conflict::ciam_verification_challenge_unavailable(),
-            });
-        }
-        Ok(())
-    }
-
     async fn confirm_ciam_email_verification(
         &self,
         realm_id: &RealmId,

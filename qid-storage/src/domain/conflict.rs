@@ -35,11 +35,6 @@ pub(crate) fn aauth_person_token_interaction() -> String {
     duplicate("aauth person token interaction")
 }
 
-/// A CIAM verification challenge that was already used, expired or out of attempts.
-pub(crate) fn ciam_verification_challenge_unavailable() -> String {
-    "CIAM verification challenge unavailable".to_string()
-}
-
 /// Open dynamic client registration reached the realm's cap.
 pub(crate) fn open_registration_limit(cap: usize, realm_id: &str) -> String {
     format!("open registration limit of {cap} clients reached in realm {realm_id}")

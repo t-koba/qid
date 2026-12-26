@@ -1,49 +1,6 @@
 use super::*;
 
 #[tokio::test]
-async fn file_ciam_verification_attempts_survive_reopen() {
-    let path =
-        std::env::temp_dir().join(format!("qid_file_ciam_attempts_{}.json", ulid::Ulid::new()));
-    let repo = setup_at(path.clone()).await;
-    let challenge = CiamVerificationChallengeRecord {
-        id: "verify-persist".to_string(),
-        realm_id: "test".to_string(),
-        user_id: "user-1".to_string(),
-        channel: "email".to_string(),
-        address: "persist@example.com".to_string(),
-        purpose: "email_verification".to_string(),
-        code_hash: "persisted-code-hash".to_string(),
-        attempt_count: 0,
-        expires_at_epoch_seconds: 1_800_000_600,
-        consumed_at_epoch_seconds: None,
-        created_at_epoch_seconds: 1_800_000_000,
-    };
-    repo.store_ciam_verification_challenge(&challenge)
-        .await
-        .unwrap();
-    repo.attempt_ciam_verification_challenge(
-        &RealmId::from("test"),
-        &challenge.id,
-        &challenge.code_hash,
-        false,
-        1_800_000_010,
-        5,
-    )
-    .await
-    .unwrap();
-    drop(repo);
-
-    let repo = FileRepository::new(path.to_str().unwrap()).await.unwrap();
-    let loaded = repo
-        .get_ciam_verification_challenge(&RealmId::from("test"), &challenge.id)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(loaded.attempt_count, 1);
-    drop(repo);
-}
-
-#[tokio::test]
 async fn file_concurrent_user_writes_survive_reload() {
     let path = std::env::temp_dir().join(format!("qid_file_concurrent_{}.json", ulid::Ulid::new()));
     {

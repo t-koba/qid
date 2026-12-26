@@ -10,10 +10,6 @@ pub(crate) const CIAM_BRAND: &str = "CIAM brand";
 
 pub(crate) const DEVICE_AUTHORIZATION_GRANT: &str = "device authorization grant";
 
-pub(crate) fn ciam_verification_challenge(id: &str) -> String {
-    format!("CIAM verification challenge {id}")
-}
-
 pub(crate) fn par_request(request_uri: &str) -> String {
     format!("PAR request {request_uri}")
 }

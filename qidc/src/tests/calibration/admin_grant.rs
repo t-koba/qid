@@ -369,9 +369,8 @@ async fn admin_grant_missing_file_binding_and_audit_persistence_failure_do_not_g
             .unwrap()
             .is_none()
     );
-    let events = repo.list_audit_events(None, 100).await.unwrap();
-    assert_eq!(events.len(), 1); // File append mutates memory before its failed save.
-    assert_eq!(events[0].id, "failed-persistence");
+    assert!(repo.list_audit_events(None, 100).await.unwrap().is_empty());
+    std::fs::remove_dir(stage_dir.join("current.tmp")).unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), original); // disk has neither audit nor grant
     drop(repo);
     let reopened = AnyRepository::connect(url).await.unwrap();

@@ -51,6 +51,7 @@ pub(super) trait InsertMap<T> {
     fn contains_id(&self, id: &str) -> bool;
     fn has_identity(&self, identity: (&str, &str)) -> bool;
     fn insert_record(&mut self, id: String, record: T);
+    fn remove_record(&mut self, id: &str);
 }
 
 macro_rules! insert_map {
@@ -65,6 +66,9 @@ macro_rules! insert_map {
             }
             fn insert_record(&mut self, id: String, record: T) {
                 self.insert(id, record);
+            }
+            fn remove_record(&mut self, id: &str) {
+                self.remove(id);
             }
         }
     };
@@ -105,15 +109,71 @@ pub(super) fn insert_new_record<T: InsertIdentity>(
 impl FileRepository {
     /// Check both keys and insert under the exclusive store lock, then persist.
     /// An absent identity is not unique, matching SQL's multiple-NULL behavior.
-    pub(super) async fn insert_new<T: InsertIdentity, M: InsertMap<T>>(
+    pub(super) async fn insert_new<T, M>(
         &self,
         record: &T,
         select: fn(&mut Store) -> &mut M,
-    ) -> QidResult<()> {
-        let mut store = self.store.write().await;
-        insert_new_record(select(&mut store), record)?;
-        drop(store);
-        self.save().await
+    ) -> QidResult<()>
+    where
+        T: InsertIdentity + Send + 'static,
+        M: InsertMap<T> + Send + 'static,
+    {
+        self.insert_new_checked(record, select, |_| Ok(())).await
+    }
+
+    /// Run `check` and the create-only insert in one spawned critical section.
+    /// Immediate mode persists while holding the save and store locks; a
+    /// failed write rolls the record back and restores the prior document
+    /// when the failure happened after the rename. Interval mode only marks
+    /// the store dirty, matching the other account-store writes.
+    pub(super) async fn insert_new_checked<T, M>(
+        &self,
+        record: &T,
+        select: fn(&mut Store) -> &mut M,
+        check: impl FnOnce(&Store) -> QidResult<()> + Send + 'static,
+    ) -> QidResult<()>
+    where
+        T: InsertIdentity + Send + 'static,
+        M: InsertMap<T> + Send + 'static,
+    {
+        let repo = self.clone();
+        let record = record.clone();
+        tokio::spawn(async move {
+            let save_guard = match repo.flush_mode {
+                FileFlushMode::Immediate => Some(repo.save_lock.lock().await),
+                FileFlushMode::Interval(_) => None,
+            };
+            let mut store = repo.store.write().await;
+            check(&store)?;
+            let id = record.id().to_owned();
+            insert_new_record(select(&mut store), &record)?;
+            if let Err(error) = repo.persist_account_store(save_guard.as_ref(), &store).await {
+                select(&mut store).remove_record(&id);
+                if let Some(save_guard) = save_guard.as_ref()
+                    && !repo.read_only
+                {
+                    let restore = async {
+                        let content = encode_store_document(&store)?;
+                        repo.write_store_content_locked(save_guard, &content).await
+                    }
+                    .await;
+                    if let Err(restore_error) = restore {
+                        repo.dirty.store(true, Ordering::Release);
+                        return Err(QidError::Internal {
+                            message: format!(
+                                "record persistence failed ({error}); restoring prior store failed ({restore_error})"
+                            ),
+                        });
+                    }
+                }
+                return Err(error);
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|error| QidError::Internal {
+            message: format!("record insert task failed: {error}"),
+        })?
     }
 }
 

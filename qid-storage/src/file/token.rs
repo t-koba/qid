@@ -550,16 +550,22 @@ impl TokenRepository for FileRepository {
 
     async fn store_par_request(&self, req: &ParRequest) -> QidResult<()> {
         crate::domain::validate_par(req)?;
-        let mut store = self.store.write().await;
-        Self::client_registration_live(
-            &store.clients,
-            req.client_registration_id.as_deref(),
-            &req.realm_id,
-            &req.client_id,
-        )?;
-        insert::insert_new_record(&mut store.par_requests, req)?;
-        drop(store);
-        self.save().await
+        let registration_id = req.client_registration_id.clone();
+        let realm_id = req.realm_id.clone();
+        let client_id = req.client_id.clone();
+        self.insert_new_checked(
+            req,
+            |store| &mut store.par_requests,
+            move |store| {
+                Self::client_registration_live(
+                    &store.clients,
+                    registration_id.as_deref(),
+                    &realm_id,
+                    &client_id,
+                )
+            },
+        )
+        .await
     }
 
     async fn get_par_request(&self, request_uri: &str) -> QidResult<Option<ParRequest>> {
@@ -613,16 +619,22 @@ impl TokenRepository for FileRepository {
         grant: &DeviceAuthorizationGrant,
     ) -> QidResult<()> {
         crate::domain::GrantState::from(grant).validate()?;
-        let mut store = self.store.write().await;
-        Self::client_registration_live(
-            &store.clients,
-            grant.client_registration_id.as_deref(),
-            &grant.realm_id,
-            &grant.client_id,
-        )?;
-        insert::insert_new_record(&mut store.device_authorization_grants, grant)?;
-        drop(store);
-        self.save().await
+        let registration_id = grant.client_registration_id.clone();
+        let realm_id = grant.realm_id.clone();
+        let client_id = grant.client_id.clone();
+        self.insert_new_checked(
+            grant,
+            |store| &mut store.device_authorization_grants,
+            move |store| {
+                Self::client_registration_live(
+                    &store.clients,
+                    registration_id.as_deref(),
+                    &realm_id,
+                    &client_id,
+                )
+            },
+        )
+        .await
     }
 
     async fn get_device_authorization_grant(
@@ -760,16 +772,22 @@ impl TokenRepository for FileRepository {
         grant: &BackchannelAuthenticationGrant,
     ) -> QidResult<()> {
         crate::domain::GrantState::from(grant).validate()?;
-        let mut store = self.store.write().await;
-        Self::client_registration_live(
-            &store.clients,
-            grant.client_registration_id.as_deref(),
-            &grant.realm_id,
-            &grant.client_id,
-        )?;
-        insert::insert_new_record(&mut store.backchannel_authentication_grants, grant)?;
-        drop(store);
-        self.save().await
+        let registration_id = grant.client_registration_id.clone();
+        let realm_id = grant.realm_id.clone();
+        let client_id = grant.client_id.clone();
+        self.insert_new_checked(
+            grant,
+            |store| &mut store.backchannel_authentication_grants,
+            move |store| {
+                Self::client_registration_live(
+                    &store.clients,
+                    registration_id.as_deref(),
+                    &realm_id,
+                    &client_id,
+                )
+            },
+        )
+        .await
     }
 
     async fn get_backchannel_authentication_grant(

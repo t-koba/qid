@@ -329,3 +329,240 @@ async fn scim_batch_respects_interval_flush_mode() {
     repo.flush().await.unwrap();
     assert_ne!(tokio::fs::read(&file.0).await.unwrap(), before);
 }
+
+async fn fail_one_write<F>(repo: &FileRepository, operation: F) -> F::Output
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    let (reached, resume) = pause_next_write(repo, true);
+    let task = tokio::spawn(operation);
+    complete(reached).await.unwrap();
+    resume.send(()).unwrap();
+    complete(task).await.unwrap()
+}
+
+#[tokio::test]
+async fn grant_inserts_roll_back_failed_immediate_writes() {
+    let (file, repo) = TestFile::new().await;
+    repo.migrate().await.unwrap();
+
+    let par = ParRequest {
+        request_uri: "urn:qid:par:rollback".into(),
+        client_id: "client".into(),
+        client_registration_id: Some("client".into()),
+        realm_id: "test".into(),
+        params_json: serde_json::json!({}),
+        expires_at: 200,
+        used: false,
+        created_at: 100,
+    };
+    let before = tokio::fs::read(&file.0).await.unwrap();
+    let outcome = fail_one_write(&repo, {
+        let repo = repo.clone();
+        let par = par.clone();
+        async move { repo.store_par_request(&par).await }
+    })
+    .await;
+    assert!(matches!(outcome, Err(QidError::Internal { .. })));
+    assert!(
+        repo.get_par_request(&par.request_uri)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(tokio::fs::read(&file.0).await.unwrap(), before);
+    repo.store_par_request(&par).await.unwrap();
+
+    let device = DeviceAuthorizationGrant {
+        device_code_hash: "rollback-device".into(),
+        user_code: "ROLL-BACK".into(),
+        client_id: "client".into(),
+        client_registration_id: Some("client".into()),
+        realm_id: "test".into(),
+        scopes: vec![],
+        resource: vec![],
+        audience: vec![],
+        user_id: None,
+        expires_at: 200,
+        approved_at: None,
+        denied_at: None,
+        consumed: false,
+        last_poll_at: None,
+        poll_interval_seconds: 5,
+        created_at: 100,
+    };
+    let before = tokio::fs::read(&file.0).await.unwrap();
+    let outcome = fail_one_write(&repo, {
+        let repo = repo.clone();
+        let device = device.clone();
+        async move { repo.store_device_authorization_grant(&device).await }
+    })
+    .await;
+    assert!(matches!(outcome, Err(QidError::Internal { .. })));
+    assert!(
+        repo.get_device_authorization_grant(&device.device_code_hash)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(tokio::fs::read(&file.0).await.unwrap(), before);
+    repo.store_device_authorization_grant(&device)
+        .await
+        .unwrap();
+
+    let backchannel = BackchannelAuthenticationGrant {
+        auth_req_id_hash: "rollback-backchannel".into(),
+        client_id: "client".into(),
+        client_registration_id: Some("client".into()),
+        realm_id: "test".into(),
+        login_hint: "user".into(),
+        binding_message: None,
+        scopes: vec![],
+        resource: vec![],
+        audience: vec![],
+        user_id: Some("user".into()),
+        expires_at: 200,
+        approved_at: None,
+        denied_at: None,
+        consumed: false,
+        last_poll_at: None,
+        poll_interval_seconds: 5,
+        client_notification_token: None,
+        created_at: 100,
+    };
+    let before = tokio::fs::read(&file.0).await.unwrap();
+    let outcome = fail_one_write(&repo, {
+        let repo = repo.clone();
+        let backchannel = backchannel.clone();
+        async move {
+            repo.store_backchannel_authentication_grant(&backchannel)
+                .await
+        }
+    })
+    .await;
+    assert!(matches!(outcome, Err(QidError::Internal { .. })));
+    assert!(
+        repo.get_backchannel_authentication_grant(&backchannel.auth_req_id_hash)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(tokio::fs::read(&file.0).await.unwrap(), before);
+    repo.store_backchannel_authentication_grant(&backchannel)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn create_only_inserts_roll_back_failed_immediate_writes() {
+    let (file, repo) = TestFile::new().await;
+    repo.migrate().await.unwrap();
+    let realm = RealmId::from("test");
+
+    let client = qid_core::test_helpers::sample_cross_realm_client(
+        "rollback-client-record",
+        "test",
+        "rollback-client",
+    );
+    let before = tokio::fs::read(&file.0).await.unwrap();
+    let outcome = fail_one_write(&repo, {
+        let repo = repo.clone();
+        let client = client.clone();
+        async move { repo.create_client(&client).await }
+    })
+    .await;
+    assert!(matches!(outcome, Err(QidError::Internal { .. })));
+    assert!(
+        repo.get_client_by_client_id(&realm, &client.client_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(tokio::fs::read(&file.0).await.unwrap(), before);
+    repo.create_client(&client).await.unwrap();
+
+    let bundle = PolicyBundle {
+        id: "rollback-policy".into(),
+        realm_id: "test".into(),
+        name: "rollback".into(),
+        source_hash: "hash".into(),
+        compiled_json: serde_json::json!({}),
+        version: 1,
+        active: true,
+    };
+    let before = tokio::fs::read(&file.0).await.unwrap();
+    let outcome = fail_one_write(&repo, {
+        let repo = repo.clone();
+        let bundle = bundle.clone();
+        async move { repo.create_policy_bundle(&bundle).await }
+    })
+    .await;
+    assert!(matches!(outcome, Err(QidError::Internal { .. })));
+    assert!(repo.list_policy_bundles(&realm).await.unwrap().is_empty());
+    assert_eq!(tokio::fs::read(&file.0).await.unwrap(), before);
+    repo.create_policy_bundle(&bundle).await.unwrap();
+
+    let (user, group) = scim_batch_pair();
+    let before = tokio::fs::read(&file.0).await.unwrap();
+    let outcome = fail_one_write(&repo, {
+        let repo = repo.clone();
+        let user = user.clone();
+        async move { repo.create_scim_user(&user).await }
+    })
+    .await;
+    assert!(matches!(outcome, Err(QidError::Internal { .. })));
+    assert!(repo.get_scim_user(&user.id).await.unwrap().is_none());
+    assert_eq!(tokio::fs::read(&file.0).await.unwrap(), before);
+    repo.create_scim_user(&user).await.unwrap();
+
+    let before = tokio::fs::read(&file.0).await.unwrap();
+    let outcome = fail_one_write(&repo, {
+        let repo = repo.clone();
+        let group = group.clone();
+        async move { repo.create_scim_group(&group).await }
+    })
+    .await;
+    assert!(matches!(outcome, Err(QidError::Internal { .. })));
+    assert!(repo.get_scim_group(&group.id).await.unwrap().is_none());
+    assert_eq!(tokio::fs::read(&file.0).await.unwrap(), before);
+    repo.create_scim_group(&group).await.unwrap();
+}
+
+#[tokio::test]
+async fn grant_insert_restores_the_file_after_post_rename_failure() {
+    let (file, repo) = TestFile::new().await;
+    repo.migrate().await.unwrap();
+    let before = tokio::fs::read(&file.0).await.unwrap();
+    let par = ParRequest {
+        request_uri: "urn:qid:par:post-rename".into(),
+        client_id: "client".into(),
+        client_registration_id: Some("client".into()),
+        realm_id: "test".into(),
+        params_json: serde_json::json!({}),
+        expires_at: 200,
+        used: false,
+        created_at: 100,
+    };
+    let (reached, resume) = fail_after_rename(&repo);
+    let task = tokio::spawn({
+        let repo = repo.clone();
+        let par = par.clone();
+        async move { repo.store_par_request(&par).await }
+    });
+    complete(reached).await.unwrap();
+    assert_ne!(tokio::fs::read(&file.0).await.unwrap(), before);
+    resume.send(()).unwrap();
+    assert!(matches!(
+        complete(task).await.unwrap(),
+        Err(QidError::Internal { .. })
+    ));
+    assert!(
+        repo.get_par_request(&par.request_uri)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(tokio::fs::read(&file.0).await.unwrap(), before);
+    repo.store_par_request(&par).await.unwrap();
+}

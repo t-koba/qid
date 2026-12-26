@@ -89,7 +89,9 @@ impl ScimRepository for FileRepository {
     }
 
     async fn create_scim_user(&self, user: &ScimUser) -> QidResult<()> {
-        self.insert_new(user, |store| &mut store.scim_users).await
+        self.create_scim_batch(&[ScimCreate::User(user)])
+            .await
+            .map_err(|error| error.error)
     }
 
     async fn get_scim_user(&self, id: &str) -> QidResult<Option<ScimUser>> {
@@ -229,7 +231,9 @@ impl ScimRepository for FileRepository {
     }
 
     async fn create_scim_group(&self, group: &ScimGroup) -> QidResult<()> {
-        self.insert_new(group, |store| &mut store.scim_groups).await
+        self.create_scim_batch(&[ScimCreate::Group(group)])
+            .await
+            .map_err(|error| error.error)
     }
 
     async fn list_scim_groups_page(

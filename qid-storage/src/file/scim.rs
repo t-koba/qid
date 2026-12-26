@@ -317,6 +317,10 @@ impl<T: IndexedScimRow> InsertMap<T> for ScimRows<T> {
         self.rows.has_identity(identity)
     }
 
+    fn remove_record(&mut self, id: &str) {
+        self.remove(id);
+    }
+
     fn insert_record(&mut self, id: String, row: T) {
         self.remove(&id);
         let realm = row.realm().to_owned();

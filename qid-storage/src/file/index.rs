@@ -154,12 +154,20 @@ pub(in crate::file) fn index_loaded_store(store: &mut Store) -> QidResult<()> {
         }
     }
     store.rebuild_aauth_person_token_code_index();
-    for (id, row) in &store.admin_elevations {
-        if row.id != *id {
-            return Err(QidError::Internal {
-                message: "admin elevation index is inconsistent".into(),
+    let mut identities = HashSet::new();
+    for (id, admin) in &store.admins {
+        validate_key(id, &admin.id)?;
+        if !identities.insert((&admin.tenant_id, &admin.subject)) {
+            return Err(QidError::Config {
+                message: "duplicate admin identity".into(),
             });
         }
+    }
+    for (id, approval) in &store.admin_approvals {
+        validate_key(id, &approval.id)?;
+    }
+    for (id, row) in &store.admin_elevations {
+        validate_key(id, &row.id)?;
         store
             .admin_elevation_expiries
             .insert((row.elevation_expires_at, id.clone()));

@@ -331,13 +331,12 @@ async fn admin_upsert_preserves_identity_in_both_backends() {
 }
 
 #[tokio::test]
-async fn admin_legacy_file_ambiguity_fails_closed_without_changes() {
+async fn file_admin_roles_survive_failed_update_and_ambiguous_store_is_refused() {
     use qid_core::{error::QidError, models::Admin};
     use qid_storage::{AdminRepository, FileRepository};
 
-    let dir = std::env::temp_dir().join(format!("qid-admin-legacy-{}", ulid::Ulid::new()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("store.json");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.json");
     let repo = FileRepository::new(path.to_str().unwrap()).await.unwrap();
     let first = Admin {
         id: "first-admin".into(),
@@ -347,63 +346,32 @@ async fn admin_legacy_file_ambiguity_fails_closed_without_changes() {
         created_at: 1,
     };
     repo.upsert_admin(&first).await.unwrap();
-    drop(repo);
     let second = Admin {
         id: "second-admin".into(),
         roles: vec!["auditor".into()],
         created_at: 2,
         ..first.clone()
     };
+    support::assert_staging_failure(&path, repo.upsert_admin(&second)).await;
+    assert_eq!(
+        repo.get_admin(&first.tenant_id, &first.subject)
+            .await
+            .unwrap()
+            .unwrap()
+            .roles,
+        first.roles
+    );
+    drop(repo);
     let mut fixture: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     fixture["store"]["admins"][&second.id] = serde_json::to_value(&second).unwrap();
     let before = serde_json::to_vec(&fixture).unwrap();
     std::fs::write(&path, &before).unwrap();
-    let repo = FileRepository::new(path.to_str().unwrap()).await.unwrap();
     assert!(matches!(
-        repo.get_admin(&first.tenant_id, &first.subject).await,
-        Err(QidError::Conflict { .. })
+        FileRepository::new(path.to_str().unwrap()).await,
+        Err(QidError::Config { .. })
     ));
-    let incoming = Admin {
-        id: "incoming-admin".into(),
-        roles: vec!["admin".into()],
-        created_at: 3,
-        ..first.clone()
-    };
-    // Neither a new ID nor an incumbent ID may update an ambiguous identity.
-    for id in [&incoming.id, &first.id, &second.id] {
-        let attempt = Admin {
-            id: id.clone(),
-            ..incoming.clone()
-        };
-        assert!(matches!(
-            repo.upsert_admin(&attempt).await,
-            Err(QidError::Conflict { .. })
-        ));
-        for admin in [&first, &second] {
-            assert_eq!(
-                serde_json::to_value(repo.get_admin_by_id(&admin.id).await.unwrap()).unwrap(),
-                serde_json::to_value(admin).unwrap()
-            );
-        }
-        assert!(repo.get_admin_by_id(&incoming.id).await.unwrap().is_none());
-        assert_eq!(std::fs::read(&path).unwrap(), before);
-    }
-    assert!(
-        repo.get_admin("other-tenant", &first.subject)
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        repo.get_admin(&first.tenant_id, "absent")
-            .await
-            .unwrap()
-            .is_none()
-    );
-    drop(repo);
     assert_eq!(std::fs::read(&path).unwrap(), before);
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[tokio::test]

@@ -3,14 +3,20 @@ use async_trait::async_trait;
 use super::*;
 use crate::oidc_continuation as state;
 
+impl Store {
+    fn admin_for(&self, tenant: &str, subject: &str) -> Option<&Admin> {
+        self.admins
+            .values()
+            .find(|a| a.tenant_id == tenant && a.subject == subject)
+    }
+}
+
 #[async_trait]
 impl AdminRepository for FileRepository {
     async fn get_admin(&self, tenant_id: &str, subject: &str) -> QidResult<Option<Admin>> {
-        let admins = &self.store.read().await.admins;
-        let matches = admins
-            .values()
-            .filter(|a| a.tenant_id == tenant_id && a.subject == subject);
-        Ok(unique_match(matches, "ambiguous admin identity")?.cloned())
+        Ok(self
+            .map_get(|store| store.admin_for(tenant_id, subject))
+            .await)
     }
 
     async fn get_admin_by_id(&self, id: &str) -> QidResult<Option<Admin>> {
@@ -18,26 +24,29 @@ impl AdminRepository for FileRepository {
     }
 
     async fn upsert_admin(&self, admin: &Admin) -> QidResult<()> {
-        let mut store = self.store.write().await;
-        crate::ownership::ensure_same_binding(
-            store
-                .admins
-                .get(&admin.id)
-                .map(|a| (&a.tenant_id, &a.subject)),
-            (&admin.tenant_id, &admin.subject),
-            || crate::domain::conflict::admin_other_identity(&admin.id),
-        )?;
-        let matches = store
-            .admins
-            .values_mut()
-            .filter(|a| a.tenant_id == admin.tenant_id && a.subject == admin.subject);
-        if let Some(incumbent) = unique_match(matches, "ambiguous admin identity")? {
-            incumbent.roles.clone_from(&admin.roles);
-        } else {
-            store.admins.insert(admin.id.clone(), admin.clone());
-        }
-        drop(store);
-        self.save().await
+        let admin = admin.clone();
+        self.put_record(
+            |s| &mut s.admins,
+            move |store| {
+                crate::ownership::ensure_same_binding(
+                    store
+                        .admins
+                        .get(&admin.id)
+                        .map(|a| (&a.tenant_id, &a.subject)),
+                    (&admin.tenant_id, &admin.subject),
+                    || crate::domain::conflict::admin_other_identity(&admin.id),
+                )?;
+                let row = match store.admin_for(&admin.tenant_id, &admin.subject) {
+                    Some(old) => Admin {
+                        roles: admin.roles,
+                        ..old.clone()
+                    },
+                    None => admin,
+                };
+                Ok(Some((row.id.clone(), row)))
+            },
+        )
+        .await
     }
 
     async fn get_admin_elevation(&self, id: &str) -> QidResult<Option<AdminElevation>> {
@@ -45,17 +54,25 @@ impl AdminRepository for FileRepository {
     }
 
     async fn store_admin_elevation(&self, elevation: &AdminElevation) -> QidResult<()> {
-        let mut store = self.store.write().await;
-        let elevations = &mut store.admin_elevations;
-        reject_duplicate_id(elevations.contains_key(&elevation.id), || {
-            crate::domain::conflict::admin_elevation(&elevation.id)
-        })?;
-        elevations.insert(elevation.id.clone(), elevation.clone());
-        store
-            .admin_elevation_expiries
-            .insert((elevation.elevation_expires_at, elevation.id.clone()));
-        drop(store);
-        self.save().await
+        let elevation = elevation.clone();
+        self.commit_change(move |store| {
+            reject_duplicate_id(store.admin_elevations.contains_key(&elevation.id), || {
+                crate::domain::conflict::admin_elevation(&elevation.id)
+            })?;
+            let key = (elevation.elevation_expires_at, elevation.id.clone());
+            store.admin_elevation_expiries.insert(key.clone());
+            store
+                .admin_elevations
+                .insert(elevation.id.clone(), elevation);
+            Ok((
+                (),
+                Some(move |store: &mut Store, ()| {
+                    store.admin_elevations.remove(&key.1);
+                    store.admin_elevation_expiries.remove(&key);
+                }),
+            ))
+        })
+        .await
     }
 
     async fn cleanup_expired_admin_elevations(&self, now: u64, limit: u32) -> QidResult<u64> {
@@ -136,13 +153,21 @@ impl AdminRepository for FileRepository {
     }
 
     async fn consume_admin_approval_if_unconsumed(&self, id: &str) -> QidResult<bool> {
-        let mut store = self.store.write().await;
-        let Some(approval) = store.admin_approvals.get_mut(id).filter(|a| !a.consumed) else {
-            return Ok(false);
-        };
-        approval.consumed = true;
-        drop(store);
-        self.save().await?;
-        Ok(true)
+        let id = id.to_owned();
+        self.commit_change(move |store| {
+            let Some(approval) = store.admin_approvals.get_mut(&id).filter(|a| !a.consumed) else {
+                return Ok((false, None));
+            };
+            approval.consumed = true;
+            Ok((
+                true,
+                Some(move |store: &mut Store, _| {
+                    if let Some(approval) = store.admin_approvals.get_mut(&id) {
+                        approval.consumed = false;
+                    }
+                }),
+            ))
+        })
+        .await
     }
 }

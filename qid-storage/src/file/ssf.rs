@@ -5,13 +5,16 @@ use super::*;
 #[async_trait]
 impl SsfRepository for FileRepository {
     async fn upsert_ssf_stream(&self, stream: &SsfStreamRecord) -> QidResult<()> {
-        let mut store = self.store.write().await;
-        store.ssf_streams.insert(
-            ssf_stream_key(&stream.realm_id, &stream.stream_id),
-            stream.clone(),
-        );
-        drop(store);
-        self.save().await
+        self.put_record(
+            |s| &mut s.ssf_streams,
+            |_| {
+                Ok(Some((
+                    ssf_stream_key(&stream.realm_id, &stream.stream_id),
+                    stream.clone(),
+                )))
+            },
+        )
+        .await
     }
 
     async fn list_ssf_streams(&self, realm_id: &str) -> QidResult<Vec<SsfStreamRecord>> {
@@ -39,16 +42,19 @@ impl SsfRepository for FileRepository {
     }
 
     async fn delete_ssf_stream(&self, realm_id: &str, stream_id: &str) -> QidResult<bool> {
-        let mut store = self.store.write().await;
-        let removed = store
-            .ssf_streams
-            .remove(&ssf_stream_key(realm_id, stream_id))
-            .is_some();
-        drop(store);
-        if removed {
-            self.save().await?;
-        }
-        Ok(removed)
+        self.commit_change(|store| {
+            let Some(removed) = store
+                .ssf_streams
+                .remove_entry(&ssf_stream_key(realm_id, stream_id))
+            else {
+                return Ok((false, None));
+            };
+            Ok((
+                true,
+                Some(move |store: &mut Store, _| store.ssf_streams.extend([removed])),
+            ))
+        })
+        .await
     }
 
     async fn record_ssf_set_jti(
@@ -60,15 +66,22 @@ impl SsfRepository for FileRepository {
         expires_at: u64,
         now: u64,
     ) -> QidResult<bool> {
-        let mut store = self.store.write().await;
-        store.ssf_set_replay.retain(|_, exp| *exp > now);
         let key = ssf_set_replay_key(realm_id, issuer, stream_id, jti);
-        if store.ssf_set_replay.contains_key(&key) {
-            return Ok(false);
-        }
-        let expires_at = expires_at.min(i64::MAX as u64);
-        store.ssf_set_replay.insert(key, expires_at);
-        drop(store);
-        self.save().await.map(|()| true)
+        self.commit_change(move |store| {
+            let replay = &mut store.ssf_set_replay;
+            if replay.get(&key).is_some_and(|exp| *exp > now) {
+                return Ok((false, None));
+            }
+            let expired: Vec<_> = replay.extract_if(|_, exp| *exp <= now).collect();
+            replay.insert(key.clone(), expires_at.min(i64::MAX as u64));
+            Ok((
+                true,
+                Some(move |store: &mut Store, _| {
+                    store.ssf_set_replay.remove(&key);
+                    store.ssf_set_replay.extend(expired);
+                }),
+            ))
+        })
+        .await
     }
 }

@@ -10,31 +10,29 @@ impl SamlRepository for FileRepository {
         binding: &SamlPersistentNameIdBinding,
         now: u64,
     ) -> QidResult<()> {
-        state::validate(binding)?;
-        if binding.created_at != now {
-            return Err(state::invalid());
-        }
-        let mut store = self.store.write().await;
-        let existing = store.saml_persistent_name_ids.get(&binding.lookup_key);
-        // session_id and expires_at are mutable binding state: a later live
-        // session for the same user and SP refreshes the incumbent row.
-        let same_owner = existing.is_some_and(|row| {
-            row.realm_id == binding.realm_id
-                && row.sp_entity_id == binding.sp_entity_id
-                && row.name_id == binding.name_id
-                && row.user_id == binding.user_id
-                && row.pairwise_secret_fingerprint == binding.pairwise_secret_fingerprint
-        });
-        if existing.is_some() && !same_owner {
-            return Err(QidError::Conflict {
-                message: crate::domain::conflict::saml_name_id_binding_other_issuer(),
-            });
-        }
-        store
-            .saml_persistent_name_ids
-            .insert(binding.lookup_key.clone(), binding.clone());
-        drop(store);
-        self.save().await
+        state::validate_write(binding, now)?;
+        self.put_record(
+            |s| &mut s.saml_persistent_name_ids,
+            |store| {
+                let existing = store.saml_persistent_name_ids.get(&binding.lookup_key);
+                // session_id and expires_at are mutable binding state: a later live
+                // session for the same user and SP refreshes the incumbent row.
+                let same_owner = existing.is_some_and(|row| {
+                    row.realm_id == binding.realm_id
+                        && row.sp_entity_id == binding.sp_entity_id
+                        && row.name_id == binding.name_id
+                        && row.user_id == binding.user_id
+                        && row.pairwise_secret_fingerprint == binding.pairwise_secret_fingerprint
+                });
+                if existing.is_some() && !same_owner {
+                    return Err(QidError::Conflict {
+                        message: crate::domain::conflict::saml_name_id_binding_other_issuer(),
+                    });
+                }
+                Ok(Some((binding.lookup_key.clone(), binding.clone())))
+            },
+        )
+        .await
     }
 
     async fn get_saml_persistent_name_id(
@@ -65,23 +63,27 @@ impl SamlRepository for FileRepository {
         limit: u32,
     ) -> QidResult<u64> {
         state::validate_lookup(now, limit)?;
-        let mut store = self.store.write().await;
-        let mut expired: Vec<(u64, String)> = store
-            .saml_persistent_name_ids
-            .iter()
-            .filter(|(_, row)| row.expires_at <= now)
-            .map(|(key, row)| (row.expires_at, key.clone()))
-            .collect();
-        expired.sort_unstable();
-        expired.truncate(limit as usize);
-        let removed = expired
-            .into_iter()
-            .filter_map(|(_, key)| store.saml_persistent_name_ids.remove(&key))
-            .count() as u64;
-        drop(store);
-        if removed > 0 {
-            self.save().await?;
-        }
-        Ok(removed)
+        self.commit_change(|store| {
+            let mut expired: Vec<(u64, String)> = store
+                .saml_persistent_name_ids
+                .iter()
+                .filter(|(_, row)| row.expires_at <= now)
+                .map(|(key, row)| (row.expires_at, key.clone()))
+                .collect();
+            expired.sort_unstable();
+            expired.truncate(limit as usize);
+            if expired.is_empty() {
+                return Ok((0, None));
+            }
+            let removed: Vec<_> = expired
+                .into_iter()
+                .filter_map(|(_, key)| store.saml_persistent_name_ids.remove_entry(&key))
+                .collect();
+            Ok((
+                removed.len() as u64,
+                Some(move |store: &mut Store, _| store.saml_persistent_name_ids.extend(removed)),
+            ))
+        })
+        .await
     }
 }

@@ -66,7 +66,7 @@ async fn realm_creation_immediate_failure_leaves_orphans_untouched_until_retry()
     store.realm_tenants.remove("realm");
     let before = serde_json::to_value(&store).unwrap();
     *repo.store.write().await = store;
-    repo.save().await.unwrap();
+    repo.flush_store().await.unwrap();
     assert_eq!(snapshot(&repo).await, before);
     // Fail persistence while holding both locks; no tentative realm or cleanup
     // may become visible in memory or on disk.

@@ -31,14 +31,21 @@ impl DeviceRepository for FileRepository {
     }
 
     async fn update_device_last_seen(&self, device: &Device) -> QidResult<()> {
-        let mut store = self.store.write().await;
-        if let Some(stored) = store.devices.get_mut(&device.id)
-            && stored.realm_id == device.realm_id
-            && stored.user_id == device.user_id
-        {
-            stored.last_seen_at = stored.last_seen_at.max(device.last_seen_at);
-        }
-        drop(store);
-        self.save().await
+        self.put_record(
+            |s| &mut s.devices,
+            |store| {
+                let Some(stored) = store.devices.get(&device.id).filter(|d| {
+                    d.realm_id == device.realm_id
+                        && d.user_id == device.user_id
+                        && d.last_seen_at < device.last_seen_at
+                }) else {
+                    return Ok(None);
+                };
+                let mut updated = stored.clone();
+                updated.last_seen_at = device.last_seen_at;
+                Ok(Some((device.id.clone(), updated)))
+            },
+        )
+        .await
     }
 }

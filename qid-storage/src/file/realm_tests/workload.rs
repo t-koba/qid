@@ -19,7 +19,7 @@ async fn duplicate_spiffe_bindings_prevent_open_until_repaired() {
         );
     }
     *repo.store.write().await = store;
-    repo.save().await.unwrap();
+    repo.flush_store().await.unwrap();
     drop(repo);
 
     let before = tokio::fs::read(&file.0).await.unwrap();

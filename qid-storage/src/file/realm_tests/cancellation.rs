@@ -7,7 +7,7 @@ async fn cancelled_immediate_realm_creation_finishes_persist_and_commit() {
     store.realm_issuers.remove("realm");
     store.realm_tenants.remove("realm");
     *repo.store.write().await = store;
-    repo.save().await.unwrap();
+    repo.flush_store().await.unwrap();
     let (reached, resume) = pause_after_rename(&repo);
     let tenant: TenantId = "tenant-b".into();
     let realm: RealmId = "realm".into();
@@ -26,7 +26,7 @@ async fn cancelled_immediate_realm_creation_finishes_persist_and_commit() {
     resume.send(()).unwrap();
     drop(complete(repo.save_lock.lock()).await);
     assert_eq!(snapshot(&repo).await, expected);
-    repo.save().await.unwrap();
+    repo.flush_store().await.unwrap();
     drop(repo);
     assert_eq!(snapshot(&file.reopen().await).await, expected);
 }
@@ -36,7 +36,7 @@ async fn cancelled_immediate_realm_deletion_finishes_persist_or_rollback() {
     for fail in [false, true] {
         let (file, repo) = TestFile::new().await;
         *repo.store.write().await = seeded_store(false);
-        repo.save().await.unwrap();
+        repo.flush_store().await.unwrap();
         let before = serde_json::to_value(seeded_store(false)).unwrap();
         let (reached, resume) = pause_next_write(&repo, fail);
         let realm: RealmId = "realm".into();

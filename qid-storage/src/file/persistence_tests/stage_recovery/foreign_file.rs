@@ -21,7 +21,7 @@ async fn stage_recovery_leaves_symlinked_stage_dir_foreign_file_alone() {
     std::os::unix::fs::symlink(&foreign_dir, &stage_dir).unwrap();
     let repo = file.reopen().await;
     assert_family(&repo, "kept", "h").await;
-    let error = repo.save().await.unwrap_err();
+    let error = repo.flush_store().await.unwrap_err();
     assert!(error.to_string().contains(&stage_dir.display().to_string()));
     assert_eq!(
         std::fs::read(&foreign_tmp).unwrap(),

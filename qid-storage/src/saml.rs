@@ -11,7 +11,14 @@ pub(super) fn ensure_storable_timestamp(now: u64) -> QidResult<()> {
     Ok(())
 }
 
-pub(super) fn invalid() -> QidError {
+pub(super) fn validate_write(binding: &SamlPersistentNameIdBinding, now: u64) -> QidResult<()> {
+    if binding.created_at != now {
+        return Err(invalid());
+    }
+    validate(binding)
+}
+
+fn invalid() -> QidError {
     QidError::BadRequest {
         message: "invalid SAML persistent NameID binding".into(),
     }

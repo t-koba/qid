@@ -23,7 +23,7 @@ async fn ciam_external_subject_lookup_rejects_legacy_ambiguity_without_rewriting
         store.ciam_identity_links.insert(record.id.clone(), record);
     }
     *repo.store.write().await = store;
-    repo.save().await.unwrap();
+    repo.flush_store().await.unwrap();
     drop(repo);
 
     let repo = file.reopen().await;

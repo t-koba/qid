@@ -4,7 +4,7 @@ use super::*;
 async fn realm_deletion_immediate_is_atomic_and_survives_reopen_and_recreation() {
     let (file, repo) = TestFile::new().await;
     *repo.store.write().await = seeded_store(false);
-    repo.save().await.unwrap();
+    repo.flush_store().await.unwrap();
     let before = snapshot(&repo).await;
 
     // Deterministically pause/fail persistence. While paused neither readers
@@ -90,7 +90,7 @@ async fn realm_deletion_interval_keeps_accepted_cleanup_dirty_until_flush_succee
     // the file/process lock beyond the lifetime of this deterministic test.
     let (file, mut repo) = TestFile::new().await;
     *repo.store.write().await = seeded_store(false);
-    repo.save().await.unwrap();
+    repo.flush_store().await.unwrap();
     repo.flush_mode = FileFlushMode::Interval(Duration::from_secs(60));
     repo.delete_realm(&"realm".into(), &"tenant".into())
         .await
@@ -140,7 +140,7 @@ async fn realm_deletion_file_rechecks_tenant_under_lock_after_id_reuse() {
         .realm_issuers
         .insert("realm".into(), "https://replacement.example".into());
     *repo.store.write().await = replacement;
-    repo.save().await.unwrap();
+    repo.flush_store().await.unwrap();
     let before = snapshot(&repo).await;
     // Queue a stale A request behind the exclusive save lock. A must validate
     // the tenant inside the critical section, before any removal or flush.

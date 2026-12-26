@@ -579,21 +579,6 @@ impl FileRepository {
         })
     }
 
-    async fn save(&self) -> QidResult<()> {
-        if self.read_only {
-            return Err(QidError::Internal {
-                message: "read-only file repository cannot persist".into(),
-            });
-        }
-        match self.flush_mode {
-            FileFlushMode::Immediate => self.flush_store().await,
-            FileFlushMode::Interval(_) => {
-                self.dirty.store(true, Ordering::Release);
-                Ok(())
-            }
-        }
-    }
-
     pub async fn flush(&self) -> QidResult<()> {
         if self.read_only {
             return Err(QidError::Internal {

@@ -116,7 +116,11 @@ async fn ssf_stream_realm_ownership_holds_in_both_backends() {
 async fn ssf_set_jti_replay_key_holds_in_both_backends() {
     let sql = support::sql_repo().await;
     contracts::assert_ssf_set_jti_replay_key(&sql).await;
-    let file = support::file_repo("ownership-contract-ssf-set-jti").await;
+    use qid_storage::SsfRepository;
+    let (file, path) = support::file_repo_with_path("ownership-contract-ssf-set-jti").await;
+    let claim = || file.record_ssf_set_jti("realm", "issuer", "stream", "retry", 10, 1);
+    support::assert_staging_failure(&path, claim()).await;
+    assert!(claim().await.unwrap());
     contracts::assert_ssf_set_jti_replay_key(&file).await;
 }
 

@@ -171,22 +171,26 @@ impl ClientRepository for FileRepository {
     }
 
     async fn update_client(&self, client: &Client) -> QidResult<()> {
-        let mut store = self.store.write().await;
-        let incumbent = store
-            .clients
-            .get(&client.id)
-            .map(|stored| (stored.realm_id.clone(), stored.client_id.clone()))
-            .ok_or_else(|| QidError::NotFound {
-                resource: crate::domain::resource::client(&client.id),
-            })?;
-        crate::ownership::ensure_same_binding(
-            Some((incumbent.0.as_str(), incumbent.1.as_str())),
-            (client.realm_id.as_str(), client.client_id.as_str()),
-            crate::domain::conflict::client_other_identity,
-        )?;
-        store.clients.insert(client.id.clone(), client.clone());
-        drop(store);
-        self.save().await
+        let client = client.clone();
+        self.put_record(
+            |s| &mut s.clients,
+            move |store| {
+                let incumbent = store
+                    .clients
+                    .get(&client.id)
+                    .map(|stored| (stored.realm_id.as_str(), stored.client_id.as_str()))
+                    .ok_or_else(|| QidError::NotFound {
+                        resource: crate::domain::resource::client(&client.id),
+                    })?;
+                crate::ownership::ensure_same_binding(
+                    Some(incumbent),
+                    (client.realm_id.as_str(), client.client_id.as_str()),
+                    crate::domain::conflict::client_other_identity,
+                )?;
+                Ok(Some((client.id.clone(), client)))
+            },
+        )
+        .await
     }
 
     async fn get_client_by_client_id(

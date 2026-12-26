@@ -80,7 +80,7 @@ impl Store {
         if self
             .credentials_password
             .iter()
-            .any(|(key, cred)| key != &cred.user_id)
+            .any(|(key, cred)| key != &cred.user_id || !self.users.contains_key(key))
         {
             return Err(QidError::Config {
                 message: "invalid password credential binding".into(),

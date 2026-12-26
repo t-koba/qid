@@ -13,6 +13,19 @@ fn credential(hash: &str, algorithm: &str) -> PasswordCredential {
     }
 }
 
+fn account() -> User {
+    User {
+        id: "shared".into(),
+        realm_id: "a".into(),
+        email: Some("alice@example.com".into()),
+        email_verified: true,
+        display_name: None,
+        failed_login_attempts: 0,
+        locked_until: None,
+        org: None,
+    }
+}
+
 async fn assert_scope(repo: &impl Repository) {
     for realm in ["a", "b"] {
         repo.create_realm(
@@ -25,16 +38,8 @@ async fn assert_scope(repo: &impl Repository) {
         .unwrap();
     }
     let imported = credential("imported", "pbkdf2-sha256");
-    let mut user = User {
-        id: "shared".into(),
-        realm_id: "a".into(),
-        email: Some("alice@example.com".into()),
-        email_verified: true,
-        display_name: None,
-        failed_login_attempts: 0,
-        locked_until: None,
-        org: None,
-    };
+    let mut user = account();
+    assert!(repo.store_password_credential(&imported).await.is_err());
     let upgrade = |user: &User, cred: &PasswordCredential| PasswordAttempt {
         selected: user.clone(),
         credential: Some(cred.clone()),
@@ -169,8 +174,25 @@ async fn assert_scope(repo: &impl Repository) {
 
 #[tokio::test]
 async fn credential_rehash_scope_file() {
-    let repo = support::file_repo("password-credential-scope").await;
+    let (repo, path) = support::file_repo_with_path("password-credential-scope").await;
+    support::assert_staging_failure(&path, repo.create_user(&account())).await;
+    assert!(
+        repo.list_user_ids_after(&"a".into(), None, 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert_scope(&repo).await;
+    let before = repo.get_password_credential("shared").await.unwrap();
+    support::assert_staging_failure(
+        &path,
+        repo.store_password_credential(&credential("replacement", "argon2id")),
+    )
+    .await;
+    assert_eq!(
+        repo.get_password_credential("shared").await.unwrap(),
+        before
+    );
 }
 
 #[tokio::test]

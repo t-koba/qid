@@ -5,11 +5,17 @@ use super::*;
 #[async_trait]
 impl UserRepository for FileRepository {
     async fn create_user(&self, user: &User) -> QidResult<()> {
-        let mut store = self.store.write().await;
-        store.validate_new_user(user)?;
-        store.put_user(user.clone());
-        drop(store);
-        self.save().await
+        let user = user.clone();
+        self.commit_change(move |store| {
+            store.validate_new_user(&user)?;
+            let id = user.id.clone();
+            store.put_user(user);
+            Ok((
+                (),
+                Some(move |store: &mut Store, ()| store.remove_user(&id)),
+            ))
+        })
+        .await
     }
 
     async fn get_user_by_id(&self, id: &str) -> QidResult<Option<User>> {
@@ -108,15 +114,8 @@ impl UserRepository for FileRepository {
         id: &str,
         patch: crate::UserPatch,
     ) -> QidResult<(User, User)> {
-        let repo = self.clone();
-        let realm = realm.to_owned();
-        let id = id.to_owned();
-        tokio::spawn(async move {
-            let guard = match repo.flush_mode {
-                FileFlushMode::Immediate => Some(repo.save_lock.lock().await),
-                FileFlushMode::Interval(_) => None,
-            };
-            let mut store = repo.store.write().await;
+        let (realm, id) = (realm.to_owned(), id.to_owned());
+        self.commit_change(move |store| {
             let (before, user) = patch.apply(
                 store
                     .users
@@ -126,65 +125,60 @@ impl UserRepository for FileRepository {
             )?;
             store.check_user_email(&user)?;
             store.put_user(user.clone());
-            if let Err(e) = repo.persist_account_store(guard.as_ref(), &store).await {
-                store.put_user(before);
-                return Err(e);
-            }
-            Ok((before, user))
+            Ok((
+                (before, user),
+                Some(|store: &mut Store, (before, _)| store.put_user(before)),
+            ))
         })
         .await
-        .map_err(|e| QidError::Internal {
-            message: format!("profile persistence task failed: {e}"),
-        })?
     }
 
     async fn store_password_credential(&self, cred: &PasswordCredential) -> QidResult<()> {
-        let mut store = self.store.write().await;
-        store
-            .credentials_password
-            .insert(cred.user_id.clone(), cred.clone());
-        drop(store);
-        self.save().await
+        let cred = cred.clone();
+        self.put_record(
+            |s| &mut s.credentials_password,
+            move |store| {
+                if !store.users.contains_key(&cred.user_id) {
+                    return Err(QidError::Storage {
+                        message: "password owner not found".into(),
+                    });
+                }
+                Ok(Some((cred.user_id.clone(), cred)))
+            },
+        )
+        .await
     }
 
     async fn finish_password_login(
         &self,
         attempt: crate::PasswordAttempt,
     ) -> QidResult<Option<User>> {
-        let repo = self.clone();
-        // A cancelled login cannot abandon a counter write or rehash before rollback.
-        tokio::spawn(async move {
-            let guard = match repo.flush_mode {
-                FileFlushMode::Immediate => Some(repo.save_lock.lock().await),
-                FileFlushMode::Interval(_) => None,
-            };
-            let mut store = repo.store.write().await;
+        self.commit_change(move |store| {
             let id = &attempt.selected.id;
             let user = store.users.get(id);
             let credential = store.credentials_password.get(id);
             let update = attempt.decide(user, credential)?;
             let user = update.user;
-            if update.counters_changed || update.replacement.is_some() {
-                let old_user = store.users.insert(user.id.clone(), user.clone());
-                let old_credential = update
-                    .replacement
-                    .and_then(|c| store.credentials_password.insert(user.id.clone(), c));
-                if let Err(error) = repo.persist_account_store(guard.as_ref(), &store).await {
+            if !update.counters_changed && update.replacement.is_none() {
+                return Ok((update.authenticated.then_some(user), None));
+            }
+            let old_user = store.users.insert(user.id.clone(), user.clone());
+            let old_credential = update
+                .replacement
+                .and_then(|c| store.credentials_password.insert(user.id.clone(), c));
+            Ok((
+                update.authenticated.then_some(user),
+                Some(move |store: &mut Store, _| {
                     if let Some(old) = old_user {
-                        store.users.insert(user.id.clone(), old);
+                        store.users.insert(old.id.clone(), old);
                     }
                     if let Some(old) = old_credential {
-                        store.credentials_password.insert(user.id, old);
+                        store.credentials_password.insert(old.user_id.clone(), old);
                     }
-                    return Err(error);
-                }
-            }
-            Ok(update.authenticated.then_some(user))
+                }),
+            ))
         })
         .await
-        .map_err(|e| QidError::Internal {
-            message: format!("password login persistence task failed: {e}"),
-        })?
     }
 
     async fn get_password_credential(

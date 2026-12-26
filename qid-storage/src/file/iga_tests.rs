@@ -54,16 +54,22 @@ async fn grant_batch_rejects_invalid_sets_without_effects() {
 }
 
 #[tokio::test]
-async fn grant_batch_waits_for_save_lock_before_mutating() {
+async fn failed_approval_cannot_authorize_grants() {
     let (_file, repo) = TestFile::new().await;
-    let (request, candidates) = fixture();
+    let (mut request, candidates) = fixture();
+    request.status = "approval_required".into();
     repo.store_iga_access_request(&request).await.unwrap();
-    let guard = repo.save_lock.lock().await;
-    let mut batch = Box::pin(repo.ensure_iga_access_grants(&candidates));
-    assert_pending(batch.as_mut()).await;
-    assert!(repo.store.read().await.iga_access_grants.is_empty());
-    drop(guard);
-    assert_eq!(complete(batch).await.unwrap(), candidates);
+    let (reached, resume) = fail_next_flush(&repo);
+    let mut approval = Box::pin(repo.update_iga_access_request_status(
+        &request.tenant_id,
+        &request.id,
+        "approved",
+    ));
+    assert_pending(approval.as_mut()).await;
+    complete(reached).await.unwrap();
+    resume.send(()).unwrap();
+    assert!(complete(approval).await.is_err());
+    assert!(repo.ensure_iga_access_grants(&candidates).await.is_err());
 }
 
 #[tokio::test]

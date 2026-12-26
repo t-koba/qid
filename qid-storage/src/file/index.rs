@@ -7,6 +7,16 @@ pub(in crate::file) fn index_loaded_store(store: &mut Store) -> QidResult<()> {
     store.dcr_rebuild_index();
     store.index_selectors()?;
     validate_authenticators(store)?;
+    let mut relationships = std::collections::HashSet::new();
+    if store
+        .relationship_tuples
+        .iter()
+        .any(|t| !relationships.insert(rebac::tuple_key(t)))
+    {
+        return Err(QidError::Config {
+            message: "duplicate relationship tuple".into(),
+        });
+    }
     for (uri, req) in &store.par_requests {
         if uri != &req.request_uri || crate::domain::validate_par(req).is_err() {
             return Err(QidError::Config {

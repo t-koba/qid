@@ -2,40 +2,55 @@ use async_trait::async_trait;
 
 use super::*;
 
-fn same_relationship_tuple_identity(a: &RelationshipTuple, b: &RelationshipTuple) -> bool {
-    a.namespace == b.namespace
-        && a.object_id == b.object_id
-        && a.relation == b.relation
-        && a.subject_namespace == b.subject_namespace
-        && a.subject_id == b.subject_id
-        && a.subject_relation == b.subject_relation
+pub(super) fn tuple_key(t: &RelationshipTuple) -> [&str; 6] {
+    [
+        &t.namespace,
+        &t.object_id,
+        &t.relation,
+        &t.subject_namespace,
+        &t.subject_id,
+        &t.subject_relation,
+    ]
 }
 
 #[async_trait]
 impl RebacRepository for FileRepository {
     async fn create_relationship_tuple(&self, tuple: &RelationshipTuple) -> QidResult<()> {
-        let mut store = self.store.write().await;
-        if store
-            .relationship_tuples
-            .iter()
-            .any(|stored| same_relationship_tuple_identity(stored, tuple))
-        {
-            return Err(qid_core::error::QidError::Conflict {
-                message: crate::domain::conflict::relationship_tuple(),
-            });
-        }
-        store.relationship_tuples.push(tuple.clone());
-        drop(store);
-        self.save().await
+        self.commit_change(|store| {
+            let tuples = &mut store.relationship_tuples;
+            reject_duplicate_id(
+                tuples
+                    .iter()
+                    .any(|stored| tuple_key(stored) == tuple_key(tuple)),
+                crate::domain::conflict::relationship_tuple,
+            )?;
+            tuples.push(tuple.clone());
+            Ok((
+                (),
+                Some(|store: &mut Store, ()| {
+                    store.relationship_tuples.pop();
+                }),
+            ))
+        })
+        .await
     }
 
     async fn delete_relationship_tuple(&self, tuple: &RelationshipTuple) -> QidResult<()> {
-        let mut store = self.store.write().await;
-        store
-            .relationship_tuples
-            .retain(|stored| !same_relationship_tuple_identity(stored, tuple));
-        drop(store);
-        self.save().await
+        self.commit_change(|store| {
+            let tuples = &mut store.relationship_tuples;
+            let Some(index) = tuples
+                .iter()
+                .position(|stored| tuple_key(stored) == tuple_key(tuple))
+            else {
+                return Ok(((), None));
+            };
+            let removed = tuples.remove(index);
+            Ok((
+                (),
+                Some(move |store: &mut Store, ()| store.relationship_tuples.insert(index, removed)),
+            ))
+        })
+        .await
     }
 
     async fn list_relationship_tuples_bounded(

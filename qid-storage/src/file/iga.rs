@@ -6,13 +6,16 @@ use super::*;
 impl IgaRepository for FileRepository {
     async fn store_iga_entitlement(&self, entitlement: &IgaEntitlementRecord) -> QidResult<()> {
         entitlement.validate()?;
-        let mut store = self.store.write().await;
-        store.iga_entitlements.insert(
-            scoped_record_key(&entitlement.tenant_id, &entitlement.id),
-            entitlement.clone(),
-        );
-        drop(store);
-        self.save().await
+        self.put_record(
+            |s| &mut s.iga_entitlements,
+            |_| {
+                Ok(Some((
+                    scoped_record_key(&entitlement.tenant_id, &entitlement.id),
+                    entitlement.clone(),
+                )))
+            },
+        )
+        .await
     }
 
     async fn list_iga_entitlements(&self, tenant_id: &str) -> QidResult<Vec<IgaEntitlementRecord>> {
@@ -28,23 +31,26 @@ impl IgaRepository for FileRepository {
     }
 
     async fn delete_iga_entitlement(&self, tenant_id: &str, id: &str) -> QidResult<()> {
-        let mut store = self.store.write().await;
-        store
-            .iga_entitlements
-            .remove(&scoped_record_key(tenant_id, id));
-        drop(store);
-        self.save().await
+        self.remove_where(
+            &scoped_record_key(tenant_id, id),
+            |s| &mut s.iga_entitlements,
+            |_| true,
+        )
+        .await
     }
 
     async fn store_iga_access_package(&self, package: &IgaAccessPackageRecord) -> QidResult<()> {
         package.validate()?;
-        let mut store = self.store.write().await;
-        store.iga_access_packages.insert(
-            scoped_record_key(&package.tenant_id, &package.id),
-            package.clone(),
-        );
-        drop(store);
-        self.save().await
+        self.put_record(
+            |s| &mut s.iga_access_packages,
+            |_| {
+                Ok(Some((
+                    scoped_record_key(&package.tenant_id, &package.id),
+                    package.clone(),
+                )))
+            },
+        )
+        .await
     }
 
     async fn list_iga_access_packages(
@@ -63,12 +69,12 @@ impl IgaRepository for FileRepository {
     }
 
     async fn delete_iga_access_package(&self, tenant_id: &str, id: &str) -> QidResult<()> {
-        let mut store = self.store.write().await;
-        store
-            .iga_access_packages
-            .remove(&scoped_record_key(tenant_id, id));
-        drop(store);
-        self.save().await
+        self.remove_where(
+            &scoped_record_key(tenant_id, id),
+            |s| &mut s.iga_access_packages,
+            |_| true,
+        )
+        .await
     }
 
     async fn store_iga_access_request(&self, request: &IgaAccessRequestRecord) -> QidResult<()> {
@@ -102,14 +108,15 @@ impl IgaRepository for FileRepository {
         status: &str,
     ) -> QidResult<()> {
         crate::domain::validate_iga_access_request_status(status)?;
-        let mut store = self.store.write().await;
-        if let Some(request) = store.iga_access_requests.get_mut(id)
-            && request.tenant_id == tenant_id
-        {
-            request.status = status.to_string();
-        }
-        drop(store);
-        self.save().await
+        self.set_iga_field(
+            tenant_id,
+            id,
+            |s| &mut s.iga_access_requests,
+            |row| (&row.tenant_id, &mut row.status),
+            status.to_owned(),
+        )
+        .await
+        .map(|_| ())
     }
 
     async fn list_iga_access_requests(
@@ -177,21 +184,46 @@ impl IgaRepository for FileRepository {
         &self,
         candidates: &[IgaAccessGrantRecord],
     ) -> QidResult<Vec<IgaAccessGrantRecord>> {
-        crate::iga_grants::validate_candidates(candidates)?;
-        if self.flush_mode == FileFlushMode::Immediate {
-            // Like realm deletion, finish persistence/rollback if the caller
-            // cancels during a filesystem await.
-            let repo = self.clone();
-            let candidates = candidates.to_vec();
-            return tokio::spawn(
-                async move { repo.ensure_iga_access_grants_inner(&candidates).await },
-            )
-            .await
-            .map_err(|error| QidError::Internal {
-                message: format!("grant materialization task failed: {error}"),
-            })?;
-        }
-        self.ensure_iga_access_grants_inner(candidates).await
+        let first = crate::iga_grants::validate_candidates(candidates)?;
+        self.commit_change(|store| {
+            let request = store
+                .iga_access_requests
+                .get(&first.request_id)
+                .filter(|request| request.tenant_id == first.tenant_id)
+                .ok_or_else(crate::iga_grants::access_request_not_found)?;
+            let same_request = |grant: &IgaAccessGrantRecord| {
+                grant.tenant_id == first.tenant_id && grant.request_id == first.request_id
+            };
+            let incumbents = store
+                .iga_access_grants
+                .values()
+                .filter(|grant| same_request(grant));
+            let foreign_id = candidates.iter().any(|candidate| {
+                store
+                    .iga_access_grants
+                    .get(&candidate.id)
+                    .is_some_and(|grant| !same_request(grant))
+            });
+            let missing =
+                crate::iga_grants::missing_grants(candidates, request, incumbents, foreign_id)?;
+            if missing.is_empty() {
+                return Ok((missing, None));
+            }
+            for grant in &missing {
+                store
+                    .iga_access_grants
+                    .insert(grant.id.clone(), grant.clone());
+            }
+            Ok((
+                missing,
+                Some(|store: &mut Store, grants: Vec<IgaAccessGrantRecord>| {
+                    for grant in grants {
+                        store.iga_access_grants.remove(&grant.id);
+                    }
+                }),
+            ))
+        })
+        .await
     }
 
     async fn list_iga_access_grants(
@@ -217,14 +249,15 @@ impl IgaRepository for FileRepository {
     }
 
     async fn revoke_iga_access_grant(&self, tenant_id: &str, id: &str) -> QidResult<()> {
-        let mut store = self.store.write().await;
-        if let Some(grant) = store.iga_access_grants.get_mut(id)
-            && grant.tenant_id == tenant_id
-        {
-            grant.revoked = true;
-        }
-        drop(store);
-        self.save().await
+        self.set_iga_field(
+            tenant_id,
+            id,
+            |s| &mut s.iga_access_grants,
+            |row| (&row.tenant_id, &mut row.revoked),
+            true,
+        )
+        .await
+        .map(|_| ())
     }
 
     async fn store_iga_jit_privilege_grant(
@@ -264,14 +297,15 @@ impl IgaRepository for FileRepository {
     }
 
     async fn revoke_iga_jit_privilege_grant(&self, tenant_id: &str, id: &str) -> QidResult<()> {
-        let mut store = self.store.write().await;
-        if let Some(grant) = store.iga_jit_privilege_grants.get_mut(id)
-            && grant.tenant_id == tenant_id
-        {
-            grant.revoked = true;
-        }
-        drop(store);
-        self.save().await
+        self.set_iga_field(
+            tenant_id,
+            id,
+            |s| &mut s.iga_jit_privilege_grants,
+            |row| (&row.tenant_id, &mut row.revoked),
+            true,
+        )
+        .await
+        .map(|_| ())
     }
 
     async fn store_iga_access_review_campaign(
@@ -321,23 +355,14 @@ impl IgaRepository for FileRepository {
     }
 
     async fn close_iga_access_review_campaign(&self, tenant_id: &str, id: &str) -> QidResult<bool> {
-        let mut store = self.store.write().await;
-        let closed = if let Some(campaign) = store
-            .iga_access_review_campaigns
-            .get_mut(id)
-            .filter(|c| c.tenant_id == tenant_id)
-        {
-            campaign.status = "closed".to_string();
-            true
-        } else {
-            false
-        };
-        drop(store);
-        if !closed {
-            return Ok(false);
-        }
-        self.save().await?;
-        Ok(true)
+        self.set_iga_field(
+            tenant_id,
+            id,
+            |s| &mut s.iga_access_review_campaigns,
+            |row| (&row.tenant_id, &mut row.status),
+            "closed".into(),
+        )
+        .await
     }
 
     async fn store_iga_access_review_decision(
@@ -449,72 +474,45 @@ impl IgaRepository for FileRepository {
     }
 
     async fn resolve_iga_finding(&self, tenant_id: &str, id: &str) -> QidResult<()> {
-        let mut store = self.store.write().await;
-        if let Some(finding) = store.iga_findings.get_mut(id) {
-            finding.resolved |= finding.tenant_id == tenant_id;
-        }
-        drop(store);
-        self.save().await
+        self.set_iga_field(
+            tenant_id,
+            id,
+            |s| &mut s.iga_findings,
+            |row| (&row.tenant_id, &mut row.resolved),
+            true,
+        )
+        .await
+        .map(|_| ())
     }
 }
 
 impl FileRepository {
-    async fn ensure_iga_access_grants_inner(
+    // Only the changed field needs to survive until the commit completes.
+    async fn set_iga_field<R: 'static, V: Send + 'static>(
         &self,
-        candidates: &[IgaAccessGrantRecord],
-    ) -> QidResult<Vec<IgaAccessGrantRecord>> {
-        let first = &candidates[0];
-        let save_guard = if self.flush_mode == FileFlushMode::Immediate {
-            Some(self.save_lock.lock().await)
-        } else {
-            None
-        };
-        let mut store = self.store.write().await;
-        let request = store
-            .iga_access_requests
-            .get(&first.request_id)
-            .filter(|request| request.tenant_id == first.tenant_id)
-            .ok_or_else(crate::iga_grants::access_request_not_found)?;
-        let same_request = |grant: &IgaAccessGrantRecord| {
-            grant.tenant_id == first.tenant_id && grant.request_id == first.request_id
-        };
-        let incumbents = store
-            .iga_access_grants
-            .values()
-            .filter(|grant| same_request(grant));
-        let foreign_id = candidates.iter().any(|candidate| {
-            store
-                .iga_access_grants
-                .get(&candidate.id)
-                .is_some_and(|grant| !same_request(grant))
-        });
-        let missing =
-            crate::iga_grants::missing_grants(candidates, request, incumbents, foreign_id)?;
-        if missing.is_empty() {
-            return Ok(missing);
-        }
-        // Stage grants under both locks so persistence and rollback remain atomic.
-        let rollback = save_guard.map(|guard| (guard, store.clone()));
-        for grant in &missing {
-            store
-                .iga_access_grants
-                .insert(grant.id.clone(), grant.clone());
-        }
-        if let Some((guard, previous)) = rollback {
-            let result = async {
-                #[cfg(test)]
-                self.before_flush().await?;
-                let content = encode_store_document(&store)?;
-                self.write_store_content_locked(&guard, &content).await
+        tenant: &str,
+        id: &str,
+        rows: fn(&mut Store) -> &mut HashMap<String, R>,
+        field: fn(&mut R) -> (&str, &mut V),
+        value: V,
+    ) -> QidResult<bool> {
+        self.commit_change(|store| {
+            let Some((owner, slot)) = rows(store).get_mut(id).map(field) else {
+                return Ok((false, None));
+            };
+            if owner != tenant {
+                return Ok((false, None));
             }
-            .await;
-            if let Err(error) = result {
-                *store = previous;
-                return Err(error);
-            }
-        } else {
-            self.dirty.store(true, Ordering::Release);
-        }
-        Ok(missing)
+            let id = id.to_owned();
+            let old = std::mem::replace(slot, value);
+            Ok((
+                true,
+                Some(move |store: &mut Store, _| {
+                    let row = rows(store).get_mut(&id).expect("locked IGA row");
+                    *field(row).1 = old;
+                }),
+            ))
+        })
+        .await
     }
 }

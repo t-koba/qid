@@ -86,6 +86,23 @@ impl Store {
                 message: "invalid password credential binding".into(),
             });
         }
+        let mut subjects = std::collections::HashSet::new();
+        for (key, wi) in &self.workload_identities {
+            if key != &wi.id || !subjects.insert((&wi.realm_id, &wi.spiffe_id)) {
+                return Err(QidError::Config {
+                    message: "invalid workload binding or duplicate realm SPIFFE ID".into(),
+                });
+            }
+        }
+        // Certificate history survives removal or reassignment of its identity.
+        let mut thumbprints = std::collections::HashSet::new();
+        for (key, cert) in &self.workload_certificates {
+            if key != &cert.id || !thumbprints.insert((&cert.realm_id, &cert.x5t_s256)) {
+                return Err(QidError::Config {
+                    message: "invalid certificate binding or duplicate realm thumbprint".into(),
+                });
+            }
+        }
         self.service_account_index = IdentityIndex::default();
         for (key, sa) in &self.service_accounts {
             if key != &sa.id

@@ -399,7 +399,7 @@ impl FileRepository {
     async fn put_record<T: Send + 'static>(
         &self,
         select: fn(&mut Store) -> &mut HashMap<String, T>,
-        prepare: impl FnOnce(&Store) -> QidResult<Option<(String, T)>> + Send + 'static,
+        prepare: impl FnOnce(&Store) -> QidResult<Option<(String, T)>> + Send,
     ) -> QidResult<()> {
         self.commit_change(move |store| {
             let Some((key, row)) = prepare(store)? else {

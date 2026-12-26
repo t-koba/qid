@@ -5,18 +5,23 @@ use super::*;
 #[async_trait]
 impl ServiceAccountRepository for FileRepository {
     async fn create_service_account(&self, sa: &ServiceAccount) -> QidResult<()> {
-        let mut store = self.store.write().await;
-        reject_duplicate_id(
-            store.service_accounts.contains_key(&sa.id)
-                || store
-                    .service_account_index
-                    .owner(&sa.realm_id, &sa.client_id)
-                    .is_some(),
-            crate::domain::conflict::service_account,
-        )?;
-        store.put_service_account(sa.clone());
-        drop(store);
-        self.save().await
+        self.commit_change(|store| {
+            reject_duplicate_id(
+                store.service_accounts.contains_key(&sa.id)
+                    || store
+                        .service_account_index
+                        .owner(&sa.realm_id, &sa.client_id)
+                        .is_some(),
+                crate::domain::conflict::service_account,
+            )?;
+            store.put_service_account(sa.clone());
+            let id = sa.id.clone();
+            Ok((
+                (),
+                Some(move |store: &mut Store, ()| store.remove_service_account(&id)),
+            ))
+        })
+        .await
     }
 
     async fn get_service_account_by_client_id(
@@ -74,15 +79,22 @@ impl ServiceAccountRepository for FileRepository {
     }
 
     async fn delete_service_account(&self, realm: Option<&str>, id: &str) -> QidResult<()> {
-        let mut store = self.store.write().await;
-        let accounts = &store.service_accounts;
-        if realm.is_some_and(|r| accounts.get(id).is_none_or(|a| a.realm_id != r)) {
-            return crate::ownership::ensure_row_present(0, || {
-                crate::domain::resource::service_account(id)
-            });
-        }
-        store.remove_service_account(id);
-        drop(store);
-        self.save().await
+        self.commit_change(|store| {
+            let old = store.service_accounts.get(id);
+            if realm.is_some_and(|r| old.is_none_or(|a| a.realm_id != r)) {
+                return Err(QidError::NotFound {
+                    resource: crate::domain::resource::service_account(id),
+                });
+            }
+            let Some(old) = old.cloned() else {
+                return Ok(((), None));
+            };
+            store.remove_service_account(id);
+            Ok((
+                (),
+                Some(move |store: &mut Store, ()| store.put_service_account(old)),
+            ))
+        })
+        .await
     }
 }

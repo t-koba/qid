@@ -1,7 +1,7 @@
 use super::*;
 
 #[tokio::test]
-async fn workload_lookup_fails_closed_on_legacy_duplicate_spiffe_bindings() {
+async fn duplicate_spiffe_bindings_prevent_open_until_repaired() {
     let (file, repo) = TestFile::new().await;
     let spiffe_id = "spiffe://corp.example/workload/worker";
     let mut store = Store::default();
@@ -22,21 +22,12 @@ async fn workload_lookup_fails_closed_on_legacy_duplicate_spiffe_bindings() {
     repo.save().await.unwrap();
     drop(repo);
 
-    let repo = file.reopen().await;
     let before = tokio::fs::read(&file.0).await.unwrap();
-    let err = repo
-        .get_workload_identity_by_spiffe(&RealmId::from("realm"), spiffe_id)
-        .await
-        .expect_err("an ambiguous legacy SPIFFE binding must fail closed");
-    assert!(matches!(err, QidError::Internal { .. }));
-    assert!(err.message().contains("repair file store, then retry"));
+    assert!(matches!(
+        FileRepository::new(file.0.to_str().unwrap()).await,
+        Err(QidError::Config { .. })
+    ));
     assert_eq!(tokio::fs::read(&file.0).await.unwrap(), before);
-    let identities = repo
-        .list_workload_identities(&RealmId::from("realm"))
-        .await
-        .unwrap();
-    assert_eq!(identities.len(), 2, "ambiguous records must be preserved");
-    drop(repo);
 
     let mut repaired: Value = serde_json::from_slice(&before).unwrap();
     repaired["store"]["workload_identities"]

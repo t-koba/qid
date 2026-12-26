@@ -286,8 +286,20 @@ async fn fedcm_identity_ownership_holds_in_both_backends() {
 async fn service_account_identity_ownership_holds_in_both_backends() {
     let sql = support::sql_repo().await;
     contracts::assert_service_account_identity_ownership(&sql).await;
-    let file = support::file_repo("ownership-contract-service-account").await;
-    contracts::assert_service_account_identity_ownership(&file).await;
+    use qid_storage::ServiceAccountRepository;
+    let (file, path) = support::file_repo_with_path("ownership-contract-service-account").await;
+    let account = contracts::assert_service_account_identity_ownership(&file).await;
+    support::assert_staging_failure(
+        &path,
+        file.delete_service_account(Some(&account.realm_id), &account.id),
+    )
+    .await;
+    let restored = file
+        .get_service_account_by_client_id(&account.realm_id, &account.client_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(restored.id, account.id);
 }
 
 #[tokio::test]

@@ -3,7 +3,7 @@ use super::*;
 /// A service-account ID and a realm/client pair each name one account.
 /// Duplicate creates, including concurrent ones, cannot replace the incumbent;
 /// the same client ID in a different realm names an independent account.
-pub async fn assert_service_account_identity_ownership<R>(repo: &R)
+pub async fn assert_service_account_identity_ownership<R>(repo: &R) -> ServiceAccount
 where
     R: ServiceAccountRepository,
 {
@@ -93,24 +93,8 @@ where
         .expect("get service account failed")
         .expect("the incumbent service account must still exist");
     assert_eq!(
-        stored.id, account.id,
-        "the refusal changed the incumbent ID"
-    );
-    assert_eq!(
-        stored.realm_id, account.realm_id,
-        "the refusal changed the incumbent owner"
-    );
-    assert_eq!(
-        stored.client_id, account.client_id,
-        "the refusal changed the incumbent client"
-    );
-    assert_eq!(
-        stored.description, account.description,
-        "the refusal changed the incumbent description"
-    );
-    assert_eq!(
-        stored.created_at, account.created_at,
-        "the refusal changed the incumbent creation time"
+        serde_json::to_value(&stored).unwrap(),
+        serde_json::to_value(&account).unwrap()
     );
     assert!(
         repo.get_service_account_by_client_id(&duplicate.realm_id, &duplicate.client_id)
@@ -118,6 +102,7 @@ where
             .expect("get duplicate service account failed")
             .is_none()
     );
+    account
 }
 
 /// Scoped service-account deletes refuse missing/foreign rows atomically,

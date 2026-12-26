@@ -184,6 +184,7 @@ async fn bearer_consumers_require_their_exact_configured_audience_without_mutati
     let status_headers = headers(&state, &["api://unrelated", STATUS_AUDIENCE], &[]).await;
     // The target audience must not disable the independent issuer check.
     let mut wrong_issuer = original.clone();
+    wrong_issuer.status_list_index = None;
     wrong_issuer.credential_id = ulid::Ulid::new().to_string();
     wrong_issuer.issuer = "https://other-issuer.example.com".into();
     state

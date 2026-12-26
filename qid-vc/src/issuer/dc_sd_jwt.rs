@@ -112,12 +112,7 @@ pub async fn issue_dc_sd_jwt_from_bearer<R: Repository>(
         revoked_at: None,
         status_list_index: None,
     };
-    state.repo.store_vc_credential_status(&record).await?;
-    let assigned = state
-        .repo
-        .get_vc_credential_status(&status_id)
-        .await?
-        .ok_or_else(|| internal_error("vc credential status record missing after store"))?;
+    let idx = state.repo.store_vc_credential_status(&record).await?;
     let holder_public_jwk = public_holder_jwk_value(&holder_jwk);
     let mut extra = std::collections::HashMap::new();
     extra.insert("vct".to_string(), Value::String(vct));
@@ -125,17 +120,15 @@ pub async fn issue_dc_sd_jwt_from_bearer<R: Repository>(
         "cnf".to_string(),
         serde_json::json!({ "jwk": holder_public_jwk }),
     );
-    if let Some(idx) = assigned.status_list_index {
-        extra.insert(
-            "status".to_string(),
-            serde_json::json!({
-                "status_list": {
-                    "idx": idx,
-                    "uri": crate::status::token_status_list_uri(&state.plan.public_base_url, &realm.id),
-                }
-            }),
-        );
-    }
+    extra.insert(
+        "status".to_string(),
+        serde_json::json!({
+            "status_list": {
+                "idx": idx,
+                "uri": crate::status::token_status_list_uri(&state.plan.public_base_url, &realm.id),
+            }
+        }),
+    );
     extra.insert(
         "qid_status".to_string(),
         serde_json::json!({

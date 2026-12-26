@@ -123,16 +123,7 @@ pub async fn issue_credential_from_bearer<R: Repository>(
     }
     credential.holder_binding = Some(holder_binding);
     let status = credential_status_record(&user.realm_id, &credential);
-    state.repo.store_vc_credential_status(&status).await?;
-    // The store assigned the per-issuer Token Status List index atomically;
-    // read it back so the signed payload carries the final status object.
-    // Store-then-read keeps today's error semantics: a store failure still
-    // fails issuance before anything is signed.
-    let assigned = state
-        .repo
-        .get_vc_credential_status(&credential.status.credential_id)
-        .await?
-        .ok_or_else(|| internal_error("credential status missing after store"))?;
+    let idx = state.repo.store_vc_credential_status(&status).await?;
     if default_status_list_uri {
         // Only credentials whose status this issuer serves (the default
         // per-credential status URI) carry a draft list pointer. A
@@ -140,12 +131,10 @@ pub async fn issue_credential_from_bearer<R: Repository>(
         // external location this issuer does not own, so emitting our list
         // URI there would be a false pointer: omit `status_list` and keep
         // the caller's URI untouched.
-        if let Some(idx) = assigned.status_list_index {
-            credential.status.status_list = Some(TokenStatusListRef {
-                idx,
-                uri: token_status_list_uri(&state.plan.public_base_url, &realm.id),
-            });
-        }
+        credential.status.status_list = Some(TokenStatusListRef {
+            idx,
+            uri: token_status_list_uri(&state.plan.public_base_url, &realm.id),
+        });
     }
 
     let credential_json = serde_json::to_value(&credential)

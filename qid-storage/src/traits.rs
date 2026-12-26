@@ -19,15 +19,11 @@ pub use oauth::*;
 
 #[async_trait]
 pub trait VcRepository: Send + Sync + 'static {
-    /// Persist a credential status, assigning its per-issuer status list index.
-    ///
-    /// When `status.status_list_index` is `None`, the backend assigns the next
-    /// index for `status.issuer` (0 for a new issuer, otherwise one past the
-    /// highest index that issuer holds) atomically with the insert, and that
-    /// assigned value is what gets persisted; callers read it back via `get`.
-    /// An explicit index is stored as given. Records are insert-only: storing
-    /// an existing `credential_id` fails without allocating an index.
-    async fn store_vc_credential_status(&self, status: &VcCredentialStatusRecord) -> QidResult<()>;
+    /// Insert a new status with no preassigned index. Return the committed
+    /// per-issuer index (zero initially, then one past the highest stored).
+    /// Duplicate credential IDs fail without consuming a slot.
+    async fn store_vc_credential_status(&self, status: &VcCredentialStatusRecord)
+    -> QidResult<u64>;
     async fn get_vc_credential_status(
         &self,
         credential_id: &str,

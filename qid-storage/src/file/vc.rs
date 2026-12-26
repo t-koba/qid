@@ -20,33 +20,34 @@ fn sort_by_status_list_index(records: &mut [VcCredentialStatusRecord]) {
 
 #[async_trait]
 impl VcRepository for FileRepository {
-    async fn store_vc_credential_status(&self, status: &VcCredentialStatusRecord) -> QidResult<()> {
-        self.put_record(
-            |s| &mut s.vc_credential_statuses,
-            |store| {
-                if store
-                    .vc_credential_statuses
-                    .contains_key(&status.credential_id)
-                {
-                    return Err(QidError::Storage {
-                        message: format!("duplicate vc credential status {}", status.credential_id),
-                    });
-                }
-                let mut assigned = status.clone();
-                if assigned.status_list_index.is_none() {
-                    let next = store
-                        .vc_credential_statuses
-                        .values()
-                        .filter(|record| record.issuer == assigned.issuer)
-                        .filter_map(|record| record.status_list_index)
-                        .max()
-                        .map(|index| index + 1)
-                        .unwrap_or(0);
-                    assigned.status_list_index = Some(next);
-                }
-                Ok(Some((assigned.credential_id.clone(), assigned)))
-            },
-        )
+    async fn store_vc_credential_status(
+        &self,
+        status: &VcCredentialStatusRecord,
+    ) -> QidResult<u64> {
+        self.commit_change(|store| {
+            let rows = &mut store.vc_credential_statuses;
+            let max = rows
+                .values()
+                .filter(|r| r.issuer == status.issuer)
+                .filter_map(|r| r.status_list_index)
+                .max();
+            let index = crate::domain::next_vc_index(status.status_list_index, max)?;
+            let key = status.credential_id.clone();
+            if rows.contains_key(&key) {
+                return Err(QidError::Storage {
+                    message: format!("duplicate vc credential status {key}"),
+                });
+            }
+            let mut row = status.clone();
+            row.status_list_index = Some(index);
+            rows.insert(key.clone(), row);
+            Ok((
+                index,
+                Some(move |store: &mut Store, _| {
+                    store.vc_credential_statuses.remove(&key);
+                }),
+            ))
+        })
         .await
     }
 

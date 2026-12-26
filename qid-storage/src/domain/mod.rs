@@ -12,6 +12,23 @@ use qid_core::{
     },
 };
 
+// Status bits are issuer-local and must never be shared by two credentials.
+// All stores allocate within the signed BIGINT range.
+pub(crate) fn next_vc_index(requested: Option<u64>, highest: Option<u64>) -> QidResult<u64> {
+    if requested.is_some() {
+        return Err(QidError::BadRequest {
+            message: "VC status list indices are assigned by the repository".into(),
+        });
+    }
+    match highest {
+        None => Ok(0),
+        Some(n) if n < i64::MAX as u64 => Ok(n + 1),
+        Some(_) => Err(QidError::Storage {
+            message: "VC status list index exhausted".into(),
+        }),
+    }
+}
+
 impl crate::UserPatch {
     pub(crate) fn apply(self, current: Option<User>) -> QidResult<(User, User)> {
         let before = current.ok_or_else(|| QidError::NotFound {
@@ -977,4 +994,9 @@ pub(crate) fn validate_pending_person_token_interaction(
         });
     }
     Ok(())
+}
+
+#[test]
+fn exhausted_vc_status_list_never_wraps_to_an_existing_bit() {
+    assert!(next_vc_index(None, Some(i64::MAX as u64)).is_err());
 }

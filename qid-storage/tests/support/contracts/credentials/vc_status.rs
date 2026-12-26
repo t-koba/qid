@@ -38,6 +38,7 @@ where
         revoked: true,
         revocation_reason: Some("foreign payload".to_string()),
         revoked_at: Some(3_500),
+        status_list_index: None,
         ..incumbent.clone()
     };
     assert!(
@@ -58,11 +59,16 @@ where
         status_list_index: None,
         ..incumbent.clone()
     };
-    repo.store_vc_credential_status(&distinct)
+    let mut preassigned = distinct.clone();
+    preassigned.status_list_index = incumbent.status_list_index;
+    assert!(repo.store_vc_credential_status(&preassigned).await.is_err());
+    let assigned = repo
+        .store_vc_credential_status(&distinct)
         .await
         .expect("a distinct VC credential ID must be storable");
+    assert_eq!(assigned, 1);
     let distinct = VcCredentialStatusRecord {
-        status_list_index: Some(1),
+        status_list_index: Some(assigned),
         ..distinct
     };
     assert_eq!(

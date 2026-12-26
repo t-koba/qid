@@ -4,7 +4,10 @@ use super::*;
 
 #[async_trait]
 impl VcRepository for SqlRepository {
-    async fn store_vc_credential_status(&self, status: &VcCredentialStatusRecord) -> QidResult<()> {
+    async fn store_vc_credential_status(
+        &self,
+        status: &VcCredentialStatusRecord,
+    ) -> QidResult<u64> {
         // The index allocation and the insert share one write transaction; on
         // PostgreSQL a transaction-scoped advisory lock serializes issuers,
         // while SQLite already holds the database write lock via BEGIN IMMEDIATE.
@@ -16,21 +19,14 @@ impl VcRepository for SqlRepository {
                 .await
                 .map_err(storage_to_qid_error)?;
         }
-        let index = match status.status_list_index {
-            Some(index) => Some(i64::try_from(index).map_err(|_| QidError::Config {
-                message: "vc status_list_index exceeds the storage range".to_string(),
-            })?),
-            None => {
-                let max: Option<i64> = sqlx::query_scalar(
-                    "SELECT MAX(status_list_index) FROM vc_credential_statuses WHERE issuer = $1",
-                )
-                .bind(&status.issuer)
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(storage_to_qid_error)?;
-                Some(max.map(|value| value + 1).unwrap_or(0))
-            }
-        };
+        let max: Option<i64> = sqlx::query_scalar(
+            "SELECT MAX(status_list_index) FROM vc_credential_statuses WHERE issuer = $1",
+        )
+        .bind(&status.issuer)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(storage_to_qid_error)?;
+        let index = crate::domain::next_vc_index(status.status_list_index, max.map(|n| n as u64))?;
         if let Err(error) = sqlx::query(
             "INSERT INTO vc_credential_statuses (credential_id, realm_id, subject, issuer, status_list_uri, issued_at, expires_at, revoked, revocation_reason, revoked_at, status_list_index) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
         )
@@ -44,7 +40,7 @@ impl VcRepository for SqlRepository {
         .bind(status.revoked as i64)
         .bind(&status.revocation_reason)
         .bind(status.revoked_at.map(|value| value as i64))
-        .bind(index)
+        .bind(index as i64)
         .execute(&mut *tx)
         .await
         .map_err(storage_to_qid_error)
@@ -53,7 +49,7 @@ impl VcRepository for SqlRepository {
             return Err(error);
         }
         tx.commit().await.map_err(storage_to_qid_error)?;
-        Ok(())
+        Ok(index)
     }
 
     async fn get_vc_credential_status(

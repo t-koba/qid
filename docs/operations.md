@@ -597,13 +597,13 @@ never authoritative and must never be promoted as a backup.
 `qid-worker push-cleanup` is a one-shot, bounded cleanup operation. Configure an
 external scheduler to invoke it repeatedly with the current QID configuration;
 QID does not schedule the command. Each invocation deletes up to `--limit`
-expired records independently for push, access tokens, OIDC authorization continuations,
+expired records independently for push, authorization codes, access tokens, OIDC authorization continuations,
 device authorization grants, CIBA grants, CIAM attestations, AAuth agent
 enrollments, AAuth person-token interactions and grants, admin elevations, and
 DCR initial access token usage
 (default `100`, range `1..=1000`). With file storage, the worker can open the
 store only when the server or another process does not hold its exclusive lock.
-While qidd owns the file store, it removes expired push records, access tokens,
+While qidd owns the file store, it removes expired push records, authorization codes, access tokens,
 OIDC continuations, device authorization grants and CIBA grants every
 `ops.cleanup.file_protocol_state_interval_seconds`, up to
 `ops.cleanup.file_protocol_state_batch_limit` records of each type per pass.
@@ -616,12 +616,11 @@ The worker includes `access_tokens_deleted` in `deleted`. Cleanup leaves refresh
 families and reuse detection intact. Size each batch and interval to keep up
 with issuance, including refreshes.
 
-The same command clears server-only `verified_claims` request selectors from
-up to `--limit` expired authorization codes and independently up to `--limit`
-expired token families (`refresh_expires_at`). It preserves the grant rows and
-reports `selector_rows_cleared` separately from `deleted`. Spending a code or
-revoking a family clears its selectors immediately. Issuance does not yet
-populate these fields.
+Authorization codes, spent or not, are deleted at or after `expires_at`
+(`authorization_codes_deleted` in the worker total). Spending a code clears
+its selectors immediately but retains the row for reuse detection until expiry.
+The worker separately clears UserInfo selectors on up to `--limit` expired
+refresh families (`selector_rows_cleared`); revocation clears them immediately.
 
 Removing expired CIBA grants also deletes unconsumed Ping notification credentials.
 

@@ -200,16 +200,12 @@ impl Store {
             .map(|session| session.id.clone())
             .collect();
         self.authorization_codes.retain(|_, code| {
-            let keep = !users.contains(&code.user_id)
+            !users.contains(&code.user_id)
                 && !in_realm(&code.realm_id)
                 && !code
                     .session_id
                     .as_ref()
-                    .is_some_and(|sid| sessions.contains(sid));
-            if !keep {
-                self.selectors.clear_code(code);
-            }
-            keep
+                    .is_some_and(|sid| sessions.contains(sid))
         });
         let families: std::collections::HashSet<_> = self
             .token_families

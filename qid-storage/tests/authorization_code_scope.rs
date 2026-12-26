@@ -148,22 +148,27 @@ async fn assert_scope(repo: &impl Repository) {
     expected.userinfo_verified_claims = None;
     assert_row(repo, &expected).await;
     let mut expiring = auth_code("expired", "b", "client-b", "user-b", now);
+    expiring.expires_at -= 1;
     expiring.id_token_verified_claims = Some(serde_json::from_str("{}").unwrap());
     repo.create_authorization_code(&expiring).await.unwrap();
     assert_eq!(
-        repo.cleanup_expired_verified_claims_selectors(expiring.expires_at - 1, 1)
+        repo.cleanup_expired_authorization_codes(expiring.expires_at - 1, 1)
             .await
             .unwrap(),
         0
     );
     assert_eq!(
-        repo.cleanup_expired_verified_claims_selectors(expiring.expires_at, 1)
+        repo.cleanup_expired_authorization_codes(expiring.expires_at, 1)
             .await
             .unwrap(),
         1
     );
-    expiring.id_token_verified_claims = None;
-    assert_row(repo, &expiring).await;
+    assert!(
+        repo.get_authorization_code(&expiring.code_hash)
+            .await
+            .unwrap()
+            .is_none()
+    );
     // Sequential reuse is refused by the one shared decision.
     let reuse = repo.mark_authorization_code_used(&expected).await;
     assert!(
@@ -186,6 +191,19 @@ async fn assert_scope(repo: &impl Repository) {
     let mut raced = race.clone();
     raced.used = true;
     assert_row(repo, &raced).await;
+    assert_eq!(
+        repo.cleanup_expired_authorization_codes(expected.expires_at, 1)
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(
+        repo.get_authorization_code(&expected.code_hash)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_row(repo, &raced).await;
 }
 
 #[tokio::test]
@@ -193,12 +211,12 @@ async fn authorization_code_consumption_is_owner_bound_file_and_sql() {
     let (sql, url) = support::sql_repo_with_url().await;
     assert_scope(&sql).await;
     let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
-    sqlx::query("UPDATE authorization_codes SET expires_at = -1 WHERE code_hash = 'expired'")
+    sqlx::query("UPDATE authorization_codes SET expires_at = -1 WHERE code_hash = 'code-race'")
         .execute(&pool)
         .await
         .unwrap();
     assert!(matches!(
-        sql.get_authorization_code("expired").await,
+        sql.get_authorization_code("code-race").await,
         Err(QidError::Internal { .. })
     ));
     pool.close().await;

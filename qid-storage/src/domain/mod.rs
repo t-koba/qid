@@ -175,6 +175,13 @@ pub fn ensure_scim_mutation_keeps_identity(
     Ok(())
 }
 
+/// Spending a code or invalidating its registration ends access to its selectors.
+pub(crate) fn invalidate_authorization_code(code: &mut AuthorizationCode) {
+    code.used = true;
+    code.id_token_verified_claims = None;
+    code.userinfo_verified_claims = None;
+}
+
 /// Validate that an authorization code has not already been used (reuse detection).
 pub fn validate_authz_code_reuse(code: &AuthorizationCode) -> QidResult<()> {
     if code.used {

@@ -14,8 +14,8 @@ pub(crate) struct Args {
 
 #[derive(Subcommand)]
 pub(crate) enum Command {
-    /// Delete bounded batches of expired access tokens, push, device grants, CIBA, OIDC, CIAM attestation, AAuth agent enrollment, AAuth person token, admin elevation, and DCR usage records.
-    /// Also clear expired verified_claims request selectors.
+    /// Delete bounded batches of expired authorization codes, access tokens, push, device grants, CIBA, OIDC, CIAM attestation, AAuth agent enrollment, AAuth person token, admin elevation, and DCR usage records.
+    /// Also clear verified_claims request selectors from expired token families.
     /// Schedule repeated invocations externally; never deletes authenticator tombstones.
     PushCleanup {
         #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u32).range(1..=1000))]

@@ -263,8 +263,7 @@ impl ClientRepository for FileRepository {
                 }
                 for code in store.authorization_codes.values_mut() {
                     if code.realm_id == realm_id.as_str() && code.client_id == client_id {
-                        code.used = true;
-                        store.selectors.clear_code(code);
+                        crate::domain::invalidate_authorization_code(code);
                     }
                 }
                 for grant in store.device_authorization_grants.values_mut() {

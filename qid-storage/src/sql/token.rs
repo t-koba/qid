@@ -184,27 +184,35 @@ impl SqlRepository {
 
 #[async_trait]
 impl TokenRepository for SqlRepository {
+    async fn cleanup_expired_authorization_codes(&self, now: u64, limit: u32) -> QidResult<u64> {
+        self.cleanup_expired_rows(
+            now,
+            limit,
+            "DELETE FROM authorization_codes WHERE code_hash IN (
+            SELECT code_hash FROM authorization_codes WHERE expires_at BETWEEN 0 AND $1
+            ORDER BY expires_at, code_hash LIMIT $2)",
+        )
+        .await
+    }
+
     async fn cleanup_expired_verified_claims_selectors(
         &self,
         now: u64,
         limit: u32,
     ) -> QidResult<u64> {
         crate::oidc_continuation::validate_cleanup(now, limit)?;
-        let mut cleared = 0;
-        for statement in [
-            "UPDATE authorization_codes SET id_token_verified_claims = NULL, userinfo_verified_claims = NULL
-             WHERE code_hash IN (SELECT code_hash FROM authorization_codes
-             WHERE (id_token_verified_claims IS NOT NULL OR userinfo_verified_claims IS NOT NULL)
-             AND expires_at <= $1 ORDER BY expires_at, code_hash LIMIT $2)
-             AND expires_at <= $1 AND (id_token_verified_claims IS NOT NULL OR userinfo_verified_claims IS NOT NULL)",
+        sqlx::query(
             "UPDATE token_families SET userinfo_verified_claims = NULL
              WHERE id IN (SELECT id FROM token_families WHERE userinfo_verified_claims IS NOT NULL
              AND refresh_expires_at <= $1 ORDER BY refresh_expires_at, id LIMIT $2)
              AND refresh_expires_at <= $1 AND userinfo_verified_claims IS NOT NULL",
-        ] {
-            cleared += sqlx::query(statement).bind(now as i64).bind(i64::from(limit)).execute(&self.pool).await.map_err(storage_to_qid_error)?.rows_affected();
-        }
-        Ok(cleared)
+        )
+        .bind(now as i64)
+        .bind(i64::from(limit))
+        .execute(&self.pool)
+        .await
+        .map(|result| result.rows_affected())
+        .map_err(storage_to_qid_error)
     }
 
     async fn create_authorization_code(&self, code: &AuthorizationCode) -> QidResult<()> {

@@ -279,6 +279,11 @@ async fn cleanup_file_protocol_state(
             .await,
     );
     report(
+        "authorization codes",
+        repo.cleanup_expired_authorization_codes(now, batch_limit)
+            .await,
+    );
+    report(
         "access tokens",
         repo.cleanup_expired_access_tokens(now, batch_limit).await,
     );

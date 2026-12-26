@@ -124,7 +124,7 @@ SESSION_OUT=$("${CARGO_RUN[@]}" --quiet --bin qidc -- -c "${QID_CONFIG}" session
     --realm e2e \
     --user-id "${USER_ID}")
 SESSION_ID=$(echo "${SESSION_OUT}" | awk '{print $3}')
-info "created session ${SESSION_ID}"
+info "created session"
 
 info "smoke testing qidd endpoints"
 curl -fsS http://127.0.0.1:8443/health | grep -q '^ok$'
@@ -144,7 +144,8 @@ fi
 info "access token length: ${#ACCESS_TOKEN}"
 
 info "fetching a qpx signed assertion"
-ASSERTION=$(curl -fsS "http://127.0.0.1:8443/pep/e2e/assertion?edge=service:e2e-egress&session=${SESSION_ID}" | sed -n 's/.*"assertion":"\([^"]*\)".*/\1/p')
+ASSERTION=$(printf '{"edge":"service:e2e-egress","session":"%s"}' "${SESSION_ID}" | \
+    curl -fsS -H 'Content-Type: application/json' --data-binary @- http://127.0.0.1:8443/pep/e2e/assertion | sed -n 's/.*"assertion":"\([^"]*\)".*/\1/p')
 if [[ -z "${ASSERTION}" ]]; then
     info "assertion endpoint did not return a token"
     exit 1

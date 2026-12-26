@@ -67,6 +67,8 @@ async fn assertion_requires_served_registration_realm_subject_and_dedicated_sign
                 access_token: None,
             },
             &HeaderMap::new(),
+            "/pep/test/assertion",
+            state.repo.as_ref(),
         )
         .await
         .expect_err("assertion issuance must fail closed");

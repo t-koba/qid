@@ -109,11 +109,12 @@ async fn assertion_issuance_fails_closed_on_device_storage_error() -> anyhow::Re
         access_token: None,
     };
 
-    let result = do_issue_assertion_with_device_repo(
+    let result = do_issue_assertion(
         &state,
         "test",
         &request,
         &HeaderMap::new(),
+        "/pep/test/assertion",
         &device_repo,
     )
     .await;

@@ -668,11 +668,18 @@ Repeating the same evaluation inputs with freshly authenticated requests returns
 | `POST` | configurable `authzen_search_action`, default `/access/v1/search/action` | §8 action search: the `action` field is omitted (a present one is rejected), subject/resource/context complete as in evaluation plus optional `page: {limit, token}`; returns `{results:[{name}]}` with the permitted action names from the realm's active policy bundle, sorted and streamed like subject search (names only, no types). |
 | `GET` | configurable `well_known_authzen_configuration`, default `/.well-known/authzen-configuration` (well-known path with the identifier's path inserted, e.g. `/.well-known/authzen-configuration/tenant` for identifier `https://example.com/tenant`; empty/root well-known bases are rejected) | §9 PDP metadata (public, no auth): `{policy_decision_point, access_evaluation_endpoint, access_evaluations_endpoint, search_subject_endpoint, search_resource_endpoint, search_action_endpoint}` with `policy_decision_point` identical to the configured `server.public_base_url` plus the configured AuthZEN paths. |
 | `POST` | configurable `pep_decision`, default `/pep/decision/v1/evaluate` | Generic PEP decision API. |
-| `GET` | configurable `assertion`, default `/pep/:realm/assertion` | Issue short-lived PEP assertion. |
+| `POST` | configurable `assertion`, default `/pep/:realm/assertion` | Issue short-lived PEP assertion. |
 | `POST` | `/api/v1/:realm/captive-portal/bind` | Bind captive portal session. |
 | `POST` | `/api/v1/:realm/captive-portal/unbind` | Unbind captive portal session. |
 | `GET` | `/api/v1/:realm/captive-portal/lookup` | Lookup captive portal binding. |
 | `GET` | configurable `capport_details`, default `/api/v1/:realm/captive-portal/api/v1/details` | CAPPORT details. |
+
+For a PEP assertion, send `application/json` with `edge` (the registration
+name) and exactly one of `session` or `access_token`. Do not send query
+parameters. An access token must target the registration audience and have
+`qid_pep_assertion` or `qid_identity` scope. For DPoP, bind the proof to
+`POST` and the public URL of the configured assertion route for that realm.
+The non-cacheable response carries `assertion` and `expires_at` (Unix seconds).
 
 CAPPORT routes are mounted only when at least one realm enables
 `network_aaa.capport` (default `false`), and every CAPPORT handler rejects

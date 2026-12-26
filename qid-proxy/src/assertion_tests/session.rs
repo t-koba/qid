@@ -93,14 +93,32 @@ async fn assertion_rejects_cached_session_after_regeneration_and_accepts_replace
         )]),
         serde_json::json!({}),
     )?);
-    let mut request = AssertionRequest {
-        edge: Some("egress-main".to_string()),
-        session: Some(old.id.clone()),
-        access_token: None,
+    let path = "/custom/test/assertion";
+    let router = axum::Router::new()
+        .route(
+            "/custom/:realm/assertion",
+            axum::routing::post(issue_assertion),
+        )
+        .with_state(state.clone());
+    let issue = |body: Value| {
+        router.clone().oneshot(
+            Request::post(path)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
     };
-    // Warm the exact hot cache consumed by assertion issuance with an active session.
-    let first = do_issue_assertion(&state, "test", &request, &HeaderMap::new()).await?;
-    assert_eq!(first.expires_at, old.idle_expires_at);
+    let mixed = issue(
+        serde_json::json!({"edge": "egress-main", "session": old.id, "access_token": "other"}),
+    )
+    .await?;
+    assert_eq!(mixed.status(), StatusCode::BAD_REQUEST);
+    let for_session = |id: &str| issue(serde_json::json!({"edge": "egress-main", "session": id}));
+    let first = for_session(&old.id).await?;
+    assert_eq!(first.status(), StatusCode::OK);
+    assert_eq!(first.headers()[header::CACHE_CONTROL], "no-store");
+    let first: Value = serde_json::from_slice(&to_bytes(first.into_body(), usize::MAX).await?)?;
+    assert_eq!(first["expires_at"], old.idle_expires_at);
     let cached = state
         .session_cache_get(&old.id)
         .expect("old session cached");
@@ -133,20 +151,25 @@ async fn assertion_rejects_cached_session_after_regeneration_and_accepts_replace
             .revoked
     );
 
-    let err = do_issue_assertion(&state, "test", &request, &HeaderMap::new())
-        .await
-        .expect_err("regenerated session must not issue an assertion from stale cache");
-    assert!(matches!(err, QidError::Unauthorized { .. }));
+    assert_eq!(
+        for_session(&old.id).await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
     assert_eq!(state.session_cache_get(&old.id), None);
 
-    request.session = Some(replacement_id.to_string());
-    let assertion = do_issue_assertion(&state, "test", &request, &HeaderMap::new()).await?;
+    let replacement = for_session(replacement_id).await?;
+    assert_eq!(replacement.status(), StatusCode::OK);
+    let assertion: Value =
+        serde_json::from_slice(&to_bytes(replacement.into_body(), usize::MAX).await?)?;
     let claims = state
         .pep_assertion_signer("test")
         .unwrap()
-        .decode_with_aud(&assertion.assertion, "urn:qid:pep:qpx:test/egress-main")?
+        .decode_with_aud(
+            assertion["assertion"].as_str().unwrap(),
+            "urn:qid:pep:qpx:test/egress-main",
+        )?
         .claims;
-    assert_eq!(claims.exp, Some(assertion.expires_at as usize));
+    assert_eq!(assertion["expires_at"], claims.exp.unwrap());
     assert_eq!(claims.extra["sid"], replacement_id);
     assert_eq!(claims.sub.as_deref(), Some(user.id.as_str()));
     Ok(())

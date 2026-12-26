@@ -2,7 +2,7 @@
 
 use axum::{
     Json,
-    extract::{Path, Query, State},
+    extract::{OriginalUri, Path, State},
     http::{HeaderMap, Method},
     response::IntoResponse,
 };
@@ -41,29 +41,40 @@ pub struct AssertionResponse {
 pub async fn issue_assertion<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     Path(realm): Path<String>,
-    Query(req): Query<AssertionRequest>,
+    OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
+    qid_core::web::JsonObject(req): qid_core::web::JsonObject<AssertionRequest>,
 ) -> impl IntoResponse {
-    match do_issue_assertion(&state, &realm, &req, &headers).await {
-        Ok(resp) => Json(resp).into_response(),
+    if uri.query().is_some() {
+        return qid_http::error_response(QidError::BadRequest {
+            message: "assertion parameters must be in the JSON body".into(),
+        });
+    }
+    match do_issue_assertion(
+        &state,
+        &realm,
+        &req,
+        &headers,
+        uri.path(),
+        state.repo.as_ref(),
+    )
+    .await
+    {
+        Ok(resp) => (
+            [(axum::http::header::CACHE_CONTROL, "no-store")],
+            Json(resp),
+        )
+            .into_response(),
         Err(e) => qid_http::error_response(e),
     }
 }
 
-async fn do_issue_assertion<R: Repository>(
+async fn do_issue_assertion<R: Repository, D: DeviceRepository>(
     state: &SharedState<R>,
     realm_id: &str,
     req: &AssertionRequest,
     headers: &HeaderMap,
-) -> QidResult<AssertionResponse> {
-    do_issue_assertion_with_device_repo(state, realm_id, req, headers, state.repo.as_ref()).await
-}
-
-async fn do_issue_assertion_with_device_repo<R: Repository, D: DeviceRepository>(
-    state: &SharedState<R>,
-    realm_id: &str,
-    req: &AssertionRequest,
-    headers: &HeaderMap,
+    path: &str,
     device_repo: &D,
 ) -> QidResult<AssertionResponse> {
     let realm = state
@@ -94,14 +105,16 @@ async fn do_issue_assertion_with_device_repo<R: Repository, D: DeviceRepository>
         message: "PEP assertion expiry is not representable".to_string(),
     })?;
     let audience = assertion_audience(edge_config)?;
-    let session = if let Some(session_id) = &req.session {
-        assertion_session(state, session_id, now).await?
-    } else if let Some(token) = &req.access_token {
-        assertion_token_principal(state, realm_id, &audience, headers, token, now).await?
-    } else {
-        return Err(QidError::Unauthorized {
-            message: "session or access_token required".to_string(),
-        });
+    let session = match (req.session.as_deref(), req.access_token.as_deref()) {
+        (Some(id), None) => assertion_session(state, id, now).await?,
+        (None, Some(token)) => {
+            assertion_token_principal(state, realm_id, &audience, headers, path, token, now).await?
+        }
+        _ => {
+            return Err(QidError::BadRequest {
+                message: "exactly one of session or access_token required".into(),
+            });
+        }
     };
 
     validate_assertion_session(&session, realm_id, now)?;
@@ -215,6 +228,7 @@ async fn assertion_token_principal<R: Repository>(
     realm_id: &str,
     edge_audience: &str,
     headers: &HeaderMap,
+    path: &str,
     token: &str,
     now: u64,
 ) -> QidResult<Session> {
@@ -238,15 +252,11 @@ async fn assertion_token_principal<R: Repository>(
             message: "access token is not intended for requested PEP adapter".to_string(),
         });
     }
-    let htu = format!(
-        "{}/realms/{}/pep/assertion",
-        state.plan.public_base_url.trim_end_matches('/'),
-        realm_id
-    );
+    let htu = format!("{}{path}", state.plan.public_base_url.trim_end_matches('/'));
     qid_oauth::endpoints::enforce_sender_constrained_access_token(
         state,
         headers,
-        &Method::GET,
+        &Method::POST,
         &htu,
         token,
         &decoded,

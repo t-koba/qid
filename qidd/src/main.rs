@@ -1,5 +1,11 @@
 use anyhow::{Context, bail};
-use axum::{Json, Router, extract::State, middleware, response::IntoResponse, routing::get};
+use axum::{
+    Json, Router,
+    extract::State,
+    middleware,
+    response::IntoResponse,
+    routing::{get, post},
+};
 use clap::Parser;
 use qid_core::config::{DeploymentProfile, QidConfig, push_retention_seconds};
 use qid_core::state::{SharedState, WorkloadCaMaterial};
@@ -407,7 +413,7 @@ fn merge_optional_protocol_routes(
 
     if surfaces.proxy {
         app = app
-            .route(&paths.assertion, get(issue_assertion::<AnyRepository>))
+            .route(&paths.assertion, post(issue_assertion::<AnyRepository>))
             .merge(pep_decision_routes::<AnyRepository>(
                 paths,
                 &config.server.public_base_url,

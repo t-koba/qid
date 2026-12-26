@@ -218,8 +218,7 @@ pub struct VcCredentialStatusRecord {
     #[serde(default)]
     pub revoked_at: Option<u64>,
     /// Per-issuer Token Status List index, allocated atomically on store.
-    /// `None` marks records written before index allocation existed.
-    #[serde(default)]
+    /// `None` only on insert requests, never in persisted records.
     pub status_list_index: Option<u64>,
 }
 

@@ -7,6 +7,7 @@ pub(in crate::file) fn index_loaded_store(store: &mut Store) -> QidResult<()> {
     store.dcr_rebuild_index();
     store.index_selectors()?;
     validate_authenticators(store)?;
+    vc::validate_slots(store)?;
     let mut relationships = std::collections::HashSet::new();
     if store
         .relationship_tuples

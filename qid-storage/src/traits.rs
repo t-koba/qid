@@ -35,8 +35,7 @@ pub trait VcRepository: Send + Sync + 'static {
         revoked_at: u64,
     ) -> QidResult<()>;
     /// All status records for one issuer, ordered by `status_list_index`
-    /// ascending. Records without an index sort last, ordered by `issued_at`
-    /// then `credential_id` for determinism.
+    /// ascending. Every persisted record has an issuer-unique index.
     async fn list_vc_credential_statuses_by_issuer(
         &self,
         issuer: &str,

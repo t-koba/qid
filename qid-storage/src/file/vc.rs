@@ -1,21 +1,20 @@
-use async_trait::async_trait;
-use std::cmp::Ordering;
-
 use super::*;
+use async_trait::async_trait;
 
-fn sort_by_status_list_index(records: &mut [VcCredentialStatusRecord]) {
-    records.sort_by(|a, b| match (a.status_list_index, b.status_list_index) {
-        (Some(left), Some(right)) => left
-            .cmp(&right)
-            .then_with(|| a.issued_at.cmp(&b.issued_at))
-            .then_with(|| a.credential_id.cmp(&b.credential_id)),
-        (Some(_), None) => Ordering::Less,
-        (None, Some(_)) => Ordering::Greater,
-        (None, None) => a
-            .issued_at
-            .cmp(&b.issued_at)
-            .then_with(|| a.credential_id.cmp(&b.credential_id)),
-    });
+pub(super) fn validate_slots(store: &Store) -> QidResult<()> {
+    let mut slots = std::collections::HashSet::new();
+    for (id, status) in &store.vc_credential_statuses {
+        if id != &status.credential_id
+            || !status.status_list_index.is_some_and(|index| {
+                index <= i64::MAX as u64 && slots.insert((&status.issuer, index))
+            })
+        {
+            return Err(QidError::Config {
+                message: "missing, invalid or duplicate VC status slot".into(),
+            });
+        }
+    }
+    Ok(())
 }
 
 #[async_trait]
@@ -95,7 +94,7 @@ impl VcRepository for FileRepository {
             .cloned()
             .collect();
         drop(store);
-        sort_by_status_list_index(&mut records);
+        records.sort_unstable_by_key(|r| r.status_list_index);
         Ok(records)
     }
 }

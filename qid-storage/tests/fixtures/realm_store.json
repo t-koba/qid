@@ -10,7 +10,7 @@
   "service_accounts": {"realm-record": {"id": "realm-record", "realm_id": "realm", "client_id": "realm-client", "created_at": 1}},
   "policy_bundles": {"realm-record": {"id": "realm-record", "realm_id": "realm", "name": "test", "source_hash": "test", "compiled_json": {}, "version": 1, "active": true}},
   "totp_credentials": {"realm-record": {"id": "realm-record", "user_id": "realm-user", "secret": "test-placeholder", "algorithm": "SHA1", "digits": 6, "period": 30, "enabled": true, "created_at": 1}},
-  "vc_credential_statuses": {"realm-record": {"credential_id": "realm-record", "realm_id": "realm", "subject": "realm-user", "issuer": "https://realm.example.com", "status_list_uri": "https://example.com/status", "issued_at": 1, "expires_at": 900, "revoked": false}},
+  "vc_credential_statuses": {"realm-record": {"credential_id": "realm-record", "status_list_index": 0, "realm_id": "realm", "subject": "realm-user", "issuer": "https://realm.example.com", "status_list_uri": "https://example.com/status", "issued_at": 1, "expires_at": 900, "revoked": false}},
   "devices": {"realm-record": {"id": "realm-record", "realm_id": "realm", "user_id": "realm-user", "device_type": "test", "posture": [], "registered_at": 1, "last_seen_at": 1}},
   "par_requests": {"realm-record": {"request_uri": "realm-record", "realm_id": "realm", "client_registration_id": "realm-record", "client_id": "realm-client", "params_json": {}, "expires_at": 900, "used": false, "created_at": 1}},
   "device_authorization_grants": {"realm-record": {"device_code_hash": "realm-record", "realm_id": "realm", "user_code": "realm-code", "client_registration_id": "realm-record", "client_id": "realm-client", "scopes": [], "expires_at": 900, "consumed": false, "created_at": 1}},

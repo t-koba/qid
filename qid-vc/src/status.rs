@@ -26,9 +26,8 @@ pub struct CredentialStatus {
     pub revoked: bool,
     #[serde(default)]
     pub revocation_reason: Option<String>,
-    /// IETF draft Token Status List pointer. `None` for records written
-    /// before index allocation existed (legacy); new issuances always
-    /// carry it unless the caller overrode the status location.
+    /// Optional IETF draft Token Status List pointer. Credentials with a
+    /// caller-supplied status location do not advertise the issuer's list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_list: Option<TokenStatusListRef>,
 }
@@ -239,7 +238,13 @@ pub fn encode_token_status_list(entries: &[(u64, bool)]) -> QidResult<String> {
             message: "Token Status List index is out of range".to_string(),
         })?,
     };
-    let mut bitstring = vec![0u8; len];
+    let mut bitstring = Vec::new();
+    bitstring
+        .try_reserve_exact(len)
+        .map_err(|_| QidError::Internal {
+            message: "Token Status List allocation failed".into(),
+        })?;
+    bitstring.resize(len, 0u8);
     for (index, revoked) in entries {
         if *revoked {
             let position = usize::try_from(*index).map_err(|_| QidError::Internal {
@@ -291,12 +296,13 @@ async fn serve_token_status_list<R: Repository>(
         .await?;
     let entries: Vec<(u64, bool)> = records
         .iter()
-        .filter_map(|record| {
-            record
-                .status_list_index
-                .map(|index| (index, record.revoked))
+        .map(|record| {
+            let index = record.status_list_index.ok_or_else(|| QidError::Storage {
+                message: "VC status index missing".into(),
+            })?;
+            Ok((index, record.revoked))
         })
-        .collect();
+        .collect::<QidResult<_>>()?;
     let lst = encode_token_status_list(&entries)?;
     let now = qid_core::util::now_seconds();
     let mut extra = HashMap::new();

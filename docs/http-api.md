@@ -2151,8 +2151,8 @@ Credentials in the private `qid_identity_sd_jwt` and `dc+sd-jwt` formats
 also carry the Token Status List `status` claim described above, and
 revocation through `POST /vc/v1/status/:credential_id/revoke` flips the
 corresponding bit in the signed list served at
-`GET /vc/v1/status-list/:realm_id`; records written before index allocation
-existed have no index and are not part of the list. This bounded
+`GET /vc/v1/status-list/:realm_id`. Every stored credential has an issuer-local
+slot; use the signed credential's own status reference for verification. This bounded
 implementation does not claim full OID4VCI, OID4VP, or HAIP conformance, full
 Token Status List conformance, or full RFC 9901 or
 `draft-ietf-oauth-sd-jwt-vc-28` conformance.

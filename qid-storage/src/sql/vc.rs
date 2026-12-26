@@ -91,7 +91,7 @@ impl VcRepository for SqlRepository {
         issuer: &str,
     ) -> QidResult<Vec<VcCredentialStatusRecord>> {
         let rows: Vec<VcCredentialStatusRow> = sqlx::query_as(
-            "SELECT * FROM vc_credential_statuses WHERE issuer = $1 ORDER BY CASE WHEN status_list_index IS NULL THEN 1 ELSE 0 END, status_list_index, issued_at, credential_id",
+            "SELECT * FROM vc_credential_statuses WHERE issuer = $1 ORDER BY status_list_index",
         )
         .bind(issuer)
         .fetch_all(&self.pool)

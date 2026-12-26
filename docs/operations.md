@@ -68,6 +68,24 @@ them. On Unix, store and replacement files are requested with owner-only mode
 service identity that must access the store. Other platforms use the filesystem's
 inherited access controls.
 
+### VC status slots
+
+Stop writers and back up the store before upgrading. Every credential status
+needs a unique nonnegative `status_list_index` per issuer. Never renumber an
+assigned slot: a signed credential can refer to it. Resolve conflicts against
+issuance records before proceeding; if assignments cannot be recovered, do
+not serve that list. SQL migration `20261226000004` assigns missing slots
+and refuses collisions.
+
+For File, on a protected working copy after any document conversion below,
+group `store.vc_credential_statuses` values by `issuer`. For each issuer,
+assign missing or null indices in ascending `(issued_at, credential_id)`
+order starting one above the largest existing index, or zero if none.
+Use integer JSON numbers through `9223372036854775807`; stop on exhaustion.
+Preserve revocations and all other fields. Verify the copy opens before
+replacing the original. This does not change any signed credential or its
+status URI.
+
 ### One-time file-store upgrade
 
 For an unversioned file created by an earlier qid, convert it offline before

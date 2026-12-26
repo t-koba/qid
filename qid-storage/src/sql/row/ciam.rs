@@ -13,7 +13,7 @@ pub(in crate::sql) struct VcCredentialStatusRow {
     revoked: i64,
     revocation_reason: Option<String>,
     revoked_at: Option<i64>,
-    status_list_index: Option<i64>,
+    status_list_index: i64,
 }
 
 impl From<VcCredentialStatusRow> for VcCredentialStatusRecord {
@@ -29,7 +29,7 @@ impl From<VcCredentialStatusRow> for VcCredentialStatusRecord {
             revoked: row.revoked != 0,
             revocation_reason: row.revocation_reason,
             revoked_at: row.revoked_at.map(|value| value as u64),
-            status_list_index: row.status_list_index.map(|value| value as u64),
+            status_list_index: Some(row.status_list_index as u64),
         }
     }
 }

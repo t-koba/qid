@@ -40,6 +40,17 @@ pub struct WorkloadCaMaterial {
     pub private_key_pem: zeroize::Zeroizing<String>,
 }
 
+/// Cached effective policy for one realm.
+#[derive(Debug, Clone)]
+pub struct CachedPolicyBundle {
+    /// Active stored bundle name, or `None` for the realm fallback.
+    pub name: Option<String>,
+    /// Compiled bundle document the revision was computed over.
+    pub compiled_json: Value,
+    /// Stable revision digest for the realm's effective policy.
+    pub revision: String,
+}
+
 /// Shared state passed to axum handlers.
 ///
 /// This type intentionally stays in `qid-core` so that protocol crates
@@ -58,7 +69,7 @@ pub struct SharedState<Repository> {
     pub pep_assertion_signers: BTreeMap<String, Arc<dyn crate::jwt::Signer>>,
     pub dpop_state: DpopState,
     pub assertion_replay_cache: DpopState,
-    pub policy_bundle_cache: RwLock<Option<(String, Value)>>,
+    pub policy_bundle_cache: RwLock<HashMap<String, CachedPolicyBundle>>,
     pub jwks: Value,
     pub paths: ServerPaths,
     /// In-memory pep_decision decision cache (keyed by cache key digest).
@@ -177,7 +188,7 @@ impl<Repository> SharedState<Repository> {
             vc_verifier_signers: BTreeMap::new(),
             dpop_state: DpopState::with_cache(Arc::clone(&shared_cache)),
             assertion_replay_cache: DpopState::assertion_replay(Arc::clone(&shared_cache)),
-            policy_bundle_cache: RwLock::new(None),
+            policy_bundle_cache: RwLock::new(HashMap::new()),
             decision_cache: RwLock::new(HashMap::new()),
             shared_cache,
             failure_budget: Arc::new(FailureBudget::new()),
@@ -319,15 +330,6 @@ impl<Repository> SharedState<Repository> {
             trim_decision_cache(&mut guard, MAX_DECISION_CACHE_ENTRIES, Instant::now());
         }
         Ok(())
-    }
-
-    /// Current policy revision (bundle name) from the in-memory cache.
-    pub fn policy_revision(&self) -> String {
-        self.policy_bundle_cache
-            .read()
-            .ok()
-            .and_then(|guard| guard.as_ref().map(|(name, _)| name.clone()))
-            .unwrap_or_default()
     }
 }
 

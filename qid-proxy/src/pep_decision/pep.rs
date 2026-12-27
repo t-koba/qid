@@ -1,4 +1,4 @@
-use super::policy::load_policy_engine;
+use super::policy::load_effective_policy;
 use super::*;
 
 pub(super) async fn do_check<R: Repository>(
@@ -6,22 +6,6 @@ pub(super) async fn do_check<R: Repository>(
     req: &PepDecisionRequest,
 ) -> QidResult<PepDecisionResponse> {
     let _start = std::time::Instant::now();
-
-    // --- Decision cache lookup ---
-    let cache_key_digest = {
-        let revision = state.policy_revision();
-        if !revision.is_empty() {
-            pep_decision_cache_key(req, &revision)
-                .ok()
-                .map(|k| k.digest)
-        } else {
-            None
-        }
-    };
-    if let Some(cached) = cached_pep_decision(state, &cache_key_digest)? {
-        return Ok(cached);
-    }
-    metrics::counter!("qid_proxy_pep_decision_cache_misses_total").increment(1);
 
     let adapter_realm_id = req.adapter_realm_id.clone().unwrap_or_else(|| {
         state
@@ -31,12 +15,21 @@ pub(super) async fn do_check<R: Repository>(
             .map(|realm| realm.id.clone())
             .unwrap_or_default()
     });
-    let policy_engine = load_policy_engine(state, &adapter_realm_id).await?;
+    let snapshot = load_effective_policy(state, &adapter_realm_id).await?;
+
+    // --- Decision cache lookup ---
+    let cache_key_digest = pep_decision_cache_key(req, &snapshot.revision)
+        .ok()
+        .map(|k| k.digest);
+    if let Some(cached) = cached_pep_decision(state, &cache_key_digest)? {
+        return Ok(cached);
+    }
+    metrics::counter!("qid_proxy_pep_decision_cache_misses_total").increment(1);
 
     let risk = pep_decision_risk_advisory(req);
     let ctx = pep_decision_context(req, &risk);
 
-    let details = policy_engine.decide(&ctx).await;
+    let details = snapshot.engine.decide(&ctx).await;
     let decision_kind = details.decision.clone();
 
     for t in &details.trace {
@@ -68,7 +61,7 @@ pub(super) async fn do_check<R: Repository>(
         .record(_start.elapsed().as_secs_f64());
 
     let policy_id = details.policy_id.clone();
-    let policy_revision = state.policy_revision();
+    let policy_revision = snapshot.revision.clone();
     let policy_tags = merge_policy_tags(details.policy_tags.clone(), risk.policy_tags.clone());
     let cache_bypass = details
         .pep

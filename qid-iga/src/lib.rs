@@ -1,10 +1,15 @@
 //! Identity governance and administration surface.
 #![forbid(unsafe_code)]
 
+mod effective_policy;
 mod engine;
 mod rebac;
 mod routes;
 
+pub use effective_policy::{
+    EffectivePolicy, effective_policy_from_cached, effective_policy_from_stored,
+    fallback_bundle_for_realm, fallback_policy_json, load_effective_policy, rebac_scope_for_realm,
+};
 pub use engine::{
     AccessApprovalDecision, AccessApprovalRecord, AccessPackageEvaluation, AccessRequestEvaluation,
     AccessRequestStatus, AccessReviewCampaign, AccessReviewRecommendation, AccessReviewSubject,

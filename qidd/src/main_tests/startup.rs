@@ -168,6 +168,46 @@ async fn configured_policy_bundle_mode_drift_is_rejected_without_mutation() {
 }
 
 #[tokio::test]
+async fn configured_policy_bundle_removed_from_config_is_rejected_without_mutation() {
+    let mut config = minimal_config();
+    let state_dir = test_state_dir("policy-removed");
+    configure_policy_bundle(&mut config, state_dir.path(), "enforce");
+
+    let store_path = state_dir.path().join("store.json");
+    let repo = AnyRepository::connect(store_path.to_str().expect("valid store path"))
+        .await
+        .expect("repository should initialize");
+    let config_path = state_dir.path().join("qid.yaml");
+    seed_configured_realms_and_clients(&repo, &config, &config_path)
+        .await
+        .expect("initial configured seed should succeed");
+    let before = repo
+        .list_policy_bundles(&RealmId::from("corp"))
+        .await
+        .expect("list incumbent policy bundle");
+
+    config.realms[0].policy.bundles.clear();
+    let err = seed_configured_realms_and_clients(&repo, &config, &config_path)
+        .await
+        .expect_err("removing the enforcing bundle from config must fail startup");
+    let message = format!("{err:#}");
+    assert!(message.contains("enforcement-mode drift"), "{message}");
+    assert!(message.contains("corp"), "{message}");
+    assert!(message.contains("authenticated-read"), "{message}");
+    assert!(message.contains("corp:authenticated-read"), "{message}");
+
+    let after = repo
+        .list_policy_bundles(&RealmId::from("corp"))
+        .await
+        .expect("list policy bundle after refusal");
+    assert_eq!(
+        serde_json::to_value(after).expect("serialize after state"),
+        serde_json::to_value(before).expect("serialize incumbent state"),
+        "startup refusal must leave the stored active bundle unchanged"
+    );
+}
+
+#[tokio::test]
 async fn network_aaa_listener_startup_rejects_invalid_configuration() {
     for (name, bind, configure, expected) in [
         (

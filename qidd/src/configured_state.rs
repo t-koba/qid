@@ -40,6 +40,8 @@ pub(super) async fn seed_configured_realms_and_clients(
             }
         }
 
+        verify_stored_active_policy_bundle(repo, realm).await?;
+
         for client_config in &realm.clients {
             seed_configured_client(repo, realm, client_config, &served_realm_ids).await?;
         }
@@ -138,6 +140,69 @@ async fn seed_configured_client(
         }
     }
     Ok(())
+}
+
+/// Refuse startup when storage holds an active bundle that configuration no
+/// longer names as the realm's single enforcing bundle. Zero active bundles
+/// pass through to the configured seeding (which still detects mode drift on a
+/// matching stored record); startup never silently keeps or deletes an active
+/// record that configuration dropped.
+async fn verify_stored_active_policy_bundle(
+    repo: &AnyRepository,
+    realm: &RealmConfig,
+) -> anyhow::Result<()> {
+    let active: Vec<_> = repo
+        .list_policy_bundles(&RealmId::from(realm.id.clone()))
+        .await
+        .with_context(|| format!("failed to list policy bundles in realm {}", realm.id))?
+        .into_iter()
+        .filter(|bundle| bundle.active)
+        .collect();
+    let configured_enforcing = realm
+        .policy
+        .bundles
+        .iter()
+        .find(|bundle| bundle.mode == "enforce")
+        .map(|bundle| bundle.name.as_str());
+    match active.as_slice() {
+        [] => Ok(()),
+        [stored] if configured_enforcing == Some(stored.name.as_str()) => Ok(()),
+        [stored] => {
+            let configured = configured_enforcing
+                .map(|name| format!("configured enforcing bundle {name}"))
+                .unwrap_or_else(|| "no configured enforcing bundle".to_string());
+            bail!(
+                "realm {} has enforcement-mode drift: storage has active policy bundle {} (record id {}), but {}; repair by restoring the configured policy bundle entry or explicitly removing or deactivating stored record {}; startup neither silently keeps nor deletes the stored bundle",
+                realm.id,
+                stored.name,
+                stored.id,
+                configured,
+                stored.id
+            );
+        }
+        many => {
+            let stored_list = many
+                .iter()
+                .map(|bundle| format!("{} (record id {})", bundle.name, bundle.id))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let configured = configured_enforcing
+                .map(|name| format!("configured enforcing bundle {name}"))
+                .unwrap_or_else(|| "no configured enforcing bundle".to_string());
+            let records = many
+                .iter()
+                .map(|bundle| bundle.id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            bail!(
+                "realm {} has enforcement-mode drift: storage has multiple active policy bundles {}, but configuration allows at most one enforcing bundle and names {}; repair by restoring the configured policy bundle entry or explicitly removing or deactivating stored records {}; startup neither silently keeps nor deletes stored bundles",
+                realm.id,
+                stored_list,
+                configured,
+                records
+            );
+        }
+    }
 }
 
 async fn seed_policy_bundle(

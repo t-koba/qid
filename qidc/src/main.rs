@@ -21,13 +21,14 @@ use qid_ops::{
     plan_restore as ops_plan_restore, read_key_passphrase, rotation_key_paths,
     run_restore_execution,
 };
-use qid_policy::{NativePolicyEngine, PolicyContext, PolicyEngine};
+use qid_policy::{PolicyContext, PolicyEngine};
 use qid_risk::{
     DestinationReputation, DeviceTrustState, PepSignal, RiskInput, TokenSignal, evaluate_risk,
 };
 use qid_storage::{AnyRepository, prelude::*};
 use qid_storage::{SiemDeliveryStatus, traits::SiemDeliveryRecord};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use zeroize::Zeroize;
 
 mod explain;
@@ -236,16 +237,8 @@ async fn run_explain(
 ) -> anyhow::Result<()> {
     let config = load_config(&config_paths).context("failed to load config")?;
     let realm_config = config.realms.iter().find(|r| r.id == realm);
-    let repo = open_repo(&config).await?;
-    let bundle = repo
-        .get_active_policy_bundle(&RealmId::from(realm.clone()))
-        .await?;
-    let mut engine = NativePolicyEngine::new();
-    if let Some(ref b) = bundle {
-        let pb: qid_policy::PolicyBundle = serde_json::from_value(b.compiled_json.clone())
-            .with_context(|| format!("invalid policy bundle: {}", b.name))?;
-        engine.load(pb, b.name.clone());
-    }
+    let repo = Arc::new(open_repo(&config).await?);
+    let snapshot = qid_iga::load_effective_policy(repo, &config, &realm).await?;
     let risk_input = RiskInput {
         subject: Some(subject.clone()),
         high_risk_asn,
@@ -284,7 +277,7 @@ async fn run_explain(
         resource_action: Some(action.clone()),
         pep_registration: pep_registration.clone(),
     };
-    let result = engine.explain(&ctx).await;
+    let result = snapshot.engine.explain(&ctx).await;
     match format.as_str() {
         "json" => {
             let explanation = build_explain_json(
@@ -292,7 +285,7 @@ async fn run_explain(
                 realm_config,
                 &ctx,
                 &result,
-                bundle.as_ref().map(|b| b.name.as_str()),
+                snapshot.bundle_name.as_deref(),
                 Some(&risk_evaluation),
             )?;
             println!("{}", serde_json::to_string_pretty(&explanation)?)

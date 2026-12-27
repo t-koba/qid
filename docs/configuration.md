@@ -1917,6 +1917,11 @@ policy:
 A realm may configure at most one bundle with `mode: enforce`; config validation
 rejects more than one because qid resolves one active policy bundle per realm.
 Combine multiple rule sets that must apply together into one native JSON bundle.
+At startup `qidd` refuses when storage holds an active policy bundle that differs
+from the realm's single `mode: enforce` entry (or when configuration declares
+none), naming the stored record and requiring the operator either to restore the
+matching configuration entry or explicitly remove or deactivate the stored record;
+startup neither silently keeps nor deletes it.
 
 When no rule matches, the bundle's own `default_decision` applies; a realm
 without a configured bundle falls back to the realm `policy.default_decision`

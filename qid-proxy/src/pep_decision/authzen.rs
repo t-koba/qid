@@ -1,5 +1,5 @@
 use super::pep::normalize_capabilities;
-use super::policy::load_policy_engine;
+use super::policy::load_effective_policy;
 use super::*;
 
 /// The Authorization API 1.0 §10.1 Table 1 request type each endpoint serves.
@@ -276,7 +276,7 @@ async fn do_authzen_evaluate<R: Repository>(
     auth: &AdapterAuthentication,
 ) -> QidResult<AuthZenEvaluationResponse> {
     let _start = std::time::Instant::now();
-    let policy_engine = load_policy_engine(state, &auth.realm_id).await?;
+    let policy_engine = load_effective_policy(state, &auth.realm_id).await?.engine;
     let (allowed, details) = authzen_permit(&policy_engine, req).await?;
     let reason = match details.decision {
         Decision::Allow => "allow",

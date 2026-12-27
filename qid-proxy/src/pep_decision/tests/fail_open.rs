@@ -1,7 +1,7 @@
 use super::*;
 
 use super::adapter::{bearer_headers, pep_adapter_token};
-use super::cache::{cache_ttl_state, cached_lifetime};
+use super::cache::{cache_ttl_state, cached_lifetime, request_policy_revision};
 
 pub(super) fn fail_open_test_config(fail_policy: &str) -> QidConfig {
     let mut config = pep_adapter_config(true);
@@ -44,7 +44,8 @@ pub(super) async fn fail_open_audit_append_failure_preserves_http_allow() {
             .decision,
         "deny"
     );
-    let digest = pep_decision_cache_key(&req, &state.policy_revision())
+    let revision = request_policy_revision(&state, &req).await;
+    let digest = pep_decision_cache_key(&req, &revision)
         .expect("cache key")
         .digest;
     let _ = state.decision_cache_put(digest, serde_json::json!({"bogus": true}), 60);
@@ -219,9 +220,8 @@ pub(super) async fn check_routes_only_authenticated_opt_in_system_failures_to_fa
             normalize_capabilities(&realm.pep_registrations.registrations[0].capabilities);
         req.adapter_realm_id = Some(realm.id.clone());
         req.adapter_tenant_id = realm.tenant_id.clone();
-        let digest = pep_decision_cache_key(&req, &state.policy_revision())
-            .unwrap()
-            .digest;
+        let revision = request_policy_revision(&state, &req).await;
+        let digest = pep_decision_cache_key(&req, &revision).unwrap().digest;
         // Best-effort in production; ignore here so the poisoned-cache path is exercised below.
         let _ = state.decision_cache_put(digest, serde_json::json!({"bogus": true}), 60);
         assert!(matches!(
@@ -352,10 +352,11 @@ pub(super) async fn invalid_policy_bundle_stays_fail_closed_with_opt_in_allow() 
         .await
         .expect("broken bundle stored");
     // Drop the warm bundle cache so the broken row is actually loaded.
-    *state
+    state
         .policy_bundle_cache
         .write()
-        .unwrap_or_else(|e| e.into_inner()) = None;
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
     let req = request();
     let err = do_check(&state, &req).await.expect_err("broken bundle");
     assert!(
@@ -391,7 +392,7 @@ pub(super) async fn missing_mandatory_capability_stays_fail_closed_with_opt_in_a
         let response = do_check(&state, &req).await.expect("decision");
         assert_eq!(response.decision, "deny");
     }
-    assert!(cached_lifetime(&state, &req).is_some());
+    assert!(cached_lifetime(&state, &req).await.is_some());
 
     // The same decision needs `local_response` and cannot be reused by an
     // instance whose local registration lacks the capability.

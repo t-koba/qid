@@ -1,5 +1,5 @@
 use super::authzen::authenticate_authzen_adapter;
-use super::policy::load_policy_engine;
+use super::policy::load_effective_policy;
 use super::*;
 
 // ---------------------------------------------------------------------------
@@ -490,7 +490,7 @@ async fn do_authzen_search_subject<R: Repository>(
     candidates.truncate(fetch);
     #[cfg(test)]
     SEARCH_FETCH_COUNT.set(SEARCH_FETCH_COUNT.get() + candidates.len());
-    let policy_engine = load_policy_engine(state, &auth.realm_id).await?;
+    let policy_engine = load_effective_policy(state, &auth.realm_id).await?.engine;
     let engine = &policy_engine;
     let (ids, last_evaluated, complete) = stream_search_permits(
         &candidates,
@@ -579,7 +579,7 @@ async fn do_authzen_search_resource<R: Repository>(
     )?;
     let candidates = authzen_resource_candidates(&state.config, &auth.realm_id, &query.r#type);
     let start = pagination.start_index(&candidates);
-    let policy_engine = load_policy_engine(state, &auth.realm_id).await?;
+    let policy_engine = load_effective_policy(state, &auth.realm_id).await?.engine;
     let engine = &policy_engine;
     let (ids, last_evaluated, complete) = stream_search_permits(
         &candidates,
@@ -660,7 +660,7 @@ async fn do_authzen_search_action<R: Repository>(
     )?;
     let candidates = authzen_action_candidates(state, &auth.realm_id).await?;
     let start = pagination.start_index(&candidates);
-    let policy_engine = load_policy_engine(state, &auth.realm_id).await?;
+    let policy_engine = load_effective_policy(state, &auth.realm_id).await?.engine;
     let engine = &policy_engine;
     let (names, last_evaluated, complete) = stream_search_permits(
         &candidates,

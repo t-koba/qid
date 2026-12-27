@@ -14,6 +14,7 @@ description = "Admin REST API for qid identity platform"
 metrics.workspace = true
 qid-core.workspace = true
 qid-http.workspace = true
+qid-iga.workspace = true
 qid-observability.workspace = true
 qid-ops.workspace = true
 qid-policy.workspace = true

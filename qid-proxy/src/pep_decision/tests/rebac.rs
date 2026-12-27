@@ -1,4 +1,4 @@
-use super::super::policy::{fallback_bundle_for_realm, load_policy_engine, rebac_scope_for_realm};
+use super::super::policy::load_effective_policy;
 use super::*;
 
 pub(super) fn rebac_test_config() -> QidConfig {
@@ -13,38 +13,6 @@ pub(super) fn rebac_test_config() -> QidConfig {
         ]
     }))
     .expect("test config must deserialize")
-}
-
-#[test]
-pub(super) fn rebac_scope_uses_the_realm_tenant_and_falls_back_to_the_realm_id() {
-    let config = rebac_test_config();
-    for (realm, expected) in [
-        ("realm-a", "tenant-a"),
-        ("realm-b", "realm-b"),
-        ("unknown-realm", "unknown-realm"),
-    ] {
-        assert_eq!(rebac_scope_for_realm(&config, realm), expected, "{realm}");
-    }
-}
-
-#[test]
-pub(super) fn fallback_bundle_uses_realm_default_decision() {
-    let config = rebac_test_config();
-    let bundle = fallback_bundle_for_realm(&config, "realm-a").unwrap();
-    assert!(bundle.rules.is_empty());
-    assert_eq!(
-        bundle.default_decision,
-        qid_policy::Decision::StepUp,
-        "realm default must be honored, not silently denied"
-    );
-    let plain = fallback_bundle_for_realm(&config, "realm-b").unwrap();
-    assert_eq!(plain.default_decision, qid_policy::Decision::Deny);
-    let unknown = fallback_bundle_for_realm(&config, "unknown-realm").unwrap();
-    assert_eq!(unknown.default_decision, qid_policy::Decision::Deny);
-    assert!(
-        fallback_bundle_for_realm(&config, "realm-c").is_err(),
-        "unknown default_decision values must fail loudly"
-    );
 }
 
 #[tokio::test]
@@ -120,14 +88,87 @@ pub(super) async fn rebac_tenant_tuples_drive_pep_decisions_without_cross_tenant
             Decision::Deny
         };
         for _ in 0..2 {
-            let engine = load_policy_engine(&state, realm)
+            let snapshot = load_effective_policy(&state, realm)
                 .await
-                .expect("engine loads");
+                .expect("policy loads");
             assert_eq!(
-                engine.decide(&ctx).await.decision,
+                snapshot.engine.decide(&ctx).await.decision,
                 expected,
                 "{realm} stays isolated"
             );
         }
     }
+}
+
+#[tokio::test]
+pub(super) async fn pep_decisions_use_per_realm_revisions_and_cached_fallbacks() {
+    let config: QidConfig = serde_json::from_value(serde_json::json!({
+        "server": {"listen": "127.0.0.1:1", "public_base_url": "https://proxy.example.com"},
+        "realms": [
+            {"id": "realm-a", "issuer": "https://proxy.example.com/realm-a", "tenant_id": "tenant-a"},
+            {"id": "realm-b", "issuer": "https://proxy.example.com/realm-b", "tenant_id": "tenant-b",
+             "policy": {"default_decision": "step_up"}}
+        ]
+    }))
+    .expect("test config must deserialize");
+    let store = temp_file_repository().await;
+    store
+        .repo
+        .create_policy_bundle(&qid_core::models::PolicyBundle {
+            id: "bundle-a".to_string(),
+            realm_id: "realm-a".to_string(),
+            name: "bundle-a".to_string(),
+            source_hash: "sha256:test".to_string(),
+            compiled_json: serde_json::json!({
+                "version": "1",
+                "default_decision": "allow",
+                "rules": []
+            }),
+            version: 1,
+            active: true,
+        })
+        .await
+        .expect("policy bundle stored");
+    let signer = Arc::new(qid_crypto::LocalSigner::from_secret(
+        "test",
+        b"test-secret-for-per-realm-policy-revisions",
+    ));
+    let state = SharedState::new(
+        config,
+        Arc::new(store.repo.clone()),
+        signer,
+        serde_json::json!({}),
+    )
+    .expect("shared state");
+
+    let mut req_a = request();
+    req_a.adapter_realm_id = Some("realm-a".to_string());
+    req_a.adapter_tenant_id = Some("tenant-a".to_string());
+    let mut req_b = request();
+    req_b.adapter_realm_id = Some("realm-b".to_string());
+    req_b.adapter_tenant_id = Some("tenant-b".to_string());
+    req_b.adapter_capabilities.insert("challenge".to_string());
+
+    let a1 = do_check(&state, &req_a).await.expect("realm A decision");
+    let b1 = do_check(&state, &req_b)
+        .await
+        .expect("realm B fallback decision");
+    let a2 = do_check(&state, &req_a)
+        .await
+        .expect("realm A cached decision");
+    let b2 = do_check(&state, &req_b)
+        .await
+        .expect("realm B cached fallback decision");
+
+    assert_eq!(a1.decision, "allow");
+    assert_eq!(
+        b1.decision, "challenge",
+        "step_up reaches the wire as challenge"
+    );
+    assert!(!a1.policy_revision.is_empty());
+    assert!(!b1.policy_revision.is_empty());
+    assert_ne!(a1.policy_revision, b1.policy_revision);
+    assert_eq!(a1.policy_revision, a2.policy_revision);
+    assert_eq!(b1.policy_revision, b2.policy_revision);
+    assert_eq!(b2.decision, "challenge");
 }

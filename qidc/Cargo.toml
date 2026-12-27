@@ -20,6 +20,7 @@ clap = { workspace = true }
 qid-core = { workspace = true }
 qid-crypto = { workspace = true }
 qid-diagnostics = { workspace = true }
+qid-iga = { workspace = true }
 qid-ops = { workspace = true }
 qid-policy = { workspace = true }
 qid-risk = { workspace = true }

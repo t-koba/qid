@@ -92,13 +92,30 @@ pub(super) async fn state_with_bundle(
     }
 }
 
+/// Revision of the effective policy snapshot `do_check` resolves for a request.
+pub(super) async fn request_policy_revision(
+    state: &SharedState<qid_storage::FileRepository>,
+    req: &PepDecisionRequest,
+) -> String {
+    let realm = req
+        .adapter_realm_id
+        .as_deref()
+        .or_else(|| state.config.realms.first().map(|realm| realm.id.as_str()))
+        .unwrap_or_default();
+    super::super::policy::load_effective_policy(state, realm)
+        .await
+        .expect("policy snapshot")
+        .revision
+}
+
 /// How long the cached decision still lives, or `None` when the decision is
 /// not cached.
-pub(super) fn cached_lifetime(
+pub(super) async fn cached_lifetime(
     state: &SharedState<qid_storage::FileRepository>,
     req: &PepDecisionRequest,
 ) -> Option<std::time::Duration> {
-    let digest = pep_decision_cache_key(req, &state.policy_revision())
+    let revision = request_policy_revision(state, req).await;
+    let digest = pep_decision_cache_key(req, &revision)
         .expect("cache key")
         .digest;
     let cache = state.decision_cache.read().expect("cache lock");
@@ -129,7 +146,9 @@ pub(super) async fn registration_lifetimes_bound_cached_decisions_and_defaults_a
                 "the wire names the lifetime the registration asks for"
             );
         }
-        let remaining = cached_lifetime(&state, &req).expect("the decision is cached");
+        let remaining = cached_lifetime(&state, &req)
+            .await
+            .expect("the decision is cached");
         assert!(
             remaining <= std::time::Duration::from_millis(expected_ttl_ms),
             "{decision} lives for the registration's lifetime, not longer: {remaining:?}"
@@ -149,7 +168,7 @@ pub(super) async fn a_zero_negative_lifetime_keeps_the_negative_decision_out_of_
         assert!(!response.cacheable);
     }
     assert!(
-        cached_lifetime(&state, &req).is_none(),
+        cached_lifetime(&state, &req).await.is_none(),
         "a registration that names no negative lifetime keeps negative decisions out of the cache"
     );
 }

@@ -20,7 +20,7 @@ use qid_core::{
 
 use qid_observability::audit::{AuditExportOptions, export_jsonl};
 use qid_ops::{KeyRotationRequirement, KeyringInventoryRecord, plan_key_rotation};
-use qid_policy::{DecisionDetails, NativePolicyEngine, PolicyContext, PolicyEngine};
+use qid_policy::{DecisionDetails, PolicyContext, PolicyEngine};
 use qid_storage::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;

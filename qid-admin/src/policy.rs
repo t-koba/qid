@@ -77,35 +77,12 @@ async fn run_policy_simulation<R: Repository>(
     req: PolicySimulationRequest,
 ) -> QidResult<PolicySimulationResponse> {
     let ctx = policy_simulation_context(req)?;
-    let mut engine = NativePolicyEngine::new();
-    let active_bundle = state
-        .repo
-        .get_active_policy_bundle(&RealmId(realm.to_string()))
-        .await?;
-    let active_bundle_name = if let Some(bundle) = active_bundle {
-        let policy_bundle: qid_policy::PolicyBundle = serde_json::from_value(bundle.compiled_json)
-            .map_err(|e| QidError::Config {
-                message: format!("invalid policy bundle: {e}"),
-            })?;
-        let bundle_name = bundle.name;
-        engine.load(policy_bundle, bundle_name.clone());
-        Some(bundle_name)
-    } else {
-        engine.load(
-            qid_policy::PolicyBundle {
-                version: "1".to_string(),
-                rules: Vec::new(),
-                default_decision: qid_policy::Decision::Deny,
-            },
-            "default".to_string(),
-        );
-        None
-    };
+    let snapshot = qid_iga::load_effective_policy(state.repo.clone(), &state.config, realm).await?;
     Ok(PolicySimulationResponse {
         realm_id: realm.to_string(),
         dry_run: true,
-        active_bundle: active_bundle_name,
-        decision: engine.explain(&ctx).await,
+        active_bundle: snapshot.bundle_name,
+        decision: snapshot.engine.explain(&ctx).await,
     })
 }
 
@@ -129,4 +106,40 @@ fn policy_simulation_context(req: PolicySimulationRequest) -> QidResult<PolicyCo
         resource_action: Some(req.action),
         pep_registration: req.pep_registration.clone(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qid_core::state::SharedState;
+    use qid_crypto::LocalSigner;
+    use qid_storage::FileRepository;
+
+    #[tokio::test]
+    async fn simulation_uses_realm_fallback_default_without_active_bundle() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store_path = dir.path().join("store.json");
+        let repo = FileRepository::new(store_path.to_str().expect("valid temp path"))
+            .await
+            .expect("file repository");
+        let mut config = qid_core::test_helpers::test_config();
+        config.realms[0].policy.default_decision = "step_up".to_string();
+        let signer = Arc::new(LocalSigner::from_secret(
+            "test",
+            b"test-secret-for-policy-simulation",
+        ));
+        let state = SharedState::new(config, Arc::new(repo), signer, serde_json::json!({}))
+            .expect("shared state");
+        let req: PolicySimulationRequest = serde_json::from_value(serde_json::json!({
+            "subject": "alice@example.com",
+            "action": "document.read"
+        }))
+        .expect("simulation request");
+
+        let response = run_policy_simulation(&state, "test", req)
+            .await
+            .expect("simulation");
+        assert_eq!(response.active_bundle, None);
+        assert_eq!(response.decision.decision, qid_policy::Decision::StepUp);
+    }
 }

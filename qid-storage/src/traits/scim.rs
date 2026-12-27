@@ -207,9 +207,13 @@ pub struct ScimMutationResult<T> {
     pub changed: bool,
 }
 
+/// Evaluated synchronously while storage serializes the mutation (under the File
+/// store lock / SQL transaction); must not block, wait, or call back into storage.
 pub type ScimMutator<'a, T> = Box<dyn FnOnce(&T) -> QidResult<ScimMutation<T>> + Send + 'a>;
 
-/// A condition evaluated against the current row while storage serializes deletion.
+/// A condition evaluated against the current row while storage serializes deletion
+/// (under the File store lock / SQL transaction); must not block, wait, or call
+/// back into storage.
 pub type ScimDeleteCondition<'a, T> = Box<dyn FnOnce(&T) -> Result<(), &'static str> + Send + 'a>;
 
 /// The outcome of an atomic SCIM delete with a caller-defined condition.

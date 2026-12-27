@@ -347,6 +347,12 @@ impl FileRepository {
 
     // Keep tentative changes private until persistence or rollback, even if
     // the request is cancelled. A read-only outcome has no undo operation.
+    // Lock order is save_lock -> store. The change closure is synchronous and
+    // must not block, wait, or call back into storage. The spawned persistence
+    // task holds the guards and awaits only encode plus
+    // write_store_content_locked (blocking-pool fs write / tokio rename),
+    // never reacquiring store or save locks, so holders progress independently
+    // of lock waiters.
     async fn commit_change<T, U>(
         &self,
         change: impl FnOnce(&mut Store) -> QidResult<(T, Option<U>)> + Send,

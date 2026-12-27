@@ -16,6 +16,25 @@ use std::time::Duration;
 
 const STEP_TIMEOUT: Duration = Duration::from_secs(30);
 
+// Conditions run synchronously under storage serialization. Blocking one on an
+// executor worker can starve the runtime that must release the storage lock;
+// a dedicated runtime on a blocking-pool thread blocks sacrificially instead.
+fn run_on_dedicated_thread<Fut>(
+    make_fut: impl FnOnce() -> Fut + Send + 'static,
+) -> tokio::task::JoinHandle<Fut::Output>
+where
+    Fut: Future + Send + 'static,
+    Fut::Output: Send + 'static,
+{
+    tokio::task::spawn_blocking(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("dedicated test runtime");
+        rt.block_on(make_fut())
+    })
+}
+
 async fn with_step_timeout<T>(step: &'static str, future: impl Future<Output = T>) -> T {
     tokio::time::timeout(STEP_TIMEOUT, future)
         .await
@@ -354,7 +373,7 @@ async fn exercise_device_delete_update_interleaving(repo: &Arc<AnyRepository>, i
     let (release_condition_tx, release_condition_rx) = std::sync::mpsc::channel();
     let expected = initial.clone();
     let delete_repo = repo.clone();
-    let mut delete_task = tokio::spawn(async move {
+    let mut delete_task = run_on_dedicated_thread(move || async move {
         let id = expected.id.clone();
         delete_repo
             .delete_scim_device_if(
@@ -433,7 +452,7 @@ async fn exercise_subscription_delete_update_interleaving(repo: &Arc<AnyReposito
     let (release_condition_tx, release_condition_rx) = std::sync::mpsc::channel();
     let expected = initial.clone();
     let delete_repo = repo.clone();
-    let mut delete_task = tokio::spawn(async move {
+    let mut delete_task = run_on_dedicated_thread(move || async move {
         let id = expected.id.clone();
         delete_repo
             .delete_scim_event_subscription_if(
@@ -519,7 +538,7 @@ macro_rules! exercise_update_race {
         let replacement = next.clone();
         let (inside_tx, inside_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let winner = tokio::spawn(async move {
+        let winner = run_on_dedicated_thread(move || async move {
             let id = expected.id.clone();
             winner_repo
                 .$mutate(

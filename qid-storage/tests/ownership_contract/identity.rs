@@ -505,6 +505,14 @@ async fn audit_chain_integrity_holds_in_both_backends() {
 }
 
 #[tokio::test]
+async fn realm_record_counts_hold_in_both_backends() {
+    let sql = support::sql_repo().await;
+    contracts::assert_realm_record_counts(&sql).await;
+    let file = support::file_repo("ownership-contract-realm-counts").await;
+    contracts::assert_realm_record_counts(&file).await;
+}
+
+#[tokio::test]
 async fn backend_list_ordering_holds_in_both_backends() {
     let sql = support::sql_repo().await;
     contracts::assert_backend_list_ordering(&sql).await;

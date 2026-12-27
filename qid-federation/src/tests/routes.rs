@@ -279,6 +279,13 @@ impl AuditRepository for FailingTrustChainAuditRepo {
         unreachable!("not used by trust-chain validation")
     }
 
+    async fn count_audit_events(
+        &self,
+        _realm_id: &qid_core::tenant::RealmId,
+    ) -> qid_core::QidResult<u64> {
+        unreachable!("not used by trust-chain validation")
+    }
+
     async fn audit_retention_snapshot(
         &self,
         _realm_id: Option<&qid_core::tenant::RealmId>,

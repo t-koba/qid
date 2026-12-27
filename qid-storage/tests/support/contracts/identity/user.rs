@@ -198,3 +198,118 @@ where
     assert!(stored.email_verified);
     assert_eq!(stored.display_name.as_deref(), Some("Alice (renamed)"));
 }
+
+/// Realm-scoped counts are exact at any size and follow insertions and deletions.
+pub async fn assert_realm_record_counts<R>(repo: &R)
+where
+    R: RealmRepository + UserRepository + ClientRepository + AuditRepository,
+{
+    use qid_core::models::{AuditEvent, User};
+    use qid_core::test_helpers::sample_cross_realm_client;
+
+    let realm = RealmId("realm-record-counts".to_string());
+    let other_realm = RealmId("realm-record-counts-other".to_string());
+    for (tenant, realm_id, issuer) in [
+        (
+            "tenant-record-counts",
+            &realm,
+            "https://record-counts.example.com",
+        ),
+        (
+            "tenant-record-counts-other",
+            &other_realm,
+            "https://record-counts-other.example.com",
+        ),
+    ] {
+        repo.create_realm(&TenantId(tenant.to_string()), realm_id, issuer, None)
+            .await
+            .expect("create record-counts realm failed");
+    }
+    let assert_counts = async |realm: &RealmId, users: u64, clients: u64, audit: u64| {
+        assert_eq!(
+            repo.count_users(realm).await.expect("count users failed"),
+            users,
+            "user count for {}",
+            realm.0
+        );
+        assert_eq!(
+            repo.count_clients(realm)
+                .await
+                .expect("count clients failed"),
+            clients,
+            "client count for {}",
+            realm.0
+        );
+        assert_eq!(
+            repo.count_audit_events(realm)
+                .await
+                .expect("count audit events failed"),
+            audit,
+            "audit count for {}",
+            realm.0
+        );
+    };
+    assert_counts(&realm, 0, 0, 0).await;
+    assert_counts(&other_realm, 0, 0, 0).await;
+
+    for (id, realm_id) in [
+        ("count-user-a", &realm),
+        ("count-user-b", &realm),
+        ("count-user-other", &other_realm),
+    ] {
+        repo.create_user(&User {
+            id: id.to_string(),
+            realm_id: realm_id.0.clone(),
+            email: Some(format!("{id}@example.com")),
+            email_verified: false,
+            display_name: None,
+            failed_login_attempts: 0,
+            locked_until: None,
+            org: None,
+        })
+        .await
+        .expect("create record-counts user failed");
+    }
+    for (id, realm_id) in [
+        ("count-client-a", &realm),
+        ("count-client-b", &realm),
+        ("count-client-other", &other_realm),
+    ] {
+        repo.create_client(&sample_cross_realm_client(id, &realm_id.0, id))
+            .await
+            .expect("create record-counts client failed");
+    }
+    for (id, realm_id) in [
+        ("count-audit-a", Some(realm.0.clone())),
+        ("count-audit-b", Some(realm.0.clone())),
+        ("count-audit-other", Some(other_realm.0.clone())),
+        ("count-audit-global", None),
+    ] {
+        repo.append_audit_event(&AuditEvent {
+            id: id.to_string(),
+            realm_id,
+            actor: "admin@example.com".to_string(),
+            action: "count.test".to_string(),
+            target_type: "test".to_string(),
+            target_id: id.to_string(),
+            reason: "count fixture".to_string(),
+            metadata_json: serde_json::json!({}),
+            created_at: 1_700_000_000,
+            previous_hash: None,
+            event_hash: None,
+        })
+        .await
+        .expect("append record-counts audit event failed");
+    }
+    assert_counts(&realm, 2, 2, 2).await;
+    assert_counts(&other_realm, 1, 1, 1).await;
+
+    repo.delete_user("count-user-a", Some(realm.as_str()))
+        .await
+        .expect("delete record-counts user failed");
+    repo.delete_client(&realm, "count-client-a")
+        .await
+        .expect("delete record-counts client failed");
+    assert_counts(&realm, 1, 1, 2).await;
+    assert_counts(&other_realm, 1, 1, 1).await;
+}

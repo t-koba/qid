@@ -223,6 +223,7 @@ delegate!(UserRepository {
     list_user_ids_after(&self, realm_id: &qid_core::tenant::RealmId, after_id: Option<&str>, limit: usize) -> QidResult<Vec<String>>;
     list_user_emails_after(&self, realm_id: &qid_core::tenant::RealmId, after_id: Option<&str>, limit: usize) -> QidResult<Vec<String>>;
     list_users_page(&self, realm_id: &qid_core::tenant::RealmId, offset: usize, limit: usize) -> QidResult<Vec<qid_core::models::User>>;
+    count_users(&self, realm_id: &qid_core::tenant::RealmId) -> QidResult<u64>;
     delete_user(&self, id: &str, realm: Option<&str>) -> QidResult<()>;
     update_user(&self, realm: &str, id: &str, patch: UserPatch) -> QidResult<(qid_core::models::User, qid_core::models::User)>;
     store_password_credential(&self, cred: &qid_core::models::PasswordCredential) -> QidResult<()>;
@@ -238,6 +239,7 @@ delegate!(ClientRepository {
     find_clients_by_client_id(&self, realm_ids: &[qid_core::tenant::RealmId], client_id: &str) -> QidResult<Vec<qid_core::models::Client>>;
     list_clients(&self, realm_id: &qid_core::tenant::RealmId) -> QidResult<Vec<qid_core::models::Client>>;
     list_clients_page(&self, realm_id: &qid_core::tenant::RealmId, offset: usize, limit: usize) -> QidResult<Vec<qid_core::models::Client>>;
+    count_clients(&self, realm_id: &qid_core::tenant::RealmId) -> QidResult<u64>;
     delete_client(&self, realm_id: &qid_core::tenant::RealmId, id: &str) -> QidResult<()>;
 });
 
@@ -323,6 +325,7 @@ delegate!(PolicyRepository {
 delegate!(AuditRepository {
     append_audit_event(&self, event: &qid_core::models::AuditEvent) -> QidResult<()>;
     list_audit_events(&self, realm_id: Option<&qid_core::tenant::RealmId>, limit: usize) -> QidResult<Vec<qid_core::models::AuditEvent>>;
+    count_audit_events(&self, realm_id: &qid_core::tenant::RealmId) -> QidResult<u64>;
     audit_retention_snapshot(&self, realm_id: Option<&qid_core::tenant::RealmId>) -> QidResult<Vec<qid_core::models::AuditEvent>>;
     verify_audit_chain(&self, realm_id: Option<&qid_core::tenant::RealmId>) -> QidResult<qid_core::models::AuditChainVerification>;
     set_audit_retention_config(&self, config: &qid_core::models::AuditRetentionConfig) -> QidResult<()>;

@@ -100,6 +100,8 @@ pub trait AuditRepository: Send + Sync + 'static {
         realm_id: Option<&RealmId>,
         limit: usize,
     ) -> QidResult<Vec<AuditEvent>>;
+    /// Number of audit events in the realm.
+    async fn count_audit_events(&self, realm_id: &RealmId) -> QidResult<u64>;
     /// Return all events in the realm (or all realms for `None`), oldest first.
     /// This uncapped snapshot is for retention archiving, not recent-event exports.
     async fn audit_retention_snapshot(

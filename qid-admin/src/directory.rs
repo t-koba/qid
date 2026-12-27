@@ -127,6 +127,221 @@ pub(crate) async fn delete_realm<R: Repository>(
     .await
 }
 
+// ── Admin overview ────────────────────────────────────────────────────────────
+
+pub(crate) async fn overview<R: Repository>(
+    State(state): State<Arc<SharedState<R>>>,
+    headers: HeaderMap,
+    Path(realm): Path<String>,
+) -> impl IntoResponse {
+    let (_admin, _elevation) = admin_read!(state, &headers, Perm::DirectoryAdmin, Some(&realm));
+    let realm_id = RealmId(realm.clone());
+    let issuer = match state.repo.get_realm_issuer(&realm_id).await {
+        Ok(issuer) => issuer,
+        Err(e) => return qid_http::error_response(e),
+    };
+    let users = match state.repo.count_users(&realm_id).await {
+        Ok(count) => count,
+        Err(e) => return qid_http::error_response(e),
+    };
+    let clients = match state.repo.count_clients(&realm_id).await {
+        Ok(count) => count,
+        Err(e) => return qid_http::error_response(e),
+    };
+    let audit = if authorize_admin(
+        &state,
+        &headers,
+        Perm::AuditRead,
+        &state.config.admin.security,
+        Some(&realm),
+    )
+    .await
+    .is_ok()
+    {
+        let total = match state.repo.count_audit_events(&realm_id).await {
+            Ok(count) => count,
+            Err(e) => return qid_http::error_response(e),
+        };
+        let events = match state.repo.list_audit_events(Some(&realm_id), 10).await {
+            Ok(events) => events,
+            Err(e) => return qid_http::error_response(e),
+        };
+        Some((total, events))
+    } else {
+        None
+    };
+    let mut body = serde_json::json!({
+        "realm_id": realm,
+        "issuer": issuer,
+        "users": users,
+        "clients": clients,
+    });
+    if let Some((total, events)) = audit {
+        let recent: Vec<serde_json::Value> = events
+            .into_iter()
+            .map(|event| audit_event_json(event, true))
+            .collect();
+        body["audit_total"] = serde_json::json!(total);
+        body["recent_audit_events"] = serde_json::json!(recent);
+    }
+    (StatusCode::OK, Json(body)).into_response()
+}
+
+const ADMIN_UI_HTML: &str = r##"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>qid Admin Overview</title>
+</head>
+<body>
+<h1>qid Admin Overview</h1>
+<form id="overview-form">
+  <label for="realm">Realm</label>
+  <input id="realm" name="realm" type="text" autocomplete="off">
+  <button type="submit">Load overview</button>
+</form>
+<p id="status" role="status"></p>
+<div id="overview"></div>
+<script nonce="__QID_CSP_NONCE__">
+(function () {
+  'use strict';
+  var form = document.getElementById('overview-form');
+  var realmInput = document.getElementById('realm');
+  var statusEl = document.getElementById('status');
+  var overviewEl = document.getElementById('overview');
+
+  function clear(node) {
+    while (node.firstChild) {
+      node.removeChild(node.firstChild);
+    }
+  }
+
+  function showError(error) {
+    clear(overviewEl);
+    statusEl.textContent = error && error.message ? error.message : String(error);
+  }
+
+  function line(parent, label, value) {
+    var row = document.createElement('p');
+    var strong = document.createElement('strong');
+    strong.textContent = label + ': ';
+    row.appendChild(strong);
+    row.appendChild(document.createTextNode(value === null || value === undefined ? 'null' : String(value)));
+    parent.appendChild(row);
+  }
+
+  async function readResponse(response) {
+    var text = await response.text();
+    if (!response.ok) {
+      throw new Error(response.status + ' ' + (response.statusText || '') + (text ? ': ' + text : ''));
+    }
+    return JSON.parse(text);
+  }
+
+  async function loadOverview(realm) {
+    clear(overviewEl);
+    statusEl.textContent = 'Loading...';
+    try {
+      var elevationResponse = await fetch(
+        '/admin/api/v1/' + encodeURIComponent(realm) + '/elevation',
+        {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'x-qid-admin-reason': 'admin-overview' }
+        }
+      );
+      var elevation = await readResponse(elevationResponse);
+      if (!elevation.admin_session_id) {
+        throw new Error('elevation response did not include admin_session_id');
+      }
+      var overviewResponse = await fetch(
+        '/admin/api/v1/' + encodeURIComponent(realm) + '/overview',
+        { headers: { 'x-qid-admin-session-id': elevation.admin_session_id } }
+      );
+      var data = await readResponse(overviewResponse);
+      statusEl.textContent = '';
+      line(overviewEl, 'Realm', data.realm_id);
+      line(overviewEl, 'Issuer', data.issuer);
+      line(overviewEl, 'Users', data.users);
+      line(overviewEl, 'Clients', data.clients);
+      if (Object.prototype.hasOwnProperty.call(data, 'audit_total')) {
+        line(overviewEl, 'Audit total', data.audit_total);
+        var list = document.createElement('ul');
+        var events = Array.isArray(data.recent_audit_events) ? data.recent_audit_events : [];
+        if (events.length === 0) {
+          var empty = document.createElement('li');
+          empty.textContent = 'No recent audit events.';
+          list.appendChild(empty);
+        } else {
+          events.forEach(function (event) {
+            var item = document.createElement('li');
+            item.textContent = String(event.action) + ' - ' + String(event.actor) + ' - ' + String(event.created_at);
+            list.appendChild(item);
+          });
+        }
+        overviewEl.appendChild(list);
+      } else {
+        var note = document.createElement('p');
+        note.textContent = 'Audit events are not shown for your role.';
+        overviewEl.appendChild(note);
+      }
+    } catch (error) {
+      showError(error);
+    }
+  }
+
+  form.addEventListener('submit', function (event) {
+    event.preventDefault();
+    var realm = realmInput.value.trim();
+    if (!realm) {
+      showError(new Error('Enter a realm.'));
+      return;
+    }
+    loadOverview(realm);
+  });
+})();
+</script>
+</body>
+</html>
+"##;
+
+pub(crate) async fn admin_ui() -> impl IntoResponse {
+    // The production CSP layer inserts `script-src 'none'` only when a handler
+    // sets no policy (qid-http csp_headers_layer), so this page owns a
+    // per-response nonce policy like the self-contained sign-in pages do.
+    let nonce = hex::nonce();
+    let page = ADMIN_UI_HTML.replace("__QID_CSP_NONCE__", &nonce);
+    let csp = format!(
+        "default-src 'none'; script-src 'nonce-{nonce}'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+    );
+    let mut response = axum::response::Html(page).into_response();
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    if let Ok(value) = axum::http::HeaderValue::from_str(&csp) {
+        response
+            .headers_mut()
+            .insert(axum::http::header::CONTENT_SECURITY_POLICY, value);
+    }
+    response
+}
+
+mod hex {
+    use rand::RngCore;
+
+    /// 32 random bytes as lowercase hex: a CSP `nonce` value.
+    pub(crate) fn nonce() -> String {
+        let mut bytes = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut bytes);
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for byte in bytes {
+            out.push_str(&format!("{byte:02x}"));
+        }
+        out
+    }
+}
+
 // ── User handlers ─────────────────────────────────────────────────────────────
 
 #[derive(Deserialize)]

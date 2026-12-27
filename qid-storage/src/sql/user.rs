@@ -168,6 +168,15 @@ impl UserRepository for SqlRepository {
         rows.into_iter().map(User::try_from).collect()
     }
 
+    async fn count_users(&self, realm_id: &RealmId) -> QidResult<u64> {
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE realm_id = $1")
+            .bind(realm_id.as_str())
+            .fetch_one(&self.pool)
+            .await
+            .map_err(storage_to_qid_error)?;
+        Ok(count as u64)
+    }
+
     async fn delete_user(&self, id: &str, realm: Option<&str>) -> QidResult<()> {
         let mut tx = self.pool.begin().await.map_err(storage_to_qid_error)?;
         if let Some(realm) = realm {

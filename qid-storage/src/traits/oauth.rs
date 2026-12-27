@@ -133,6 +133,8 @@ pub trait ClientRepository: Send + Sync + 'static {
         offset: usize,
         limit: usize,
     ) -> QidResult<Vec<Client>>;
+    /// Number of clients in the realm.
+    async fn count_clients(&self, realm_id: &RealmId) -> QidResult<u64>;
     /// Delete only a client in this realm and end the credentials and pending
     /// grants that use its public client id in the same realm: refresh families
     /// and access tokens are revoked, while authorization codes and PAR requests

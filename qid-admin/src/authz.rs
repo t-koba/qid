@@ -21,10 +21,12 @@ where
     R: Repository,
 {
     Router::new()
+        .route("/admin/ui", get(admin_ui))
         .route(
             "/admin/api/v1/:realm/elevation",
             post(crate::elevation::exchange::<R>),
         )
+        .route("/admin/api/v1/:realm/overview", get(overview::<R>))
         .route(
             "/admin/api/v1/breakglass/sessions/:session_id/revoke",
             post(breakglass_revoke_session::<R>),

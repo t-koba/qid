@@ -152,6 +152,9 @@ impl UserRepository for FakeReadRepo {
     async fn list_users_page(&self, _: &RealmId, _: usize, _: usize) -> QidResult<Vec<User>> {
         unreachable!()
     }
+    async fn count_users(&self, _: &RealmId) -> QidResult<u64> {
+        unreachable!()
+    }
     async fn delete_user(&self, _: &str, _: Option<&str>) -> QidResult<()> {
         unreachable!()
     }

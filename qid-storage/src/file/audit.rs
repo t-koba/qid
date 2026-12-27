@@ -54,6 +54,11 @@ impl AuditRepository for FileRepository {
         Ok(events)
     }
 
+    async fn count_audit_events(&self, realm_id: &RealmId) -> QidResult<u64> {
+        let store = self.store.read().await;
+        Ok(scoped_audit_events(&store.audit_events, Some(realm_id)).count() as u64)
+    }
+
     async fn audit_retention_snapshot(
         &self,
         realm_id: Option<&RealmId>,

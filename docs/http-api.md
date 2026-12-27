@@ -526,13 +526,30 @@ an approval and does not bypass mutation authorization. Protected mutations stil
 require their configured reason and, when enabled, a valid
 `x-qid-admin-approval-id`; their existing approval-consumption rules are unchanged.
 
-qid exposes the protected admin operations API; it does not ship an embedded browser admin UI.
+### Admin overview
+
+`GET /admin/ui` serves a self-contained HTML page with no external assets. The shell
+itself requires no authentication because it contains no data. An administrator enters
+a realm and clicks **Load overview**; the page calls
+`POST /admin/api/v1/:realm/elevation` with the browser-session cookie and
+`x-qid-admin-reason: admin-overview`, then calls `GET /admin/api/v1/:realm/overview`
+with the returned `admin_session_id`. Server data is rendered as text only.
+
+`GET /admin/api/v1/:realm/overview` is read-only and requires `DirectoryAdmin`
+(`directory.admin`). It returns `realm_id`, `issuer` (`null` when absent), `users` and
+`clients` exact counts for the realm. When the administrator also has `AuditRead`
+(`auditor` or `security.admin`), the response includes `audit_total` and
+`recent_audit_events` (at most the 10 most recent events); otherwise both keys are
+omitted. Authorization failure for audit never fails the overview itself. No reason
+header is required for this read.
 
 ### Routes
 
 | Method | Path | Notes |
 | --- | --- | --- |
 | `POST` | `/admin/api/v1/:realm/elevation` | Exchange a stored browser session for a bounded admin elevation. |
+| `GET` | `/admin/ui` | Admin overview HTML page (no data, no authentication required). |
+| `GET` | `/admin/api/v1/:realm/overview` | Realm issuer, exact user/client counts, and audit summary. Requires `DirectoryAdmin`; audit fields only with `AuditRead`. |
 | `POST` | `/admin/api/v1/breakglass/sessions/:session_id/revoke` | Revoke break-glass session. |
 | `POST` | `/admin/api/v1/key-rotation/plan` | Admin key rotation planning. |
 | `POST` | `/admin/api/v1/:realm/policy/simulate` | Simulate policy. |

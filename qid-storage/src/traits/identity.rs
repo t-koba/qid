@@ -99,6 +99,8 @@ pub trait UserRepository: Send + Sync + 'static {
         offset: usize,
         limit: usize,
     ) -> QidResult<Vec<User>>;
+    /// Number of users in the realm.
+    async fn count_users(&self, realm_id: &RealmId) -> QidResult<u64>;
     /// Delete a user and their live authentication state atomically, including
     /// codes/families bound to their sessions and tokens in those families.
     /// Preserve unrelated subjects, pending unowned grants and audit history.

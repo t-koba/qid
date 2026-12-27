@@ -156,7 +156,7 @@ pub(crate) fn audit_export_options(query: &AuditQuery) -> AuditExportOptions {
     }
 }
 
-fn audit_event_json(event: AuditEvent, include_metadata: bool) -> serde_json::Value {
+pub(crate) fn audit_event_json(event: AuditEvent, include_metadata: bool) -> serde_json::Value {
     serde_json::json!({
         "id": event.id,
         "realm_id": event.realm_id,

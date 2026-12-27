@@ -240,6 +240,15 @@ impl ClientRepository for FileRepository {
         Ok(clients.into_iter().skip(offset).take(limit).collect())
     }
 
+    async fn count_clients(&self, realm_id: &RealmId) -> QidResult<u64> {
+        let store = self.store.read().await;
+        Ok(store
+            .clients
+            .values()
+            .filter(|client| client.realm_id == realm_id.0)
+            .count() as u64)
+    }
+
     async fn delete_client(&self, realm_id: &RealmId, id: &str) -> QidResult<()> {
         let (realm_id, id) = (realm_id.clone(), id.to_owned());
         let immediate = self.flush_mode == FileFlushMode::Immediate;

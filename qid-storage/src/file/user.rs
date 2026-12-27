@@ -80,6 +80,15 @@ impl UserRepository for FileRepository {
             .collect())
     }
 
+    async fn count_users(&self, realm_id: &RealmId) -> QidResult<u64> {
+        let store = self.store.read().await;
+        Ok(store
+            .users
+            .values()
+            .filter(|record| record.realm_id == realm_id.0)
+            .count() as u64)
+    }
+
     async fn delete_user(&self, id: &str, realm: Option<&str>) -> QidResult<()> {
         let guard = match self.flush_mode {
             FileFlushMode::Immediate => Some(self.save_lock.clone().lock_owned().await),

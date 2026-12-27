@@ -36,6 +36,16 @@ impl AuditRepository for SqlRepository {
         Ok(rows.into_iter().map(Into::into).collect())
     }
 
+    async fn count_audit_events(&self, realm_id: &RealmId) -> QidResult<u64> {
+        let count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM audit_events WHERE realm_id = $1")
+                .bind(realm_id.as_str())
+                .fetch_one(&self.pool)
+                .await
+                .map_err(storage_to_qid_error)?;
+        Ok(count as u64)
+    }
+
     async fn audit_retention_snapshot(
         &self,
         realm_id: Option<&RealmId>,

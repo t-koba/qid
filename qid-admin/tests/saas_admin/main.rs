@@ -9,9 +9,8 @@ use http_body_util::BodyExt;
 use qid_core::{
     config::{SamlProtocolConfig, SamlServiceProviderConfig},
     models::{
-        Admin, AdminApproval, AdminElevation, AuditEvent, Client, ClientType, CustomDomain,
-        PolicyBundle, ServiceAccount, Session, User, default_client_jwks,
-        default_token_endpoint_auth_method,
+        Admin, AdminApproval, AdminElevation, Client, ClientType, CustomDomain, PolicyBundle,
+        ServiceAccount, Session, User, default_client_jwks, default_token_endpoint_auth_method,
     },
     state::SharedState,
     tenant::{RealmId, TenantId},
@@ -149,23 +148,6 @@ fn admin_get_request(uri: &str) -> Request<Body> {
         .uri(uri)
         .header("x-qid-admin-actor", "admin@example.com")
         .header("x-qid-admin-roles", "tenant.owner")
-        .header("x-qid-admin-acr", "phr")
-        .header("x-qid-admin-amr", "webauthn")
-        .header(
-            "x-qid-admin-elevation-expires-at",
-            (qid_core::util::now_seconds() + 60).to_string(),
-        )
-        .header("x-qid-admin-session-id", "admin-session-1")
-        .body(Body::empty())
-        .unwrap()
-}
-
-fn platform_admin_get_request(uri: &str) -> Request<Body> {
-    Request::builder()
-        .method(Method::GET)
-        .uri(uri)
-        .header("x-qid-admin-actor", "admin@example.com")
-        .header("x-qid-admin-roles", "platform.admin")
         .header("x-qid-admin-acr", "phr")
         .header("x-qid-admin-amr", "webauthn")
         .header(

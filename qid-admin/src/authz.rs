@@ -21,12 +21,10 @@ where
     R: Repository,
 {
     Router::new()
-        .route("/admin/ui", get(admin_ui))
         .route(
             "/admin/api/v1/:realm/elevation",
             post(crate::elevation::exchange::<R>),
         )
-        .route("/admin/api/v1/ui/dashboard", get(admin_dashboard::<R>))
         .route(
             "/admin/api/v1/breakglass/sessions/:session_id/revoke",
             post(breakglass_revoke_session::<R>),
@@ -249,7 +247,6 @@ pub(crate) enum AdminPermission {
     SecurityAdmin,
     AuditRead,
     TenantAdmin,
-    PlatformAdmin,
     PlatformSecurityAdmin,
     PlatformAuditRead,
     BreakGlass,
@@ -326,7 +323,6 @@ pub(crate) fn role_allows(
         AdminPermission::SecurityAdmin => role == "security.admin",
         AdminPermission::AuditRead => role == "auditor" || role == "security.admin",
         AdminPermission::TenantAdmin => role == "app.admin" || role == "realm.admin",
-        AdminPermission::PlatformAdmin => role == "platform.admin",
         AdminPermission::PlatformSecurityAdmin => {
             role == "platform.admin" || role == "platform.security.admin"
         }

@@ -526,13 +526,13 @@ an approval and does not bypass mutation authorization. Protected mutations stil
 require their configured reason and, when enabled, a valid
 `x-qid-admin-approval-id`; their existing approval-consumption rules are unchanged.
 
+qid exposes the protected admin operations API; it does not ship an embedded browser admin UI.
+
 ### Routes
 
 | Method | Path | Notes |
 | --- | --- | --- |
 | `POST` | `/admin/api/v1/:realm/elevation` | Exchange a stored browser session for a bounded admin elevation. |
-| `GET` | `/admin/ui` | Basic admin UI. |
-| `GET` | `/admin/api/v1/ui/dashboard` | Dashboard data. |
 | `POST` | `/admin/api/v1/breakglass/sessions/:session_id/revoke` | Revoke break-glass session. |
 | `POST` | `/admin/api/v1/key-rotation/plan` | Admin key rotation planning. |
 | `POST` | `/admin/api/v1/:realm/policy/simulate` | Simulate policy. |

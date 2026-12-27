@@ -3,7 +3,7 @@ use axum::{
     Json, Router,
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode, header::CONTENT_TYPE},
-    response::{Html, IntoResponse},
+    response::IntoResponse,
     routing::{delete, get, post, put},
 };
 use qid_core::{

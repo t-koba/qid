@@ -74,14 +74,15 @@ fn eval_text(ctx: &Ctx, source: &str) -> Result<String, String> {
         .map_err(|e| js_err(ctx, e))
 }
 
-fn pump(ctx: &Ctx) {
-    while ctx.execute_pending_job() {}
+fn pump(ctx: &Ctx) -> Result<(), String> {
+    ctx.drain_jobs()
+        .map_err(|error| format!("JavaScript promise job failed: {error:?}"))
 }
 
 fn wait_for_text(ctx: &Ctx, expression: &str, needle: &str, label: &str) -> Result<String, String> {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
-        pump(ctx);
+        pump(ctx)?;
         let value = eval_text(ctx, expression)?;
         if value.contains(needle) {
             return Ok(value);
@@ -271,7 +272,7 @@ pub(crate) fn run_page_journey(
         eval_run(&ctx, "__dispatch('passkey-signin', 'click')")?;
         let overview_text =
             wait_for_text(&ctx, "__text('overview')", "Realm: ", "rendered overview")?;
-        pump(&ctx);
+        pump(&ctx)?;
         let requests: Vec<RecordedRequest> =
             serde_json::from_str(&eval_text(&ctx, "__requestsJson()")?)
                 .map_err(|e| format!("recorded requests must parse: {e}"))?;

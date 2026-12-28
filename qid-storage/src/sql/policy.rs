@@ -181,7 +181,7 @@ impl PolicyRepository for SqlRepository {
             }
         }
         if changed {
-            Self::append_audit_event_in(&mut *tx, &audit_event).await?;
+            Self::append_audit_event_in(&mut tx, &audit_event).await?;
         }
         tx.commit().await.map_err(storage_to_qid_error)?;
         Ok((next, changed))

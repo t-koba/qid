@@ -4,7 +4,7 @@ use anyhow::Context;
 use qid_core::config::QidConfig;
 use qid_core::state::SharedState;
 use qid_diagnostics::{CheckItem, CheckStatus, check_storage_saas_with_repo};
-use qid_storage::AnyRepository;
+use qid_storage::{AnyRepository, FileFlushMode};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -18,9 +18,9 @@ use crate::{
     AppState, compose_notification_transport, log_and_reject_diagnostic_checks, state_dir,
 };
 
-pub(crate) async fn initialize_storage(
+pub(crate) async fn connect_storage(
     config: &QidConfig,
-    primary_config_path: &Path,
+    file_mode: FileFlushMode,
 ) -> anyhow::Result<Arc<AnyRepository>> {
     let storage_url = config
         .storage
@@ -28,11 +28,18 @@ pub(crate) async fn initialize_storage(
         .resolve_url_or("sqlite:qid.db")
         .context("failed to resolve storage URL")?;
     warn_when_file_storage_uses_distributed_cache(config, &storage_url);
-    let repo = Arc::new(
-        AnyRepository::connect_with_file_flush_mode(&storage_url, file_flush_mode(config)?)
+    Ok(Arc::new(
+        AnyRepository::connect_with_file_flush_mode(&storage_url, file_mode)
             .await
             .context("failed to connect to storage")?,
-    );
+    ))
+}
+
+pub(crate) async fn initialize_storage(
+    config: &QidConfig,
+    primary_config_path: &Path,
+) -> anyhow::Result<Arc<AnyRepository>> {
+    let repo = connect_storage(config, file_flush_mode(config)?).await?;
     seed_configured_realms_and_clients(&repo, config, primary_config_path)
         .await
         .context("failed to seed configured realms and clients")?;

@@ -434,6 +434,7 @@ async fn ingress_key_preflight_fails_before_storage_side_effects() {
 
     let args = Args {
         config: vec![config_path],
+        command: None,
     };
     let err = run(&args, config)
         .await
@@ -656,4 +657,103 @@ async fn file_protocol_cleanup_worker_prunes_expired_device_grants_and_keeps_liv
             .is_some()
     );
     worker.shutdown().await;
+}
+
+#[tokio::test]
+async fn explicit_policy_rollout_survives_restart_and_changes_the_decision() {
+    use qid_policy::{Decision, PolicyContext, PolicyEngine};
+
+    let mut config = minimal_config();
+    let state_dir = test_state_dir("policy-rollout");
+    configure_policy_bundle(&mut config, state_dir.path(), "enforce");
+    let config_path = state_dir.path().join("qid.yaml");
+    std::fs::write(&config_path, "server: {}\n").expect("config path");
+    let store_path = state_dir.path().join("policy-rollout.sqlite");
+    config.storage.primary.url = Some(format!("sqlite:{}", store_path.display()));
+
+    let initial_repo = Arc::new(
+        AnyRepository::connect(&format!("sqlite:{}", store_path.display()))
+            .await
+            .expect("initial policy repository"),
+    );
+    seed_configured_realms_and_clients(&initial_repo, &config, &config_path)
+        .await
+        .expect("initial configured policy should seed");
+    let initial_policy = qid_iga::load_effective_policy(initial_repo.clone(), &config, "corp")
+        .await
+        .expect("initial effective policy");
+    let context = PolicyContext {
+        resource_action: Some("forward.direct".into()),
+        resource_host: Some("app.example.com".into()),
+        ..PolicyContext::default()
+    };
+    assert_eq!(
+        initial_policy.engine.decide(&context).await.decision,
+        Decision::Allow,
+        "the stored initial rule should allow the test action"
+    );
+    drop(initial_policy);
+    Arc::try_unwrap(initial_repo)
+        .unwrap_or_else(|_| panic!("initial policy repository is still referenced"))
+        .close()
+        .await
+        .expect("initial repository should close");
+
+    std::fs::write(
+        state_dir.path().join("policies/authenticated-read.json"),
+        serde_json::json!({
+            "version": "1",
+            "default_decision": "deny",
+            "rules": [{
+                "name": "deny-qpx-e2e",
+                "type": "forbid",
+                "action": "forward.direct",
+                "resource_host": "*"
+            }]
+        })
+        .to_string(),
+    )
+    .expect("updated policy file");
+    let args = Args::try_parse_from([
+        "qidd",
+        "policy",
+        "apply",
+        "--realm",
+        "corp",
+        "--config",
+        config_path.to_str().expect("UTF-8 config path"),
+    ])
+    .expect("policy maintenance command should parse");
+    policy_maintenance::apply_policy_bundles(&args, config.clone(), "corp")
+        .await
+        .expect("explicit rollout should apply the updated policy");
+
+    let restarted_repo = startup::initialize_storage(&config, &config_path)
+        .await
+        .expect("daemon startup should accept the rolled-out policy");
+    let stored = restarted_repo
+        .get_active_policy_bundle(&RealmId::from("corp"))
+        .await
+        .expect("read stored active policy")
+        .expect("active policy remains available after restart");
+    assert_eq!(
+        stored.version, 2,
+        "the update must advance its stored version"
+    );
+    assert_eq!(stored.compiled_json["rules"][0]["name"], "deny-qpx-e2e");
+    let effective = qid_iga::load_effective_policy(restarted_repo.clone(), &config, "corp")
+        .await
+        .expect("effective rolled-out policy");
+    assert_eq!(
+        effective.engine.decide(&context).await.decision,
+        Decision::Deny,
+        "a fresh daemon load must use the updated decision"
+    );
+    drop(effective);
+    let events = restarted_repo
+        .list_audit_events(Some(&RealmId::from("corp")), 10)
+        .await
+        .expect("read rollout audit event");
+    assert_eq!(events.len(), 1, "one changed rollout is audited once");
+    assert_eq!(events[0].action, "policy_bundle.rollout");
 }

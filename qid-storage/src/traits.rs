@@ -90,6 +90,16 @@ pub trait PolicyRepository: Send + Sync + 'static {
     /// Every backend returns bundles by version descending, then ID ascending.
     async fn list_policy_bundles(&self, realm_id: &RealmId) -> QidResult<Vec<PolicyBundle>>;
     async fn delete_policy_bundle(&self, id: &str) -> QidResult<()>;
+    /// Atomically apply a configured bundle set to one existing realm.
+    /// Existing records are matched by name, updated with a checked version
+    /// increment when rules or enforcement change, and active records omitted
+    /// from `desired` are deactivated. Unconfigured inactive records remain.
+    /// Returns the complete stored set and whether this call changed a record.
+    async fn replace_policy_bundles(
+        &self,
+        realm_id: &RealmId,
+        desired: &[PolicyBundle],
+    ) -> QidResult<(Vec<PolicyBundle>, bool)>;
 }
 
 #[async_trait]

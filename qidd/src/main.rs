@@ -1,6 +1,6 @@
 use anyhow::{Context, bail};
 use axum::{Json, Router, extract::State, middleware, response::IntoResponse, routing::post};
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use qid_core::config::{DeploymentProfile, QidConfig, push_retention_seconds};
 use qid_core::state::{SharedState, WorkloadCaMaterial};
 #[cfg(test)]
@@ -30,6 +30,7 @@ mod configured_state;
 mod http_middleware;
 mod http_serve;
 mod network_aaa;
+mod policy_maintenance;
 mod prefixed_cache;
 mod quic_listener;
 mod radius_eap_tls;
@@ -81,8 +82,29 @@ type AppState = Arc<SharedState<AnyRepository>>;
 #[command(about = "qid identity daemon")]
 struct Args {
     /// Path to qid configuration file. May be repeated; later files override earlier files.
-    #[arg(short, long, default_value = "/etc/qid/qid.yaml")]
+    #[arg(short, long, default_value = "/etc/qid/qid.yaml", global = true)]
     config: Vec<PathBuf>,
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Run an explicit policy maintenance operation.
+    Policy {
+        #[command(subcommand)]
+        command: PolicyCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum PolicyCommand {
+    /// Atomically apply this realm's configured bundles; stop qidd and restart it afterwards.
+    Apply {
+        /// Existing configured realm to update.
+        #[arg(long)]
+        realm: String,
+    },
 }
 
 fn log_and_reject_diagnostic_checks(checks: &[CheckItem], phase: &str) -> anyhow::Result<()> {
@@ -139,7 +161,12 @@ fn main() -> anyhow::Result<()> {
         #[cfg(feature = "otel-otlp")]
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let logging = qid_observability::init_logging(&config.observability).await?;
-        let result = run(&args, config).await;
+        let result = match &args.command {
+            Some(Command::Policy {
+                command: PolicyCommand::Apply { realm },
+            }) => policy_maintenance::apply_policy_bundles(&args, config, realm).await,
+            None => run(&args, config).await,
+        };
         // Also flush on startup/serve errors, before the Tokio runtime is shut down.
         let shutdown_result = logging.shutdown().await;
         result.and(shutdown_result)

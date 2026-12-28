@@ -25,7 +25,10 @@ be loaded with `qidc --config <file> check`.
   as paths relative to the config file location (bare or `file://`) or as
   absolute paths; an external fetcher must materialize any remote bundle to a
   local file before startup because `http(s)` sources are rejected at startup
-  and reported as errors by `qidc check`.
+  and reported as errors by `qidc check`. For an intentional policy change,
+  stop all `qidd` writers and run `qidd --config <file> policy apply --realm <id>`;
+  ordinary startup still refuses stored/config drift, and the maintenance command
+  does not hot-reload a running daemon.
 
 The current validator accepts production profiles only. Use `oidc` for the
 smallest interoperable OIDC authorization-code deployment, then move to

@@ -38,12 +38,20 @@ Behavior:
 - Existing static client differing from config: startup fails.
 - Missing configured policy bundle: created.
 - Existing policy bundle with matching compiled JSON and enforcement mode: accepted.
-- Existing policy bundle with content or enforcement-mode drift: startup fails; explicitly repair storage or config before restart.
+- Existing policy bundle with content or enforcement-mode drift: startup fails; use the explicit policy rollout below for an intentional change.
 - Multiple configured enforcing bundles in one realm: config validation fails.
 - Multiple stored active bundles in one realm: policy lookup fails closed with a
   conflict; explicitly repair stored state before relying on policy decisions.
 
 This is deliberate. qid will not silently overwrite persisted identity objects from config drift.
+
+For an intentional policy change, stop every `qidd` instance writing the store, edit the configured local bundle files or enforcement modes, and apply the complete bundle set for one existing realm:
+
+```sh
+cargo run --bin qidd -- --config /etc/qid/qid.yaml policy apply --realm corp
+```
+
+The operation refuses a missing realm/binding or invalid configured set. It atomically updates configured bundle records, deactivates previously active records omitted from config, and preserves inactive historical records. Changed rule documents or modes advance the bundle version; a rejected replacement leaves the stored policy set usable. A changed rollout writes a `policy_bundle.rollout` audit event with the resulting bundle identities and versions. The command does not hot-reload; restart all `qidd` instances after a successful apply. Do not use direct storage edits to bypass startup drift refusal.
 
 ## Storage and Migration
 

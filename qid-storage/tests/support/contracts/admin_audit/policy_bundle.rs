@@ -169,3 +169,151 @@ where
         );
     }
 }
+
+/// A rollout replaces configured state in one realm, preserves retired history,
+/// deactivates omitted active records, versions changes, and rejects invalid
+/// sets without changing the incumbent snapshot.
+pub async fn assert_policy_bundle_rollout<R>(repo: &R)
+where
+    R: RealmRepository + PolicyRepository,
+{
+    let realm = RealmId("realm-policy-rollout".to_string());
+    repo.create_realm(
+        &TenantId("tenant-policy-rollout".to_string()),
+        &realm,
+        "https://policy-rollout.example.com",
+        Some("Policy Rollout Realm"),
+    )
+    .await
+    .expect("create rollout realm failed");
+    let other_realm = RealmId("realm-policy-rollout-other".to_string());
+    repo.create_realm(
+        &TenantId("tenant-policy-rollout-other".to_string()),
+        &other_realm,
+        "https://policy-rollout-other.example.com",
+        Some("Other Policy Rollout Realm"),
+    )
+    .await
+    .expect("create other rollout realm failed");
+    let existing = PolicyBundle {
+        id: "policy-rollout-managed".into(),
+        realm_id: realm.0.clone(),
+        name: "managed".into(),
+        source_hash: "old-hash".into(),
+        compiled_json: serde_json::json!({"rules": [{"effect": "old"}]}),
+        version: 7,
+        active: true,
+    };
+    let retired = PolicyBundle {
+        id: "policy-rollout-retired".into(),
+        realm_id: realm.0.clone(),
+        name: "retired".into(),
+        source_hash: "retired-hash".into(),
+        compiled_json: serde_json::json!({"rules": []}),
+        version: 3,
+        active: false,
+    };
+    let elsewhere = PolicyBundle {
+        id: "policy-rollout-elsewhere".into(),
+        realm_id: other_realm.0.clone(),
+        name: "managed".into(),
+        source_hash: "foreign-hash".into(),
+        compiled_json: serde_json::json!({"rules": []}),
+        version: 4,
+        active: true,
+    };
+    for bundle in [&existing, &retired, &elsewhere] {
+        repo.create_policy_bundle(bundle)
+            .await
+            .expect("create incumbent bundle failed");
+    }
+
+    let desired = vec![
+        PolicyBundle {
+            source_hash: "new-hash".into(),
+            compiled_json: serde_json::json!({"rules": [{"effect": "new"}]}),
+            active: false,
+            ..existing.clone()
+        },
+        PolicyBundle {
+            id: "policy-rollout-new".into(),
+            realm_id: realm.0.clone(),
+            name: "new".into(),
+            source_hash: "new-bundle-hash".into(),
+            compiled_json: serde_json::json!({"rules": [{"effect": "allow"}]}),
+            version: 99,
+            active: true,
+        },
+    ];
+    let (applied, changed) = repo
+        .replace_policy_bundles(&realm, &desired)
+        .await
+        .expect("valid rollout should succeed");
+    assert!(changed, "the first rollout changed stored bundles");
+    let by_name: std::collections::HashMap<_, _> = applied
+        .iter()
+        .map(|bundle| (bundle.name.as_str(), bundle))
+        .collect();
+    let managed = by_name.get("managed").expect("managed bundle remains");
+    assert_eq!(
+        managed.version, 8,
+        "rule and enforcement change bumps version"
+    );
+    assert_eq!(managed.source_hash, "new-hash");
+    assert_eq!(managed.compiled_json, desired[0].compiled_json);
+    assert!(
+        !managed.active,
+        "configured monitor mode must deactivate it"
+    );
+    let historical = by_name.get("retired").expect("inactive history remains");
+    assert_eq!(historical.version, 3, "unchanged history keeps its version");
+    assert!(!historical.active);
+    let new_bundle = by_name.get("new").expect("new configured bundle is stored");
+    assert_eq!(new_bundle.version, 1, "new records begin at version one");
+    assert!(new_bundle.active);
+    assert_eq!(
+        serde_json::to_value(repo.list_policy_bundles(&other_realm).await.unwrap()).unwrap(),
+        serde_json::json!([elsewhere]),
+        "rollout must not affect another realm"
+    );
+
+    let (replay, changed) = repo
+        .replace_policy_bundles(&realm, &desired)
+        .await
+        .expect("identical rollout is idempotent");
+    assert!(!changed, "an identical rollout is not a storage change");
+    assert_eq!(
+        serde_json::to_value(replay).unwrap(),
+        serde_json::to_value(applied.clone()).unwrap(),
+        "an identical rollout must not increment versions"
+    );
+
+    let before_rejection = repo.list_policy_bundles(&realm).await.unwrap();
+    let mut invalid = desired.clone();
+    invalid[0].active = true;
+    let error = repo
+        .replace_policy_bundles(&realm, &invalid)
+        .await
+        .expect_err("multiple configured enforcing bundles must be rejected");
+    assert!(matches!(error, QidError::BadRequest { .. }));
+    let after_rejection = repo.list_policy_bundles(&realm).await.unwrap();
+    assert_eq!(
+        serde_json::to_value(after_rejection).unwrap(),
+        serde_json::to_value(before_rejection).unwrap(),
+        "a rejected rollout must leave the stored snapshot usable"
+    );
+
+    let wrong_realm = vec![PolicyBundle {
+        realm_id: other_realm.0.clone(),
+        ..desired[0].clone()
+    }];
+    assert!(matches!(
+        repo.replace_policy_bundles(&realm, &wrong_realm).await,
+        Err(QidError::BadRequest { .. })
+    ));
+    assert!(matches!(
+        repo.replace_policy_bundles(&RealmId("missing-policy-rollout".into()), &desired)
+            .await,
+        Err(QidError::NotFound { .. })
+    ));
+}

@@ -21,6 +21,7 @@ mod oidc_continuation;
 #[cfg(test)]
 mod oidc_logout_contract;
 mod ownership;
+mod policy_rollout;
 mod push;
 #[cfg(test)]
 mod push_tests;
@@ -320,6 +321,7 @@ delegate!(PolicyRepository {
     get_active_policy_bundle(&self, realm_id: &qid_core::tenant::RealmId) -> QidResult<Option<qid_core::models::PolicyBundle>>;
     list_policy_bundles(&self, realm_id: &qid_core::tenant::RealmId) -> QidResult<Vec<qid_core::models::PolicyBundle>>;
     delete_policy_bundle(&self, id: &str) -> QidResult<()>;
+    replace_policy_bundles(&self, realm_id: &qid_core::tenant::RealmId, desired: &[qid_core::models::PolicyBundle]) -> QidResult<(Vec<qid_core::models::PolicyBundle>, bool)>;
 });
 
 delegate!(AuditRepository {

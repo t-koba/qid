@@ -18,6 +18,14 @@ cargo run --bin qidd -- --config /etc/qid/qid.yaml
 
 At startup, `qidd` validates config, builds diagnostics, opens storage, seeds configured realms/clients/policy bundles, initializes signing material, installs enabled control-plane routes, and binds `server.listen`.
 
+`qidd` also provides an explicit restart-based policy rollout for intentional bundle changes. Stop all `qidd` writers to the store, update the selected realm's configured bundle sources or modes, then run:
+
+```sh
+cargo run --bin qidd -- --config /etc/qid/qid.yaml policy apply --realm corp
+```
+
+The command requires the realm and its stored tenant/issuer binding to already exist. It applies the complete configured bundle set for that realm atomically: configured names are created or updated, omitted active records are deactivated, and unconfigured inactive records are retained. A changed rule document or enforcement mode increments the stored version; rejected input leaves the incumbent bundle set unchanged. The command records a local maintenance audit event for a changed rollout. It does not hot-reload a running daemon; restart `qidd` after it succeeds. Ordinary startup still refuses unapproved stored/config drift.
+
 ## qidc
 
 `qidc` is the control CLI.

@@ -167,6 +167,6 @@ Optional route surfaces are enabled from config:
 
 Most config structs use `serde(deny_unknown_fields)`. Unknown keys are rejected instead of ignored, making sample drift and typos visible during validation.
 
-The daemon treats configured realms, static clients, and policy bundles as declarative startup state. It creates missing records, but it does not overwrite records that differ from config.
+The daemon treats configured realms, static clients, and policy bundles as declarative startup state. It creates missing records, but it does not overwrite records that differ from config. An operator applies an intentional policy change with the explicit, atomic `qidd policy apply --realm <id>` maintenance command while writers are stopped; startup remains fail-closed on unapproved drift.
 
 qid is still pre-stable, so internal legacy aliases and compatibility shims are not part of the architecture. Canonical config, API paths, and data shapes should be updated directly rather than shadowed by old forms.

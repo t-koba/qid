@@ -205,12 +205,22 @@ async fn verify_stored_active_policy_bundle(
     }
 }
 
-async fn seed_policy_bundle(
-    repo: &AnyRepository,
+pub(crate) async fn configured_policy_bundle_set(
+    config_path: &Path,
+    realm: &RealmConfig,
+) -> anyhow::Result<Vec<PolicyBundle>> {
+    let mut bundles = Vec::with_capacity(realm.policy.bundles.len());
+    for bundle_config in &realm.policy.bundles {
+        bundles.push(configured_policy_bundle(config_path, realm, bundle_config).await?);
+    }
+    Ok(bundles)
+}
+
+async fn configured_policy_bundle(
     config_path: &Path,
     realm: &RealmConfig,
     bundle_config: &PolicyBundleConfig,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<PolicyBundle> {
     let compiled_json = read_policy_bundle_source(config_path, &bundle_config.source)
         .await
         .with_context(|| {
@@ -219,8 +229,24 @@ async fn seed_policy_bundle(
                 bundle_config.name, realm.id
             )
         })?;
-    let source_hash = stable_source_hash(&compiled_json);
-    let expected_active = bundle_config.mode == "enforce";
+    Ok(PolicyBundle {
+        id: format!("{}:{}", realm.id, bundle_config.name),
+        realm_id: realm.id.clone(),
+        name: bundle_config.name.clone(),
+        source_hash: stable_source_hash(&compiled_json),
+        compiled_json,
+        version: 1,
+        active: bundle_config.mode == "enforce",
+    })
+}
+
+async fn seed_policy_bundle(
+    repo: &AnyRepository,
+    config_path: &Path,
+    realm: &RealmConfig,
+    bundle_config: &PolicyBundleConfig,
+) -> anyhow::Result<()> {
+    let expected = configured_policy_bundle(config_path, realm, bundle_config).await?;
     let existing = repo
         .list_policy_bundles(&RealmId::from(realm.id.clone()))
         .await
@@ -232,7 +258,8 @@ async fn seed_policy_bundle(
         // a fingerprint (algorithm-rotated to SHA-256), so legacy 16-hex
         // fingerprints still match the same stored document.
         Some(bundle)
-            if bundle.compiled_json == compiled_json && bundle.active == expected_active => {}
+            if bundle.compiled_json == expected.compiled_json
+                && bundle.active == expected.active => {}
         Some(bundle) => {
             bail!(
                 "configured policy bundle {} in realm {} has content or enforcement-mode drift from storage record {}; repair the stored record or configuration explicitly",
@@ -242,22 +269,14 @@ async fn seed_policy_bundle(
             );
         }
         None => {
-            repo.create_policy_bundle(&PolicyBundle {
-                id: format!("{}:{}", realm.id, bundle_config.name),
-                realm_id: realm.id.clone(),
-                name: bundle_config.name.clone(),
-                source_hash,
-                compiled_json,
-                version: 1,
-                active: expected_active,
-            })
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to create configured policy bundle {} in realm {}",
-                    bundle_config.name, realm.id
-                )
-            })?;
+            repo.create_policy_bundle(&expected)
+                .await
+                .with_context(|| {
+                    format!(
+                        "failed to create configured policy bundle {} in realm {}",
+                        bundle_config.name, realm.id
+                    )
+                })?;
         }
     }
     Ok(())

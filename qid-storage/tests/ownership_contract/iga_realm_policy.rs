@@ -98,3 +98,11 @@ async fn policy_bundle_foreign_key_failure_remains_storage_error() {
     let err = sql.create_policy_bundle(&bundle).await.unwrap_err();
     assert!(matches!(err, QidError::Storage { .. }), "{}", err.message());
 }
+
+#[tokio::test]
+async fn policy_bundle_rollout_contract_holds_in_both_backends() {
+    let sql = support::sql_repo().await;
+    contracts::assert_policy_bundle_rollout(&sql).await;
+    let file = support::file_repo("ownership-contract-policy-rollout").await;
+    contracts::assert_policy_bundle_rollout(&file).await;
+}

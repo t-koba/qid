@@ -2015,6 +2015,13 @@ or no trust domain is refused wherever it is named.
 | `POST` | `/iga/v1/rebac/tuples/delete` | Delete tuples. |
 | `POST` | `/iga/v1/rebac/tuples/read` | Read tuples. |
 
+ReBAC routes prefix both `namespace` and `subject_namespace` with the tenant
+from the authenticated admin session. Policy ReBAC uses the same prefix from
+the realm's stored tenant binding; realms configured without an explicit
+tenant use the binding established at startup (normally `default`). A missing
+stored binding fails policy resolution rather than falling back to the realm
+ID or configuration.
+
 ReBAC Expand returns the complete path-expanded `tree`, never a truncated tree
 or shared-node references. It has separate raw-tuple and response-byte budgets:
 `iga.rebac.expand_max_tuples` defaults to 10,000 tuples across distinct reachable

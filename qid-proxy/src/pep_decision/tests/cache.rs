@@ -60,6 +60,18 @@ pub(super) async fn state_with_bundle(
     compiled_json: serde_json::Value,
 ) -> StateFixture {
     let store = temp_file_repository().await;
+    for realm in &config.realms {
+        store
+            .repo
+            .create_realm(
+                &qid_core::tenant::TenantId::from(realm.tenant_id.as_deref().unwrap_or("default")),
+                &qid_core::tenant::RealmId::from(realm.id.clone()),
+                &realm.issuer,
+                realm.display_name.as_deref(),
+            )
+            .await
+            .expect("configured realm binding stored");
+    }
     store
         .repo
         .create_policy_bundle(&qid_core::models::PolicyBundle {

@@ -21,6 +21,23 @@ pub(super) async fn rebac_tenant_tuples_drive_pep_decisions_without_cross_tenant
     let store = temp_file_repository().await;
     let repo = store.repo.clone();
 
+    repo.create_realm(
+        &qid_core::tenant::TenantId::from("tenant-a"),
+        &qid_core::tenant::RealmId::from("realm-a"),
+        "https://proxy.example.com/realm-a",
+        None,
+    )
+    .await
+    .expect("explicitly scoped realm stored");
+    repo.create_realm(
+        &qid_core::tenant::TenantId::from("default"),
+        &qid_core::tenant::RealmId::from("realm-b"),
+        "https://proxy.example.com/realm-b",
+        None,
+    )
+    .await
+    .expect("implicit realm stored under default tenant");
+
     // Tuple as stored by the tenant-scoped admin API (`{tenant}::{namespace}`).
     qid_iga::write_tuples(
         &repo,
@@ -114,6 +131,26 @@ pub(super) async fn pep_decisions_use_per_realm_revisions_and_cached_fallbacks()
     let store = temp_file_repository().await;
     store
         .repo
+        .create_realm(
+            &qid_core::tenant::TenantId::from("tenant-a"),
+            &qid_core::tenant::RealmId::from("realm-a"),
+            "https://proxy.example.com/realm-a",
+            None,
+        )
+        .await
+        .expect("realm A binding stored");
+    store
+        .repo
+        .create_realm(
+            &qid_core::tenant::TenantId::from("tenant-b"),
+            &qid_core::tenant::RealmId::from("realm-b"),
+            "https://proxy.example.com/realm-b",
+            None,
+        )
+        .await
+        .expect("realm B binding stored");
+    store
+        .repo
         .create_policy_bundle(&qid_core::models::PolicyBundle {
             id: "bundle-a".to_string(),
             realm_id: "realm-a".to_string(),
@@ -171,4 +208,185 @@ pub(super) async fn pep_decisions_use_per_realm_revisions_and_cached_fallbacks()
     assert_eq!(a1.policy_revision, a2.policy_revision);
     assert_eq!(b1.policy_revision, b2.policy_revision);
     assert_eq!(b2.decision, "challenge");
+}
+
+#[tokio::test]
+pub(super) async fn implicit_realm_uses_stored_default_tenant_for_admin_written_policy_tuples() {
+    use axum::{
+        body::Body,
+        http::{Method, Request, StatusCode},
+    };
+    use qid_core::{
+        models::{Admin, AdminElevation, PolicyBundle, Session, User},
+        tenant::{RealmId, TenantId},
+    };
+    use tower::ServiceExt;
+
+    let config: QidConfig = serde_json::from_value(serde_json::json!({
+        "server": {"listen": "127.0.0.1:1", "public_base_url": "https://proxy.example.com"},
+        "realms": [{
+            "id": "ordinary-realm",
+            "issuer": "https://proxy.example.com/ordinary-realm",
+            "policy": {
+                "bundles": [{"name": "rebac", "source": "policy.json"}]
+            }
+        }]
+    }))
+    .expect("realm without explicit tenant config");
+    assert!(config.realms[0].tenant_id.is_none());
+    let store = temp_file_repository().await;
+    let repo = &store.repo;
+    repo.create_realm(
+        &TenantId::from("default"),
+        &RealmId::from("ordinary-realm"),
+        "https://proxy.example.com/ordinary-realm",
+        None,
+    )
+    .await
+    .expect("configured-state default tenant binding");
+
+    let now = qid_core::util::now_seconds();
+    let admin = Admin {
+        id: "default-admin".to_string(),
+        tenant_id: "default".to_string(),
+        subject: "operator".to_string(),
+        roles: vec!["security.admin".to_string()],
+        created_at: now,
+    };
+    repo.create_user(&User {
+        id: admin.subject.clone(),
+        realm_id: "ordinary-realm".to_string(),
+        email: Some("operator@example.com".to_string()),
+        email_verified: true,
+        display_name: None,
+        failed_login_attempts: 0,
+        locked_until: None,
+        org: None,
+    })
+    .await
+    .expect("admin user");
+    repo.create_session(&Session {
+        id: "source-session".to_string(),
+        realm_id: "ordinary-realm".to_string(),
+        user_id: admin.subject.clone(),
+        auth_time: now,
+        acr: Some("phr".to_string()),
+        amr: vec!["webauthn".to_string()],
+        idle_expires_at: now + 600,
+        absolute_expires_at: now + 600,
+        revoked: false,
+        created_at: now,
+        cnf: None,
+    })
+    .await
+    .expect("source session");
+    repo.upsert_admin(&admin).await.expect("admin binding");
+    repo.store_admin_elevation(&AdminElevation {
+        id: "elevated-admin-session".to_string(),
+        tenant_id: "default".to_string(),
+        admin_id: admin.id.clone(),
+        source_session_id: Some("source-session".to_string()),
+        acr: Some("phr".to_string()),
+        amr: vec!["webauthn".to_string()],
+        elevation_expires_at: now + 300,
+        created_at: now,
+    })
+    .await
+    .expect("admin elevation");
+
+    let compiled = serde_json::json!({
+        "version": "1",
+        "default_decision": "deny",
+        "rules": [{
+            "name": "default-tenant-viewer",
+            "type": "allow",
+            "action": "document.read",
+            "expression": {
+                "namespace": "document",
+                "object_id": "doc-1",
+                "relation": "viewer",
+                "subject_namespace": "user"
+            }
+        }]
+    });
+    repo.create_policy_bundle(&PolicyBundle {
+        id: "ordinary-realm:rebac".to_string(),
+        realm_id: "ordinary-realm".to_string(),
+        name: "rebac".to_string(),
+        source_hash: "sha256:test".to_string(),
+        compiled_json: compiled,
+        version: 1,
+        active: true,
+    })
+    .await
+    .expect("active ReBAC policy");
+
+    let state = Arc::new(
+        SharedState::new(
+            config,
+            Arc::new(repo.clone()),
+            Arc::new(qid_crypto::LocalSigner::from_secret(
+                "test",
+                b"test-secret-for-default-tenant-rebac",
+            )),
+            serde_json::json!({}),
+        )
+        .expect("shared state"),
+    );
+    let app = qid_iga::iga_routes().with_state(state.clone());
+    let write = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/iga/v1/rebac/tuples")
+                .header("content-type", "application/json")
+                .header("x-qid-admin-session-id", "elevated-admin-session")
+                .body(Body::from(
+                    serde_json::json!({
+                        "tuples": [{
+                            "namespace": "document",
+                            "object_id": "doc-1",
+                            "relation": "viewer",
+                            "subject_namespace": "user",
+                            "subject_id": "alice",
+                            "subject_relation": ""
+                        }]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(write.status(), StatusCode::OK);
+    let stored = repo
+        .list_relationship_tuples_bounded("default::document", "doc-1", Some("viewer"), 10)
+        .await
+        .expect("tenant-scoped tuple");
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].namespace, "default::document");
+
+    let first = load_effective_policy(&state, "ordinary-realm")
+        .await
+        .expect("effective policy with stored default tenant");
+    assert_eq!(first.rebac_scope, "default");
+    let context = PolicyContext {
+        subject_id: Some("alice".to_string()),
+        resource_action: Some("document.read".to_string()),
+        ..PolicyContext::default()
+    };
+    assert_eq!(
+        first.engine.decide(&context).await.decision,
+        Decision::Allow
+    );
+    // Exercise the cached route as well; it must preserve the authoritative scope.
+    let cached = load_effective_policy(&state, "ordinary-realm")
+        .await
+        .expect("cached effective policy");
+    assert_eq!(cached.rebac_scope, "default");
+    assert_eq!(
+        cached.engine.decide(&context).await.decision,
+        Decision::Allow
+    );
 }

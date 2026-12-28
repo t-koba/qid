@@ -14,7 +14,7 @@ use qid_core::{
     tenant::RealmId,
 };
 use qid_policy::{NativePolicyEngine, PolicyBundle};
-use qid_storage::traits::{PolicyRepository, RebacRepository};
+use qid_storage::traits::{PolicyRepository, RealmRepository, RebacRepository};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -23,6 +23,8 @@ pub struct EffectivePolicy {
     pub engine: NativePolicyEngine,
     /// Active stored bundle name, or `None` when the realm fallback applies.
     pub bundle_name: Option<String>,
+    /// Tenant namespace resolved from the stored realm binding.
+    pub rebac_scope: String,
     /// Stable content identity of the realm, bundle and ReBAC scope.
     pub revision: String,
 }
@@ -47,16 +49,18 @@ pub fn fallback_bundle_for_realm(config: &QidConfig, realm_id: &str) -> QidResul
     })
 }
 
-/// Tenant scope for ReBAC namespaces in policy decisions: the realm's tenant
-/// when configured, otherwise the realm itself. The fallback matches nothing
-/// the tenant-scoped admin API wrote, keeping relationship checks fail-closed.
-pub fn rebac_scope_for_realm(config: &QidConfig, realm_id: &str) -> String {
-    config
-        .realms
-        .iter()
-        .find(|realm| realm.id == realm_id)
-        .and_then(|realm| realm.tenant_id.clone())
-        .unwrap_or_else(|| realm_id.to_string())
+/// Resolve the only tenant scope used by policy ReBAC: the stored realm
+/// binding shared with the tenant-scoped administration API. A missing binding
+/// is an error, never a realm-ID or configuration fallback.
+pub async fn rebac_scope_for_realm<R: RealmRepository>(
+    repo: &R,
+    realm_id: &str,
+) -> QidResult<String> {
+    repo.get_realm_tenant(&RealmId::from(realm_id))
+        .await?
+        .ok_or_else(|| QidError::Config {
+            message: format!("realm {realm_id} has no stored tenant binding"),
+        })
 }
 
 /// Serialized native form of a realm's fallback bundle.
@@ -98,10 +102,10 @@ fn policy_revision(
 
 fn build_effective_policy<R>(
     repo: Arc<R>,
-    config: &QidConfig,
     realm_id: &str,
     bundle_name: Option<&str>,
     compiled_json: &Value,
+    rebac_scope: &str,
     revision: Option<String>,
 ) -> QidResult<EffectivePolicy>
 where
@@ -111,29 +115,32 @@ where
         serde_json::from_value(compiled_json.clone()).map_err(|e| QidError::Config {
             message: format!("invalid policy bundle: {e}"),
         })?;
-    let rebac_scope = rebac_scope_for_realm(config, realm_id);
     // Cache hits carry the revision computed when the entry was stored;
     // recomputing it would serialize and hash the whole bundle per request.
     let revision = match revision {
         Some(revision) => revision,
-        None => policy_revision(realm_id, bundle_name, compiled_json, &rebac_scope)?,
+        None => policy_revision(realm_id, bundle_name, compiled_json, rebac_scope)?,
     };
     let mut engine = NativePolicyEngine::new().with_rebac_evaluator(
-        crate::rebac::tenant_scoped_rebac_evaluator(repo, &rebac_scope),
+        crate::rebac::tenant_scoped_rebac_evaluator(repo, rebac_scope),
     );
     engine.load(bundle, bundle_name.unwrap_or("default").to_string());
     Ok(EffectivePolicy {
         engine,
         bundle_name: bundle_name.map(ToOwned::to_owned),
+        rebac_scope: rebac_scope.to_string(),
         revision,
     })
 }
 
 /// Build the effective policy from an optional stored active bundle.
+///
+/// `rebac_scope` must come from [`rebac_scope_for_realm`] for this realm.
 pub fn effective_policy_from_stored<R>(
     repo: Arc<R>,
     config: &QidConfig,
     realm_id: &str,
+    rebac_scope: &str,
     stored: Option<&StoredPolicyBundle>,
 ) -> QidResult<EffectivePolicy>
 where
@@ -142,28 +149,28 @@ where
     match stored {
         Some(bundle) => build_effective_policy(
             repo,
-            config,
             realm_id,
             Some(&bundle.name),
             &bundle.compiled_json,
+            rebac_scope,
             None,
         ),
         None => {
             let compiled_json = fallback_policy_json(config, realm_id)?;
-            build_effective_policy(repo, config, realm_id, None, &compiled_json, None)
+            build_effective_policy(repo, realm_id, None, &compiled_json, rebac_scope, None)
         }
     }
 }
 
 /// Rebuild a cached effective policy under the revision stored with the
-/// cache entry (not recomputed), returning `Config` when the cached
-/// compiled bundle is invalid so callers can drop it and reload.
+/// cache entry. The caller must first confirm its cached ReBAC scope matches
+/// the current stored realm binding and pass that binding as `rebac_scope`.
 pub fn effective_policy_from_cached<R>(
     repo: Arc<R>,
-    config: &QidConfig,
     realm_id: &str,
     bundle_name: Option<&str>,
     compiled_json: &Value,
+    rebac_scope: &str,
     revision: String,
 ) -> QidResult<EffectivePolicy>
 where
@@ -171,10 +178,10 @@ where
 {
     build_effective_policy(
         repo,
-        config,
         realm_id,
         bundle_name,
         compiled_json,
+        rebac_scope,
         Some(revision),
     )
 }
@@ -187,12 +194,13 @@ pub async fn load_effective_policy<R>(
     realm_id: &str,
 ) -> QidResult<EffectivePolicy>
 where
-    R: PolicyRepository + RebacRepository + Send + Sync + 'static,
+    R: PolicyRepository + RebacRepository + RealmRepository + Send + Sync + 'static,
 {
+    let rebac_scope = rebac_scope_for_realm(repo.as_ref(), realm_id).await?;
     let stored = repo
         .get_active_policy_bundle(&RealmId::from(realm_id))
         .await?;
-    effective_policy_from_stored(repo, config, realm_id, stored.as_ref())
+    effective_policy_from_stored(repo, config, realm_id, &rebac_scope, stored.as_ref())
 }
 
 #[cfg(test)]
@@ -239,6 +247,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rebac_scope_requires_a_stored_realm_tenant_binding() {
+        let (repo, _dir) = test_repo().await;
+        let error = rebac_scope_for_realm(&repo, "realm-a")
+            .await
+            .expect_err("missing binding must fail closed");
+        assert!(matches!(error, QidError::Config { .. }), "{error:?}");
+
+        repo.create_realm(
+            &qid_core::tenant::TenantId::from("default"),
+            &RealmId::from("realm-b"),
+            "https://proxy.example.com/realm-b",
+            None,
+        )
+        .await
+        .expect("realm with implicit config tenant stored");
+        assert_eq!(
+            rebac_scope_for_realm(&repo, "realm-b")
+                .await
+                .expect("stored default binding"),
+            "default"
+        );
+    }
+
+    #[tokio::test]
     async fn revision_is_stable_and_changes_with_content_name_realm_and_scope() {
         fn stored(name: &str, compiled: &Value) -> StoredPolicyBundle {
             StoredPolicyBundle {
@@ -262,10 +294,22 @@ mod tests {
         });
         let bundle = stored("bundle-a", &compiled);
 
-        let first = effective_policy_from_stored(repo.clone(), &config, "realm-a", Some(&bundle))
-            .expect("effective policy");
-        let second = effective_policy_from_stored(repo.clone(), &config, "realm-a", Some(&bundle))
-            .expect("effective policy");
+        let first = effective_policy_from_stored(
+            repo.clone(),
+            &config,
+            "realm-a",
+            "tenant-a",
+            Some(&bundle),
+        )
+        .expect("effective policy");
+        let second = effective_policy_from_stored(
+            repo.clone(),
+            &config,
+            "realm-a",
+            "tenant-a",
+            Some(&bundle),
+        )
+        .expect("effective policy");
         assert!(!first.revision.is_empty());
         assert_eq!(first.revision, second.revision);
 
@@ -273,6 +317,7 @@ mod tests {
             repo.clone(),
             &config,
             "realm-a",
+            "tenant-a",
             Some(&stored("bundle-b", &compiled)),
         )
         .expect("effective policy");
@@ -287,6 +332,7 @@ mod tests {
             repo.clone(),
             &config,
             "realm-a",
+            "tenant-a",
             Some(&stored("bundle-a", &changed_content)),
         )
         .expect("effective policy");
@@ -298,6 +344,7 @@ mod tests {
             repo.clone(),
             &config,
             "realm-b",
+            "default",
             Some(&other_realm_bundle),
         )
         .expect("effective policy");
@@ -305,22 +352,28 @@ mod tests {
 
         let mut scoped_config = test_config();
         scoped_config.realms[0].tenant_id = Some("tenant-other".to_string());
-        let other_scope =
-            effective_policy_from_stored(repo.clone(), &scoped_config, "realm-a", Some(&bundle))
-                .expect("effective policy");
+        let other_scope = effective_policy_from_stored(
+            repo.clone(),
+            &scoped_config,
+            "realm-a",
+            "tenant-other",
+            Some(&bundle),
+        )
+        .expect("effective policy");
         assert_ne!(first.revision, other_scope.revision);
 
-        let fallback = effective_policy_from_stored(repo.clone(), &config, "realm-a", None)
-            .expect("effective policy");
+        let fallback =
+            effective_policy_from_stored(repo.clone(), &config, "realm-a", "tenant-a", None)
+                .expect("effective policy");
         assert_ne!(first.revision, fallback.revision);
 
         // The cached constructor honors the stored revision verbatim.
         let cached = effective_policy_from_cached(
             repo,
-            &config,
             "realm-a",
             Some("bundle-a"),
             &compiled,
+            "tenant-a",
             "cached-revision".to_string(),
         )
         .expect("effective policy");
@@ -331,6 +384,14 @@ mod tests {
     async fn stored_active_bundle_wins_over_realm_fallback() {
         let config = test_config();
         let (repo, _dir) = test_repo().await;
+        repo.create_realm(
+            &qid_core::tenant::TenantId::from("tenant-a"),
+            &RealmId::from("realm-a"),
+            "https://proxy.example.com/realm-a",
+            None,
+        )
+        .await
+        .expect("stored realm tenant binding");
         let repo = Arc::new(repo);
         repo.create_policy_bundle(&StoredPolicyBundle {
             id: "realm-a:enforced".to_string(),
@@ -361,8 +422,8 @@ mod tests {
             Decision::Deny
         );
 
-        let fallback =
-            effective_policy_from_stored(repo, &config, "realm-a", None).expect("fallback");
+        let fallback = effective_policy_from_stored(repo, &config, "realm-a", "tenant-a", None)
+            .expect("fallback");
         assert_eq!(fallback.bundle_name, None);
         assert_eq!(
             fallback

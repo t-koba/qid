@@ -47,6 +47,8 @@ pub struct CachedPolicyBundle {
     pub name: Option<String>,
     /// Compiled bundle document the revision was computed over.
     pub compiled_json: Value,
+    /// Stored tenant scope the revision and evaluator were built for.
+    pub rebac_scope: String,
     /// Stable revision digest for the realm's effective policy.
     pub revision: String,
 }

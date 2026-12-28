@@ -467,6 +467,65 @@ async fn overview_ui_runs_under_the_production_csp_layer() {
 }
 
 #[tokio::test]
+async fn overview_reports_exact_audit_total_beyond_recent_event_limit() {
+    let (app, state, db) = setup_with_config_and_admins(test_helpers::test_config(), &[]).await;
+    seed_realm_and_admin(
+        &state,
+        "count-admin",
+        "count-source-session",
+        &["directory.admin", "security.admin"],
+    )
+    .await;
+
+    let created_at = qid_core::util::now_seconds();
+    for index in 0..501 {
+        let id = format!("overview-count-audit-{index}");
+        state
+            .repo
+            .append_audit_event(&AuditEvent {
+                id: id.clone(),
+                realm_id: Some(REALM.to_string()),
+                actor: "overview-admin".to_string(),
+                action: "overview.count.fixture".to_string(),
+                target_type: "realm".to_string(),
+                target_id: REALM.to_string(),
+                reason: "overview count fixture".to_string(),
+                metadata_json: json!({}),
+                created_at: created_at + index,
+                previous_hash: None,
+                event_hash: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    let cookie_name = state
+        .require_realm(REALM)
+        .unwrap()
+        .browser_session
+        .cookie_name
+        .clone();
+    let admin_session_id = elevate(&app, &cookie_name, "count-source-session").await;
+    let expected_total = state
+        .repo
+        .count_audit_events(&RealmId::from(REALM))
+        .await
+        .unwrap();
+    assert!(expected_total > 500);
+
+    let response = app
+        .clone()
+        .oneshot(overview_request(Some(&admin_session_id)))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response_json(response).await;
+    assert_eq!(body["audit_total"].as_u64(), Some(expected_total));
+    assert_eq!(body["recent_audit_events"].as_array().unwrap().len(), 10);
+    db.close().await;
+}
+
+#[tokio::test]
 async fn overview_omits_audit_without_audit_read_permission() {
     let (app, state, db) = setup_with_config_and_admins(test_helpers::test_config(), &[]).await;
     seed_realm_and_admin(

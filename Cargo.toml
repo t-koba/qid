@@ -123,6 +123,7 @@ rustls-pki-types = "1.14"
 tokio-rustls = "0.26"
 rcgen = { version = "0.13", features = ["x509-parser"] }
 time = "0.3"
+rquickjs = "0.10"
 
 # qid internal crates
 qid-admin = { version = "0.1.0", path = "qid-admin" }

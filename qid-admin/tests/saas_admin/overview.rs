@@ -184,13 +184,6 @@ impl CookieJar {
         }
     }
 
-    fn insert_pair(&mut self, cookie: &str) {
-        if let Some((name, value)) = cookie.split_once('=') {
-            self.cookies.retain(|(existing, _)| existing != name);
-            self.cookies.push((name.to_string(), value.to_string()));
-        }
-    }
-
     fn is_empty(&self) -> bool {
         self.cookies.is_empty()
     }
@@ -242,26 +235,6 @@ async fn send(
         body,
         text,
     }
-}
-
-fn page_routes(ui: &str) -> serde_json::Value {
-    let marker = "var ROUTES = ";
-    let start = ui.find(marker).expect("page must embed its routes") + marker.len();
-    let rest = &ui[start..];
-    let end = rest.find(";\n").expect("embedded routes must terminate") + start;
-    let json = &ui[start..end];
-    serde_json::from_slice(json.as_bytes()).expect("embedded routes must be JSON")
-}
-
-fn route_template(routes: &serde_json::Value, key: &str) -> String {
-    routes[key]
-        .as_str()
-        .unwrap_or_else(|| panic!("page routes must include {key}"))
-        .to_string()
-}
-
-fn route_path(routes: &serde_json::Value, key: &str) -> String {
-    route_template(routes, key).replace(":realm", REALM)
 }
 
 #[tokio::test]
@@ -332,190 +305,128 @@ async fn overview_page_takes_a_fresh_browser_through_sign_in_and_step_up() {
         .unwrap();
     seed_extra_records(&state).await;
 
-    // A fresh browser receives only the data-free shell, and the routes in
-    // that shell are the configured session-auth routes exercised below.
+    // Enrollment is prerequisite setup through the production registration
+    // routes. The browser journey below starts signed out, with no cookie.
+    let mut enrollment_jar = CookieJar::default();
+    let enrollment_login = send(
+        &app,
+        &mut enrollment_jar,
+        Method::POST,
+        &format!("/admin-overview-sign-in/{REALM}/password"),
+        Some(json!({"email": ADMIN_EMAIL, "password": ADMIN_PASSWORD})),
+        &[],
+    )
+    .await;
+    assert_eq!(
+        enrollment_login.status,
+        StatusCode::OK,
+        "enrollment login: {}",
+        enrollment_login.body
+    );
+    let enrollment_cookie = enrollment_jar
+        .header()
+        .expect("enrollment login must set a session cookie");
+    super::webauthn_login::register(&app, &enrollment_cookie).await;
+
+    // A fresh browser receives only the data-free shell.
     let mut jar = CookieJar::default();
     let page = send(&app, &mut jar, Method::GET, "/admin/ui", None, &[]).await;
     assert_eq!(page.status, StatusCode::OK);
     assert_eq!(page.headers["cache-control"], "no-store");
     assert!(jar.is_empty(), "the shell itself must not set a session");
     let ui = page.text;
-    let routes = page_routes(&ui);
-    assert_eq!(route_template(&routes, "password"), PASSWORD_PATH);
-    assert_eq!(
-        route_template(&routes, "webauthnAuthStart"),
-        WEBAUTHN_AUTH_START_PATH
-    );
-    assert_eq!(
-        route_template(&routes, "webauthnAuthFinish"),
-        WEBAUTHN_AUTH_FINISH_PATH
-    );
-    assert_eq!(
-        route_template(&routes, "elevation"),
-        "/admin/api/v1/:realm/elevation"
-    );
-    assert_eq!(
-        route_template(&routes, "overview"),
-        "/admin/api/v1/:realm/overview"
-    );
-    assert!(
-        ui.contains("navigator.credentials.get"),
-        "the delivered page must run the passkey ceremony"
-    );
 
-    // Enrollment is prerequisite setup, done through the production
-    // registration routes. The browser journey below starts with a new,
-    // empty jar after this setup.
-    let mut enrollment_jar = CookieJar::default();
-    let enrollment_login = send(
-        &app,
-        &mut enrollment_jar,
-        Method::POST,
-        &route_path(&routes, "password"),
-        Some(json!({"email": ADMIN_EMAIL, "password": ADMIN_PASSWORD})),
-        &[],
-    )
-    .await;
-    assert_eq!(enrollment_login.status, StatusCode::OK);
-    let enrollment_cookie = enrollment_jar
-        .header()
-        .expect("enrollment login must set a session cookie");
-    super::webauthn_login::register(&app, &enrollment_cookie).await;
+    // Execute the delivered page script against the combined router over a
+    // loopback socket. The page's own handlers sign in with the form
+    // password, surface the missing step-up, run the passkey ceremony,
+    // elevate, and render the overview; the harness fetch carries cookies
+    // only as the page's responses set them.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server_app = app.clone();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, server_app)
+            .await
+            .expect("overview test server");
+    });
+    let outcome = tokio::task::spawn_blocking(move || {
+        super::overview_page::run_page_journey(port, &ui, REALM, ADMIN_EMAIL, ADMIN_PASSWORD)
+    })
+    .await
+    .expect("page journey task")
+    .expect("page journey");
+    server.abort();
 
-    // Elevation without a signed-in browser session fails, as the page's
-    // first Load overview attempt would.
-    let response = send(
-        &app,
-        &mut jar,
-        Method::POST,
-        &route_path(&routes, "elevation"),
-        None,
-        &[("x-qid-admin-reason", "admin-overview")],
-    )
-    .await;
-    assert_eq!(response.status, StatusCode::UNAUTHORIZED);
-
-    // The page's password sign-in sets the cookie. Elevation then reports
-    // that a password session does not meet the default admin assurance.
-    let response = send(
-        &app,
-        &mut jar,
-        Method::POST,
-        &route_path(&routes, "password"),
-        Some(json!({"email": ADMIN_EMAIL, "password": ADMIN_PASSWORD})),
-        &[],
-    )
-    .await;
+    use super::overview_page::RecordedRequest;
+    let recorded = |method: &str, path: String, status: u64| RecordedRequest {
+        method: method.to_string(),
+        path,
+        status,
+    };
     assert_eq!(
-        response.status,
-        StatusCode::OK,
-        "password login: {}",
-        response.body
+        outcome.requests,
+        vec![
+            recorded(
+                "POST",
+                format!("/admin-overview-sign-in/{REALM}/password"),
+                200
+            ),
+            recorded("POST", format!("/admin/api/v1/{REALM}/elevation"), 401),
+            recorded(
+                "POST",
+                format!("/admin-overview-sign-in/{REALM}/passkey/start"),
+                200
+            ),
+            recorded(
+                "POST",
+                format!("/admin-overview-sign-in/{REALM}/passkey/finish"),
+                200
+            ),
+            recorded("POST", format!("/admin/api/v1/{REALM}/elevation"), 200),
+            recorded("GET", format!("/admin/api/v1/{REALM}/overview"), 200),
+        ],
+        "the page must drive exactly this request sequence"
     );
-    assert_eq!(response.body["user"]["id"], "operator");
-    assert!(!jar.is_empty(), "password login must set a session cookie");
-    let response = send(
-        &app,
-        &mut jar,
-        Method::POST,
-        &route_path(&routes, "elevation"),
-        None,
-        &[("x-qid-admin-reason", "admin-overview")],
-    )
-    .await;
-    assert_eq!(response.status, StatusCode::UNAUTHORIZED);
-    assert!(
-        response.body["error"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("step-up"),
-        "password-only elevation must name the missing step-up: {}",
-        response.body
-    );
-
-    // The page's passkey ceremony runs on the same combined router. The
-    // only credential carried forward is the cookie its finish response set.
-    let password_cookie = jar.header().expect("password session cookie");
-    let (strong_cookie, strong_session_id) = super::webauthn_login::webauthn_login_at(
-        &app,
-        &route_path(&routes, "webauthnAuthStart"),
-        &route_path(&routes, "webauthnAuthFinish"),
-        ADMIN_EMAIL,
-        Some(&password_cookie),
-    )
-    .await;
-    jar.insert_pair(&strong_cookie);
-    let strong = state
-        .repo
-        .get_session(&strong_session_id)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(strong.acr.as_deref(), Some("phr"));
-    assert_eq!(strong.amr, ["webauthn"]);
-
-    let response = send(
-        &app,
-        &mut jar,
-        Method::POST,
-        &route_path(&routes, "elevation"),
-        None,
-        &[("x-qid-admin-reason", "admin-overview")],
-    )
-    .await;
-    assert_eq!(
-        response.status,
-        StatusCode::OK,
-        "stepped-up elevation must succeed: {}",
-        response.body
-    );
-    let admin_session_id = response.body["admin_session_id"]
-        .as_str()
-        .expect("elevation must return admin_session_id")
-        .to_string();
-
-    let response = send(
-        &app,
-        &mut jar,
-        Method::GET,
-        &route_path(&routes, "overview"),
-        None,
-        &[("x-qid-admin-session-id", &admin_session_id)],
-    )
-    .await;
-    assert_eq!(response.status, StatusCode::OK);
-    let body = &response.body;
-    assert_eq!(body["realm_id"], REALM);
-    assert_eq!(body["issuer"], "https://id.example.com");
-    assert_eq!(body["users"].as_u64(), Some(2));
-    assert_eq!(body["clients"].as_u64(), Some(1));
     let expected_audit_total = state
         .repo
         .count_audit_events(&RealmId::from(REALM))
         .await
         .unwrap();
-    assert_eq!(body["audit_total"].as_u64(), Some(expected_audit_total));
-    let recent = body["recent_audit_events"]
-        .as_array()
-        .expect("recent_audit_events must be a list");
+    for line in [
+        format!("Realm: {REALM}"),
+        "Issuer: https://id.example.com".to_string(),
+        "Users: 2".to_string(),
+        "Clients: 1".to_string(),
+        format!("Audit total: {expected_audit_total}"),
+        "overview.seed.one".to_string(),
+    ] {
+        assert!(
+            outcome.overview_text.contains(&line),
+            "rendered overview must contain {line:?}: {:?}",
+            outcome.overview_text
+        );
+    }
+    assert_eq!(outcome.status_text, "");
+
+    // The session the page's passkey finish created carries phr/webauthn.
+    let mut stepped_up = false;
+    for cookie in &outcome.cookies {
+        if let Ok(Some(session)) = state.repo.get_session(&cookie.value).await
+            && session.acr.as_deref() == Some("phr")
+        {
+            assert_eq!(session.amr, ["webauthn"]);
+            stepped_up = true;
+        }
+    }
     assert!(
-        recent
-            .iter()
-            .any(|event| event["action"] == "overview.seed.one"),
-        "recent audit events must include the seeded event"
+        stepped_up,
+        "passkey finish must leave a phr/webauthn session cookie"
     );
 
-    let mut empty_jar = CookieJar::default();
-    let response = send(
-        &app,
-        &mut empty_jar,
-        Method::GET,
-        &route_path(&routes, "overview"),
-        None,
-        &[],
-    )
-    .await;
-    assert_eq!(response.status, StatusCode::UNAUTHORIZED);
+    // The overview data route still refuses callers without an elevated
+    // admin session.
+    let response = app.clone().oneshot(overview_request(None)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     db.close().await;
 }
 

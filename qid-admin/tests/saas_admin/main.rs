@@ -22,6 +22,9 @@ use qid_storage::{SqlRepository, prelude::*};
 #[allow(dead_code)]
 mod sqlite_fixture;
 use sqlite_fixture::{SqliteTestFixture, TestDatabase};
+#[path = "../support/overview_page.rs"]
+#[allow(dead_code)]
+mod overview_page;
 #[path = "../support/webauthn_login.rs"]
 #[allow(dead_code)]
 mod webauthn_login;

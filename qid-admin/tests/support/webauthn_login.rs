@@ -170,6 +170,45 @@ pub(crate) async fn webauthn_login(router: &Router) -> (String, String) {
     .await
 }
 
+/// Build one synthetic assertion for `challenge_b64u` with the fixed
+/// authenticator key `register` enrolled. The page-script harness exposes
+/// this to JavaScript as its `navigator.credentials.get` backing store, so
+/// the delivered page's own challenge/credential conversion is what feeds
+/// the signature. `allow_credential_id_b64u`, when non-empty, must name the
+/// enrolled credential.
+pub(crate) fn synthetic_assertion(challenge_b64u: &str, allow_credential_id_b64u: &str) -> Value {
+    if !allow_credential_id_b64u.is_empty() {
+        let allow_id = URL_SAFE_NO_PAD
+            .decode(allow_credential_id_b64u)
+            .expect("allow credential id must be base64url");
+        assert_eq!(
+            allow_id, b"cred",
+            "synthetic authenticator holds only the enrolled credential"
+        );
+    }
+    let client_data = serde_json::to_vec(&json!({
+        "type": "webauthn.get",
+        "challenge": challenge_b64u,
+        "origin": ORIGIN,
+        "crossOrigin": false,
+    }))
+    .unwrap();
+    let mut auth_data = Sha256::digest(RP_ID.as_bytes()).to_vec();
+    auth_data.push(0x01); // User present, same as enrollment.
+    auth_data.extend_from_slice(&1u32.to_be_bytes());
+    let mut signed = auth_data.clone();
+    signed.extend_from_slice(&Sha256::digest(&client_data));
+    let signature: p256::ecdsa::Signature = signing_key().sign(&signed);
+    json!({
+        "id": URL_SAFE_NO_PAD.encode(b"cred"),
+        "rawId": URL_SAFE_NO_PAD.encode(b"cred"),
+        "clientDataJSON": URL_SAFE_NO_PAD.encode(&client_data),
+        "authenticatorData": URL_SAFE_NO_PAD.encode(&auth_data),
+        "signature": URL_SAFE_NO_PAD.encode(signature.to_der().as_bytes()),
+        "userHandle": URL_SAFE_NO_PAD.encode(&Sha256::digest(USER.as_bytes())[..16]),
+    })
+}
+
 /// WebAuthn authentication through caller-supplied concrete routes.
 ///
 /// `cookie` is the browser cookie header the caller captured from an earlier
@@ -185,35 +224,21 @@ pub(crate) async fn webauthn_login_at(
     let (status, _, challenge) = post(router, start_path, json!({"email": email}), cookie).await;
     assert_eq!(status, StatusCode::OK, "authentication start: {challenge}");
 
-    let client_data = serde_json::to_vec(&json!({
-        "type": "webauthn.get",
-        "challenge": challenge["challenge"]["challenge"],
-        "origin": ORIGIN,
-        "crossOrigin": false,
-    }))
-    .unwrap();
-    let mut auth_data = Sha256::digest(RP_ID.as_bytes()).to_vec();
-    auth_data.push(0x01); // User present, same as enrollment.
-    auth_data.extend_from_slice(&1u32.to_be_bytes());
-    let mut signed = auth_data.clone();
-    signed.extend_from_slice(&Sha256::digest(&client_data));
-    let signature: p256::ecdsa::Signature = signing_key().sign(&signed);
-    let signature = signature.to_der().as_bytes().to_vec();
-
+    let fields = synthetic_assertion(challenge["challenge"]["challenge"].as_str().unwrap(), "");
     let (status, headers, body) = post(
         router,
         finish_path,
         json!({
             "email": email,
             "response": {
-                "id": URL_SAFE_NO_PAD.encode(b"cred"),
-                "rawId": URL_SAFE_NO_PAD.encode(b"cred"),
+                "id": fields["id"],
+                "rawId": fields["rawId"],
                 "type": "public-key",
                 "response": {
-                    "clientDataJSON": URL_SAFE_NO_PAD.encode(&client_data),
-                    "authenticatorData": URL_SAFE_NO_PAD.encode(&auth_data),
-                    "signature": URL_SAFE_NO_PAD.encode(signature),
-                    "userHandle": URL_SAFE_NO_PAD.encode(&Sha256::digest(USER.as_bytes())[..16]),
+                    "clientDataJSON": fields["clientDataJSON"],
+                    "authenticatorData": fields["authenticatorData"],
+                    "signature": fields["signature"],
+                    "userHandle": fields["userHandle"],
                 },
             },
         }),

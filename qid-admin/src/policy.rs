@@ -124,6 +124,16 @@ mod tests {
             .expect("file repository");
         let mut config = qid_core::test_helpers::test_config();
         config.realms[0].policy.default_decision = "step_up".to_string();
+        // Effective policy requires the same persisted tenant binding used by
+        // configured realms at startup, including an implicit default tenant.
+        repo.create_realm(
+            &TenantId::from("default"),
+            &RealmId::from("test"),
+            &config.realms[0].issuer,
+            config.realms[0].display_name.as_deref(),
+        )
+        .await
+        .expect("stored default tenant binding");
         let signer = Arc::new(LocalSigner::from_secret(
             "test",
             b"test-secret-for-policy-simulation",

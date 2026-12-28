@@ -1,7 +1,9 @@
 use async_trait::async_trait;
 
 use super::*;
-use crate::policy_rollout::{plan_policy_bundle_rollout, same_policy_bundle};
+use crate::policy_rollout::{
+    plan_policy_bundle_rollout, policy_rollout_audit_event, same_policy_bundle,
+};
 use std::collections::HashMap;
 
 #[async_trait]
@@ -74,6 +76,7 @@ impl PolicyRepository for SqlRepository {
         &self,
         realm_id: &RealmId,
         desired: &[PolicyBundle],
+        audit_event: &AuditEvent,
     ) -> QidResult<(Vec<PolicyBundle>, bool)> {
         let mut tx = self.begin_write().await?;
         let realm_query = match self.database_kind {
@@ -107,6 +110,7 @@ impl PolicyRepository for SqlRepository {
             .map_err(storage_to_qid_error)?;
         let current: Vec<PolicyBundle> = current_rows.into_iter().map(Into::into).collect();
         let next = plan_policy_bundle_rollout(realm_id, &current, desired)?;
+        let audit_event = policy_rollout_audit_event(audit_event, realm_id, &next)?;
         let current_by_id: HashMap<_, _> = current
             .iter()
             .map(|bundle| (bundle.id.as_str(), bundle))
@@ -175,6 +179,9 @@ impl PolicyRepository for SqlRepository {
                     changed = true;
                 }
             }
+        }
+        if changed {
+            Self::append_audit_event_in(&mut *tx, &audit_event).await?;
         }
         tx.commit().await.map_err(storage_to_qid_error)?;
         Ok((next, changed))

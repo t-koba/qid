@@ -24,7 +24,7 @@ At startup, `qidd` validates config, builds diagnostics, opens storage, seeds co
 cargo run --bin qidd -- --config /etc/qid/qid.yaml policy apply --realm corp
 ```
 
-The command requires the realm and its stored tenant/issuer binding to already exist. It applies the complete configured bundle set for that realm atomically: configured names are created or updated, omitted active records are deactivated, and unconfigured inactive records are retained. A changed rule document or enforcement mode increments the stored version; rejected input leaves the incumbent bundle set unchanged. The command records a local maintenance audit event for a changed rollout. It does not hot-reload a running daemon; restart `qidd` after it succeeds. Ordinary startup still refuses unapproved stored/config drift.
+The command requires the realm and its stored tenant/issuer binding to already exist. It applies the complete configured bundle set for that realm atomically: configured names are created or updated, omitted active records are deactivated, and unconfigured inactive records are retained. A changed rule document or enforcement mode increments the stored version; rejected input leaves the incumbent bundle set unchanged. The changed bundle set and a local maintenance audit event are stored atomically. It does not hot-reload a running daemon; restart `qidd` after it succeeds. Ordinary startup still refuses unapproved stored/config drift.
 
 ## qidc
 

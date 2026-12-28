@@ -51,7 +51,7 @@ For an intentional policy change, stop every `qidd` instance writing the store, 
 cargo run --bin qidd -- --config /etc/qid/qid.yaml policy apply --realm corp
 ```
 
-The operation refuses a missing realm/binding or invalid configured set. It atomically updates configured bundle records, deactivates previously active records omitted from config, and preserves inactive historical records. Changed rule documents or modes advance the bundle version; a rejected replacement leaves the stored policy set usable. A changed rollout writes a `policy_bundle.rollout` audit event with the resulting bundle identities and versions. The command does not hot-reload; restart all `qidd` instances after a successful apply. Do not use direct storage edits to bypass startup drift refusal.
+The operation refuses a missing realm/binding or invalid configured set. It atomically updates configured bundle records, deactivates previously active records omitted from config, and preserves inactive historical records. Changed rule documents or modes advance the bundle version; a rejected replacement leaves the stored policy set usable. The `policy_bundle.rollout` audit event, including resulting bundle identities and versions, is committed atomically with the changed policy set. The command does not hot-reload; restart all `qidd` instances after a successful apply. Do not use direct storage edits to bypass startup drift refusal.
 
 ## Storage and Migration
 

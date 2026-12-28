@@ -16,13 +16,26 @@ pub(crate) async fn apply_policy_bundles(
         .iter()
         .find(|realm| realm.id == realm_name)
         .with_context(|| format!("realm {realm_name} is not configured"))?;
-    let desired = configured_policy_bundle_set(&config_path, realm).await?;
+    let desired = configured_policy_bundle_set(config_path, realm).await?;
     let realm_id = RealmId::from(realm.id.clone());
     let repo = connect_storage(&config, FileFlushMode::Immediate).await?;
     verify_stored_realm(&repo, realm).await?;
 
-    let (after, changed) = repo
-        .replace_policy_bundles(&realm_id, &desired)
+    let audit_event = AuditEvent {
+        id: ulid::Ulid::new().to_string(),
+        realm_id: Some(realm.id.clone()),
+        actor: "local-maintenance".into(),
+        action: "policy_bundle.rollout".into(),
+        target_type: "policy_bundle_set".into(),
+        target_id: realm.id.clone(),
+        reason: "explicit qidd policy rollout".into(),
+        metadata_json: json!({}),
+        created_at: now_seconds(),
+        previous_hash: None,
+        event_hash: None,
+    };
+    let (_after, changed) = repo
+        .replace_policy_bundles(&realm_id, &desired, &audit_event)
         .await
         .with_context(|| {
             format!(
@@ -31,30 +44,6 @@ pub(crate) async fn apply_policy_bundles(
             )
         })?;
     if changed {
-        let event = AuditEvent {
-            id: ulid::Ulid::new().to_string(),
-            realm_id: Some(realm.id.clone()),
-            actor: "local-maintenance".into(),
-            action: "policy_bundle.rollout".into(),
-            target_type: "policy_bundle_set".into(),
-            target_id: realm.id.clone(),
-            reason: "explicit qidd policy rollout".into(),
-            metadata_json: json!({
-                "bundles": after.iter().map(|bundle| json!({
-                    "id": bundle.id,
-                    "name": bundle.name,
-                    "source_hash": bundle.source_hash,
-                    "version": bundle.version,
-                    "active": bundle.active,
-                })).collect::<Vec<_>>(),
-            }),
-            created_at: now_seconds(),
-            previous_hash: None,
-            event_hash: None,
-        };
-        repo.append_audit_event(&event).await.map_err(|error| {
-            anyhow::anyhow!("policy rollout succeeded but its audit event failed: {error}")
-        })?;
         println!(
             "Applied {} configured policy bundle(s) for realm {}. Restart qidd to load the new policies.",
             desired.len(),

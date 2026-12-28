@@ -1,7 +1,10 @@
 use async_trait::async_trait;
 
+use super::audit::push_audit_event;
 use super::*;
-use crate::policy_rollout::{plan_policy_bundle_rollout, same_policy_bundle};
+use crate::policy_rollout::{
+    plan_policy_bundle_rollout, policy_rollout_audit_event, same_policy_bundle,
+};
 
 #[async_trait]
 impl PolicyRepository for FileRepository {
@@ -50,9 +53,11 @@ impl PolicyRepository for FileRepository {
         &self,
         realm_id: &RealmId,
         desired: &[PolicyBundle],
+        audit_event: &AuditEvent,
     ) -> QidResult<(Vec<PolicyBundle>, bool)> {
         let realm_id = realm_id.clone();
         let desired = desired.to_vec();
+        let audit_event = audit_event.clone();
         self.commit_change(move |store| {
             if !store.realm_tenants.contains_key(realm_id.as_str()) {
                 return Err(QidError::NotFound {
@@ -87,9 +92,11 @@ impl PolicyRepository for FileRepository {
                     None => previous.push((bundle.id.clone(), None)),
                 }
             }
+            let event = policy_rollout_audit_event(&audit_event, &realm_id, &next)?;
             if previous.is_empty() {
                 return Ok(((next, false), None));
             }
+            push_audit_event(&mut store.audit_events, &event)?;
             for bundle in &next {
                 if previous.iter().any(|(id, _)| id == &bundle.id) {
                     store
@@ -107,6 +114,7 @@ impl PolicyRepository for FileRepository {
                             store.policy_bundles.remove(&id);
                         }
                     }
+                    store.audit_events.pop();
                 }),
             ))
         })

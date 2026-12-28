@@ -154,6 +154,8 @@ async fn configured_policy_bundle_mode_drift_is_rejected_without_mutation() {
             .await
             .expect_err("mode drift must fail startup seeding");
         assert!(err.to_string().contains("enforcement-mode drift"), "{err}");
+        assert!(err.to_string().contains("qidd policy apply"), "{err}");
+        assert!(err.to_string().contains("stop qidd writers"), "{err}");
 
         let after = repo
             .list_policy_bundles(&RealmId::from("corp"))

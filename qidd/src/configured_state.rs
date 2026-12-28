@@ -172,12 +172,12 @@ async fn verify_stored_active_policy_bundle(
                 .map(|name| format!("configured enforcing bundle {name}"))
                 .unwrap_or_else(|| "no configured enforcing bundle".to_string());
             bail!(
-                "realm {} has enforcement-mode drift: storage has active policy bundle {} (record id {}), but {}; repair by restoring the configured policy bundle entry or explicitly removing or deactivating stored record {}; startup neither silently keeps nor deletes the stored bundle",
+                "realm {} has enforcement-mode drift: storage has active policy bundle {} (record id {}), but {}; restore config or stop qidd writers and run `qidd policy apply --realm {}` with the same config for an intentional update, then restart; startup neither silently keeps nor deletes the stored bundle",
                 realm.id,
                 stored.name,
                 stored.id,
                 configured,
-                stored.id
+                realm.id
             );
         }
         many => {
@@ -195,10 +195,11 @@ async fn verify_stored_active_policy_bundle(
                 .collect::<Vec<_>>()
                 .join(", ");
             bail!(
-                "realm {} has enforcement-mode drift: storage has multiple active policy bundles {}, but configuration allows at most one enforcing bundle and names {}; repair by restoring the configured policy bundle entry or explicitly removing or deactivating stored records {}; startup neither silently keeps nor deletes stored bundles",
+                "realm {} has enforcement-mode drift: storage has multiple active policy bundles {}, but configuration allows at most one enforcing bundle and names {}; restore config or stop qidd writers and run `qidd policy apply --realm {}` with the same config for an intentional update, then restart; startup neither silently keeps nor deletes stored bundles {}",
                 realm.id,
                 stored_list,
                 configured,
+                realm.id,
                 records
             );
         }
@@ -262,10 +263,11 @@ async fn seed_policy_bundle(
                 && bundle.active == expected.active => {}
         Some(bundle) => {
             bail!(
-                "configured policy bundle {} in realm {} has content or enforcement-mode drift from storage record {}; repair the stored record or configuration explicitly",
+                "configured policy bundle {} in realm {} has content or enforcement-mode drift from storage record {}; restore config or stop qidd writers and run `qidd policy apply --realm {}` with the same config for an intentional update, then restart",
                 bundle_config.name,
                 realm.id,
-                bundle.id
+                bundle.id,
+                realm.id
             );
         }
         None => {

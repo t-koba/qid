@@ -175,7 +175,7 @@ where
 /// sets without changing the incumbent snapshot.
 pub async fn assert_policy_bundle_rollout<R>(repo: &R)
 where
-    R: RealmRepository + PolicyRepository,
+    R: RealmRepository + PolicyRepository + AuditRepository,
 {
     let realm = RealmId("realm-policy-rollout".to_string());
     repo.create_realm(
@@ -228,6 +228,19 @@ where
             .expect("create incumbent bundle failed");
     }
 
+    let rollout_event = |id: &str| AuditEvent {
+        id: id.into(),
+        realm_id: Some(realm.0.clone()),
+        actor: "test-maintenance".into(),
+        action: "policy_bundle.rollout".into(),
+        target_type: "policy_bundle_set".into(),
+        target_id: realm.0.clone(),
+        reason: "contract test".into(),
+        metadata_json: serde_json::json!({}),
+        created_at: 1,
+        previous_hash: None,
+        event_hash: None,
+    };
     let desired = vec![
         PolicyBundle {
             source_hash: "new-hash".into(),
@@ -246,10 +259,17 @@ where
         },
     ];
     let (applied, changed) = repo
-        .replace_policy_bundles(&realm, &desired)
+        .replace_policy_bundles(&realm, &desired, &rollout_event("policy-rollout-event"))
         .await
         .expect("valid rollout should succeed");
     assert!(changed, "the first rollout changed stored bundles");
+    let audit_events = repo.list_audit_events(Some(&realm), 10).await.unwrap();
+    assert_eq!(
+        audit_events.len(),
+        1,
+        "changed rollout is audited atomically"
+    );
+    assert_eq!(audit_events[0].metadata_json["bundles"][0]["version"], 8);
     let by_name: std::collections::HashMap<_, _> = applied
         .iter()
         .map(|bundle| (bundle.name.as_str(), bundle))
@@ -278,7 +298,7 @@ where
     );
 
     let (replay, changed) = repo
-        .replace_policy_bundles(&realm, &desired)
+        .replace_policy_bundles(&realm, &desired, &rollout_event("policy-rollout-replay"))
         .await
         .expect("identical rollout is idempotent");
     assert!(!changed, "an identical rollout is not a storage change");
@@ -292,15 +312,40 @@ where
     let mut invalid = desired.clone();
     invalid[0].active = true;
     let error = repo
-        .replace_policy_bundles(&realm, &invalid)
+        .replace_policy_bundles(&realm, &invalid, &rollout_event("policy-rollout-invalid"))
         .await
         .expect_err("multiple configured enforcing bundles must be rejected");
     assert!(matches!(error, QidError::BadRequest { .. }));
     let after_rejection = repo.list_policy_bundles(&realm).await.unwrap();
     assert_eq!(
         serde_json::to_value(after_rejection).unwrap(),
-        serde_json::to_value(before_rejection).unwrap(),
+        serde_json::to_value(&before_rejection).unwrap(),
         "a rejected rollout must leave the stored snapshot usable"
+    );
+
+    let mut changed_again = desired.clone();
+    changed_again[0].compiled_json = serde_json::json!({"rules": [{"effect": "audit-collision"}]});
+    let audit_collision = repo
+        .replace_policy_bundles(
+            &realm,
+            &changed_again,
+            &rollout_event("policy-rollout-event"),
+        )
+        .await
+        .expect_err("duplicate audit identity must reject the policy change");
+    assert!(matches!(audit_collision, QidError::Conflict { .. }));
+    assert_eq!(
+        serde_json::to_value(repo.list_policy_bundles(&realm).await.unwrap()).unwrap(),
+        serde_json::to_value(&before_rejection).unwrap(),
+        "audit failure must roll back the policy replacement"
+    );
+    assert_eq!(
+        repo.list_audit_events(Some(&realm), 10)
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "a failed audit append must not leave an extra or missing event"
     );
 
     let wrong_realm = vec![PolicyBundle {
@@ -308,12 +353,25 @@ where
         ..desired[0].clone()
     }];
     assert!(matches!(
-        repo.replace_policy_bundles(&realm, &wrong_realm).await,
+        repo.replace_policy_bundles(
+            &realm,
+            &wrong_realm,
+            &rollout_event("policy-rollout-wrong-realm"),
+        )
+        .await,
         Err(QidError::BadRequest { .. })
     ));
     assert!(matches!(
-        repo.replace_policy_bundles(&RealmId("missing-policy-rollout".into()), &desired)
-            .await,
+        repo.replace_policy_bundles(
+            &RealmId("missing-policy-rollout".into()),
+            &desired,
+            &AuditEvent {
+                target_id: "missing-policy-rollout".into(),
+                realm_id: Some("missing-policy-rollout".into()),
+                ..rollout_event("policy-rollout-missing")
+            },
+        )
+        .await,
         Err(QidError::NotFound { .. })
     ));
 }

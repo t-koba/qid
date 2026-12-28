@@ -94,11 +94,14 @@ pub trait PolicyRepository: Send + Sync + 'static {
     /// Existing records are matched by name, updated with a checked version
     /// increment when rules or enforcement change, and active records omitted
     /// from `desired` are deactivated. Unconfigured inactive records remain.
-    /// Returns the complete stored set and whether this call changed a record.
+    /// Atomically store the changed bundle set and its audit event. A no-op
+    /// rollout does not append an event. Returns the complete set and whether
+    /// this call changed a record.
     async fn replace_policy_bundles(
         &self,
         realm_id: &RealmId,
         desired: &[PolicyBundle],
+        audit_event: &AuditEvent,
     ) -> QidResult<(Vec<PolicyBundle>, bool)>;
 }
 

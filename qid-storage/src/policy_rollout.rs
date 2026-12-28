@@ -1,8 +1,9 @@
 use qid_core::{
     error::{QidError, QidResult},
-    models::PolicyBundle,
+    models::{AuditEvent, PolicyBundle},
     tenant::RealmId,
 };
+use serde_json::json;
 use std::collections::{HashMap, HashSet};
 
 /// Plan one explicit configuration rollout without mutating the stored snapshot.
@@ -96,4 +97,30 @@ pub(crate) fn same_policy_bundle(a: &PolicyBundle, b: &PolicyBundle) -> bool {
         && a.compiled_json == b.compiled_json
         && a.version == b.version
         && a.active == b.active
+}
+
+/// Fill the audit record from the committed policy snapshot and bind it to the
+/// same realm as the rollout.
+pub(crate) fn policy_rollout_audit_event(
+    event: &AuditEvent,
+    realm_id: &RealmId,
+    bundles: &[PolicyBundle],
+) -> QidResult<AuditEvent> {
+    if event.realm_id.as_deref() != Some(realm_id.as_str()) || event.target_id != realm_id.as_str()
+    {
+        return Err(QidError::BadRequest {
+            message: "policy rollout audit event must target its realm".into(),
+        });
+    }
+    let mut event = event.clone();
+    event.metadata_json = json!({
+        "bundles": bundles.iter().map(|bundle| json!({
+            "id": bundle.id,
+            "name": bundle.name,
+            "source_hash": bundle.source_hash,
+            "version": bundle.version,
+            "active": bundle.active,
+        })).collect::<Vec<_>>(),
+    });
+    Ok(event)
 }

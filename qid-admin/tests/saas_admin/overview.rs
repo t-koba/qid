@@ -336,26 +336,27 @@ async fn overview_page_takes_a_fresh_browser_through_sign_in_and_step_up() {
     assert!(jar.is_empty(), "the shell itself must not set a session");
     let ui = page.text;
 
-    // Execute the delivered page script against the combined router over a
-    // loopback socket. The page's own handlers sign in with the form
+    // Execute the delivered page script against the combined router. Its
+    // fetch calls enter that same router through HTTP `oneshot`; the page's
+    // own handlers sign in with the form
     // password, surface the missing step-up, run the passkey ceremony,
     // elevate, and render the overview; the harness fetch carries cookies
     // only as the page's responses set them.
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let server_app = app.clone();
-    let server = tokio::spawn(async move {
-        axum::serve(listener, server_app)
-            .await
-            .expect("overview test server");
-    });
+    let runtime = tokio::runtime::Handle::current();
+    let journey_app = app.clone();
     let outcome = tokio::task::spawn_blocking(move || {
-        super::overview_page::run_page_journey(port, &ui, REALM, ADMIN_EMAIL, ADMIN_PASSWORD)
+        super::overview_page::run_page_journey(
+            journey_app,
+            runtime,
+            &ui,
+            REALM,
+            ADMIN_EMAIL,
+            ADMIN_PASSWORD,
+        )
     })
     .await
     .expect("page journey task")
     .expect("page journey");
-    server.abort();
 
     use super::overview_page::RecordedRequest;
     let recorded = |method: &str, path: String, status: u64| RecordedRequest {

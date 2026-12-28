@@ -1,6 +1,6 @@
 //! Driver that executes the delivered admin overview page script in a
-//! JavaScript engine against the combined admin/session router served over
-//! a loopback socket.
+//! JavaScript engine with each page `fetch` entering the combined
+//! admin/session router through its HTTP `oneshot` service.
 //!
 //! The page script runs unmodified; this module only supplies the browser
 //! host surface it touches (see overview_page_harness.js for the DOM,
@@ -10,14 +10,14 @@
 //! dispatches the page's own submit/click handlers, then reports the
 //! rendered DOM text and the requests the page itself made.
 
+use axum::{Router, body::Body, http::Request};
 use base64::{Engine, engine::general_purpose::STANDARD};
+use http_body_util::BodyExt;
 use rquickjs::{Context, Ctx, Error as JsError, Function, Runtime, Value};
 use serde::Deserialize;
-use std::{
-    io::{Read, Write},
-    net::TcpStream,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
+use tokio::runtime::Handle;
+use tower::ServiceExt;
 
 const HARNESS_JS: &str = include_str!("overview_page_harness.js");
 
@@ -117,11 +117,13 @@ fn host_btoa(input: String) -> String {
     STANDARD.encode(bytes)
 }
 
-/// One blocking HTTP/1.1 exchange with the loopback test server, returned
-/// as a JSON string the harness `fetch` parses. Connections are closed per
-/// request, matching the harness's fresh-request-per-fetch model.
+/// Send one page `fetch` through the combined production router.
+///
+/// The JavaScript page controls method, path, headers, body and call order;
+/// `oneshot` avoids adding a real network stack to this script-level test.
 fn http_exchange(
-    port: u16,
+    router: &Router,
+    runtime: &Handle,
     method: &str,
     path: &str,
     headers_json: &str,
@@ -129,102 +131,53 @@ fn http_exchange(
 ) -> String {
     let headers: serde_json::Map<String, serde_json::Value> =
         serde_json::from_str(headers_json).expect("__http headers must be a JSON object");
-    let mut stream =
-        TcpStream::connect(("127.0.0.1", port)).expect("connect to overview test server");
-    stream
-        .set_read_timeout(Some(Duration::from_secs(15)))
-        .expect("set read timeout");
-    stream
-        .set_write_timeout(Some(Duration::from_secs(15)))
-        .expect("set write timeout");
-    let mut request =
-        format!("{method} {path} HTTP/1.1\r\nhost: 127.0.0.1:{port}\r\nconnection: close\r\n");
-    for (name, value) in &headers {
-        let value = value
-            .as_str()
-            .expect("__http header values must be strings");
-        request.push_str(&format!("{name}: {value}\r\n"));
+    let mut builder = Request::builder().method(method).uri(path);
+    for (name, value) in headers {
+        builder = builder.header(
+            name,
+            value
+                .as_str()
+                .expect("__http header values must be strings"),
+        );
     }
-    if let Some(body) = &body {
-        request.push_str(&format!("content-length: {}\r\n", body.len()));
-    }
-    request.push_str("\r\n");
-    stream
-        .write_all(request.as_bytes())
-        .expect("write overview test request");
-    if let Some(body) = &body {
-        stream
-            .write_all(body.as_bytes())
-            .expect("write overview test body");
-    }
-    let mut raw = Vec::new();
-    stream
-        .read_to_end(&mut raw)
-        .expect("read overview test response");
-    let split = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .expect("response must contain a header terminator");
-    let head = String::from_utf8_lossy(&raw[..split]).into_owned();
-    let mut lines = head.lines();
-    let status_line = lines.next().expect("response status line");
-    let mut status_parts = status_line.splitn(3, ' ');
-    let _version = status_parts.next();
-    let status: u64 = status_parts
-        .next()
-        .expect("response status code")
-        .parse()
-        .expect("response status code must be numeric");
-    let status_text = status_parts.next().unwrap_or("").to_string();
-    let mut response_headers: Vec<(String, String)> = Vec::new();
-    for line in lines {
-        if let Some((name, value)) = line.split_once(':') {
-            response_headers.push((name.trim().to_string(), value.trim().to_string()));
-        }
-    }
-    let body_bytes = &raw[split + 4..];
-    let chunked = response_headers.iter().any(|(name, value)| {
-        name.eq_ignore_ascii_case("transfer-encoding")
-            && value.to_ascii_lowercase().contains("chunked")
+    let request = builder
+        .body(body.map(Body::from).unwrap_or_else(Body::empty))
+        .expect("page request must be valid HTTP");
+    let (status, headers, body) = runtime.block_on(async {
+        let response = router
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("combined admin/session router response");
+        let status = response.status();
+        let headers: Vec<(String, String)> = response
+            .headers()
+            .iter()
+            .map(|(name, value)| {
+                (
+                    name.as_str().to_string(),
+                    value
+                        .to_str()
+                        .expect("response header must be text")
+                        .to_string(),
+                )
+            })
+            .collect();
+        let body = response
+            .into_body()
+            .collect()
+            .await
+            .expect("response body must collect")
+            .to_bytes();
+        (status, headers, body)
     });
-    let decoded: Vec<u8> = if chunked {
-        decode_chunked(body_bytes)
-    } else if let Some((_, length)) = response_headers
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
-    {
-        let length: usize = length.parse().expect("content-length must be numeric");
-        body_bytes[..length.min(body_bytes.len())].to_vec()
-    } else {
-        body_bytes.to_vec()
-    };
     serde_json::json!({
-        "status": status,
-        "statusText": status_text,
-        "headers": response_headers,
-        "body": String::from_utf8_lossy(&decoded).into_owned(),
+        "status": status.as_u16(),
+        "statusText": status.canonical_reason().unwrap_or(""),
+        "headers": headers,
+        "body": String::from_utf8_lossy(&body).into_owned(),
     })
     .to_string()
-}
-
-fn decode_chunked(bytes: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut rest = bytes;
-    loop {
-        let line_end = rest
-            .windows(2)
-            .position(|w| w == b"\r\n")
-            .expect("chunk size line must terminate");
-        let size_text = String::from_utf8_lossy(&rest[..line_end]).into_owned();
-        let size = usize::from_str_radix(size_text.trim().split(';').next().unwrap(), 16)
-            .expect("chunk size must be hex");
-        rest = &rest[line_end + 2..];
-        if size == 0 {
-            return out;
-        }
-        out.extend_from_slice(&rest[..size]);
-        rest = &rest[size + 2..];
-    }
 }
 
 /// Run the delivered page through a fresh-browser journey: fill the
@@ -232,7 +185,8 @@ fn decode_chunked(bytes: &[u8]) -> Vec<u8> {
 /// passkey button (the page's own handler) once the page reports the
 /// step-up requirement, and wait for the rendered overview.
 pub(crate) fn run_page_journey(
-    port: u16,
+    router: Router,
+    runtime: Handle,
     html: &str,
     realm: &str,
     email: &str,
@@ -240,8 +194,10 @@ pub(crate) fn run_page_journey(
 ) -> Result<PageJourneyOutcome, String> {
     let script = extract_script(html);
     let dom_html = html.split("<script").next().unwrap_or(html);
-    let runtime = Runtime::new().map_err(|e| format!("{e:?}"))?;
-    let context = Context::full(&runtime).map_err(|e| format!("{e:?}"))?;
+    let js_runtime = Runtime::new().map_err(|e| format!("{e:?}"))?;
+    let context = Context::full(&js_runtime).map_err(|e| format!("{e:?}"))?;
+    let request_router = router;
+    let request_runtime = runtime;
     context.with(|ctx| {
         let globals = ctx.globals();
         globals
@@ -250,7 +206,14 @@ pub(crate) fn run_page_journey(
                 Function::new(
                     ctx.clone(),
                     move |method: String, path: String, headers: String, body: Option<String>| {
-                        http_exchange(port, &method, &path, &headers, body)
+                        http_exchange(
+                            &request_router,
+                            &request_runtime,
+                            &method,
+                            &path,
+                            &headers,
+                            body,
+                        )
                     },
                 )
                 .map_err(|e| js_err(&ctx, e))?,

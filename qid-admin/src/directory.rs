@@ -200,15 +200,50 @@ const ADMIN_UI_HTML: &str = r##"<!doctype html>
   <input id="realm" name="realm" type="text" autocomplete="off">
   <button type="submit">Load overview</button>
 </form>
-<p id="status" role="status"></p>
+
+<section id="sign-in">
+  <h2>Sign in</h2>
+  <p>Enter the realm above, then sign in with an administrator account. The overview loads automatically when sign-in satisfies the configured elevation assurance.</p>
+  <form id="password-form" method="post" action="/admin/ui">
+    <label for="email">Email</label>
+    <input id="email" name="email" type="email" autocomplete="username">
+    <label for="password">Password</label>
+    <input id="password" name="password" type="password" autocomplete="current-password">
+    <button type="submit">Sign in with password</button>
+    <button type="button" id="passkey-signin">Sign in with passkey</button>
+  </form>
+  <div id="push-step" hidden>
+    <p id="push-status" role="status"></p>
+    <button type="button" id="push-complete">Complete push sign-in</button>
+  </div>
+  <form id="totp-form" method="post" action="/admin/ui" hidden>
+    <label for="totp-code">Authenticator code</label>
+    <input id="totp-code" name="totp-code" type="text" inputmode="numeric" autocomplete="one-time-code">
+    <button type="submit">Sign in with authenticator code</button>
+  </form>
+</section>
+
+<p id="status" role="status" aria-live="polite"></p>
 <div id="overview"></div>
 <script nonce="__QID_CSP_NONCE__">
 (function () {
   'use strict';
+  var ROUTES = __QID_ROUTES_JSON__;
   var form = document.getElementById('overview-form');
   var realmInput = document.getElementById('realm');
   var statusEl = document.getElementById('status');
   var overviewEl = document.getElementById('overview');
+  var passwordForm = document.getElementById('password-form');
+  var emailInput = document.getElementById('email');
+  var passwordInput = document.getElementById('password');
+  var passkeyButton = document.getElementById('passkey-signin');
+  var pushStep = document.getElementById('push-step');
+  var pushStatus = document.getElementById('push-status');
+  var pushCompleteButton = document.getElementById('push-complete');
+  var totpForm = document.getElementById('totp-form');
+  var totpCodeInput = document.getElementById('totp-code');
+  var currentUserId = null;
+  var pendingPush = null;
 
   function clear(node) {
     while (node.firstChild) {
@@ -230,12 +265,56 @@ const ADMIN_UI_HTML: &str = r##"<!doctype html>
     parent.appendChild(row);
   }
 
-  async function readResponse(response) {
-    var text = await response.text();
-    if (!response.ok) {
-      throw new Error(response.status + ' ' + (response.statusText || '') + (text ? ': ' + text : ''));
+  function requireRealm() {
+    var realm = realmInput.value.trim();
+    if (!realm) {
+      throw new Error('Enter a realm.');
     }
-    return JSON.parse(text);
+    return realm;
+  }
+
+  function pathFor(template, realm) {
+    return String(template).split(':realm').join(encodeURIComponent(realm));
+  }
+
+  function resetSignInState() {
+    currentUserId = null;
+    pendingPush = null;
+    pushStep.hidden = true;
+    pushStatus.textContent = '';
+    totpForm.hidden = true;
+  }
+
+  async function readJson(response) {
+    var text = await response.text();
+    var data = {};
+    if (text) {
+      try {
+        data = JSON.parse(text);
+      } catch (error) {
+        data = { error: text };
+      }
+    }
+    if (!response.ok) {
+      var message = data && (data.error || data.message)
+        ? data.error || data.message
+        : (response.statusText || 'request failed');
+      var httpError = new Error(response.status + ' ' + message);
+      httpError.status = response.status;
+      httpError.data = data;
+      throw httpError;
+    }
+    return data;
+  }
+
+  async function postJson(path, body) {
+    var response = await fetch(path, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    });
+    return readJson(response);
   }
 
   async function loadOverview(realm) {
@@ -243,22 +322,22 @@ const ADMIN_UI_HTML: &str = r##"<!doctype html>
     statusEl.textContent = 'Loading...';
     try {
       var elevationResponse = await fetch(
-        '/admin/api/v1/' + encodeURIComponent(realm) + '/elevation',
+        pathFor(ROUTES.elevation, realm),
         {
           method: 'POST',
           credentials: 'same-origin',
           headers: { 'x-qid-admin-reason': 'admin-overview' }
         }
       );
-      var elevation = await readResponse(elevationResponse);
+      var elevation = await readJson(elevationResponse);
       if (!elevation.admin_session_id) {
         throw new Error('elevation response did not include admin_session_id');
       }
       var overviewResponse = await fetch(
-        '/admin/api/v1/' + encodeURIComponent(realm) + '/overview',
+        pathFor(ROUTES.overview, realm),
         { headers: { 'x-qid-admin-session-id': elevation.admin_session_id } }
       );
-      var data = await readResponse(overviewResponse);
+      var data = await readJson(overviewResponse);
       statusEl.textContent = '';
       line(overviewEl, 'Realm', data.realm_id);
       line(overviewEl, 'Issuer', data.issuer);
@@ -286,10 +365,194 @@ const ADMIN_UI_HTML: &str = r##"<!doctype html>
         overviewEl.appendChild(note);
       }
     } catch (error) {
-      showError(error);
+      clear(overviewEl);
+      var message = error && error.message ? error.message : String(error);
+      if (error && error.status === 401 && /step-up/i.test(message)) {
+        if (/totp/i.test(message)) {
+          totpForm.hidden = false;
+          message += ' Complete step-up with a passkey or authenticator code below.';
+        } else {
+          message += ' Complete step-up with a passkey below.';
+        }
+      } else if (error && error.status === 401) {
+        message += ' Sign in below, then load the overview again.';
+      }
+      statusEl.textContent = message;
     }
   }
 
+  function recordSignedInUser(data) {
+    if (data && data.user && data.user.id) {
+      currentUserId = data.user.id;
+    }
+  }
+
+  async function finishSignIn(realm, data, message) {
+    recordSignedInUser(data);
+    statusEl.textContent = message;
+    await loadOverview(realm);
+  }
+
+  async function signInWithPassword() {
+    var realm = requireRealm();
+    var email = emailInput.value.trim();
+    var password = passwordInput.value;
+    if (!email) {
+      throw new Error('Enter your email.');
+    }
+    if (!password) {
+      throw new Error('Enter your password.');
+    }
+    try {
+      var data = await postJson(pathFor(ROUTES.password, realm), {
+        email: email,
+        password: password
+      });
+      if (data.challenge === 'push_required') {
+        currentUserId = data.user_id || null;
+        pendingPush = {
+          userId: data.user_id,
+          challengeId: data.challenge_id
+        };
+        pushStatus.textContent = 'Approve the sign-in on your device'
+          + (data.transaction_number ? ' (transaction ' + data.transaction_number + ')' : '')
+          + ', then complete the push sign-in.';
+        pushStep.hidden = false;
+        statusEl.textContent = 'Push approval required.';
+        clear(overviewEl);
+        return;
+      }
+      await finishSignIn(realm, data, 'Signed in. Loading overview...');
+    } finally {
+      passwordInput.value = '';
+    }
+  }
+
+  async function completePushSignIn() {
+    if (!pendingPush) {
+      throw new Error('No push sign-in is in progress.');
+    }
+    var realm = requireRealm();
+    var pending = pendingPush;
+    var data = await postJson(pathFor(ROUTES.password + '/push/complete', realm), {
+      user_id: pending.userId,
+      challenge_id: pending.challengeId
+    });
+    pendingPush = null;
+    pushStep.hidden = true;
+    pushStatus.textContent = '';
+    await finishSignIn(realm, data, 'Push sign-in complete. Loading overview...');
+  }
+
+  function base64UrlToBuffer(value) {
+    var padding = '';
+    var remainder = value.length % 4;
+    if (remainder === 2) {
+      padding = '==';
+    } else if (remainder === 3) {
+      padding = '=';
+    }
+    var base64 = value.replace(/-/g, '+').replace(/_/g, '/') + padding;
+    var binary = atob(base64);
+    var bytes = new Uint8Array(binary.length);
+    for (var i = 0; i < binary.length; i += 1) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return bytes.buffer;
+  }
+
+  function bufferToBase64Url(buffer) {
+    var bytes = new Uint8Array(buffer);
+    var binary = '';
+    var chunkSize = 32768;
+    for (var offset = 0; offset < bytes.length; offset += chunkSize) {
+      binary += String.fromCharCode.apply(null, bytes.subarray(offset, offset + chunkSize));
+    }
+    return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  }
+
+  function bufferField(value, name) {
+    if (!value || typeof value.byteLength !== 'number') {
+      throw new Error('passkey response did not include ' + name);
+    }
+    return bufferToBase64Url(value);
+  }
+
+  function serializeCredential(credential) {
+    var response = {
+      clientDataJSON: bufferField(credential.response.clientDataJSON, 'clientDataJSON'),
+      authenticatorData: bufferField(credential.response.authenticatorData, 'authenticatorData'),
+      signature: bufferField(credential.response.signature, 'signature')
+    };
+    if (credential.response.userHandle) {
+      response.userHandle = bufferField(credential.response.userHandle, 'userHandle');
+    }
+    return {
+      id: typeof credential.id === 'string' && credential.id
+        ? credential.id
+        : bufferToBase64Url(credential.rawId),
+      rawId: bufferField(credential.rawId, 'rawId'),
+      type: credential.type,
+      response: response
+    };
+  }
+
+  async function signInWithPasskey() {
+    var realm = requireRealm();
+    var email = emailInput.value.trim();
+    if (!email) {
+      throw new Error('Enter your email, then sign in with your passkey.');
+    }
+    if (!window.PublicKeyCredential || !navigator.credentials || typeof navigator.credentials.get !== 'function') {
+      throw new Error('This browser does not support passkey sign-in.');
+    }
+    statusEl.textContent = 'Waiting for your passkey...';
+    var start = await postJson(pathFor(ROUTES.webauthnAuthStart, realm), { email: email });
+    if (!start || !start.challenge || typeof start.challenge !== 'object') {
+      throw new Error('passkey sign-in did not return a challenge');
+    }
+    var options = start.challenge;
+    if (typeof options.challenge !== 'string') {
+      throw new Error('passkey sign-in did not return a challenge');
+    }
+    options.challenge = base64UrlToBuffer(options.challenge);
+    (options.allowCredentials || []).forEach(function (credential) {
+      if (typeof credential.id === 'string') {
+        credential.id = base64UrlToBuffer(credential.id);
+      }
+    });
+    var credential = await navigator.credentials.get({ publicKey: options });
+    if (!credential || !credential.response) {
+      throw new Error('Passkey sign-in was cancelled or unavailable.');
+    }
+    var data = await postJson(pathFor(ROUTES.webauthnAuthFinish, realm), {
+      email: email,
+      response: serializeCredential(credential)
+    });
+    await finishSignIn(realm, data, 'Passkey sign-in complete. Loading overview...');
+  }
+
+  async function signInWithTotp() {
+    var realm = requireRealm();
+    var code = totpCodeInput.value.trim();
+    if (!currentUserId) {
+      throw new Error('Sign in with password first, then enter your authenticator code.');
+    }
+    if (!code) {
+      throw new Error('Enter your authenticator code.');
+    }
+    try {
+      var data = await postJson(pathFor(ROUTES.totpAuthenticate, realm), {
+        user_id: currentUserId,
+        code: code
+      });
+      await finishSignIn(realm, data, 'Authenticator sign-in complete. Loading overview...');
+    } finally {
+      totpCodeInput.value = '';
+    }
+  }
+
+  realmInput.addEventListener('input', resetSignInState);
   form.addEventListener('submit', function (event) {
     event.preventDefault();
     var realm = realmInput.value.trim();
@@ -299,18 +562,47 @@ const ADMIN_UI_HTML: &str = r##"<!doctype html>
     }
     loadOverview(realm);
   });
+  passwordForm.addEventListener('submit', function (event) {
+    event.preventDefault();
+    signInWithPassword().catch(showError);
+  });
+  passkeyButton.addEventListener('click', function () {
+    signInWithPasskey().catch(showError);
+  });
+  pushCompleteButton.addEventListener('click', function () {
+    completePushSignIn().catch(showError);
+  });
+  totpForm.addEventListener('submit', function (event) {
+    event.preventDefault();
+    signInWithTotp().catch(showError);
+  });
 })();
 </script>
 </body>
 </html>
 "##;
 
-pub(crate) async fn admin_ui() -> impl IntoResponse {
+pub(crate) async fn admin_ui<R: Repository>(
+    State(state): State<Arc<SharedState<R>>>,
+) -> impl IntoResponse {
     // The production CSP layer inserts `script-src 'none'` only when a handler
     // sets no policy (qid-http csp_headers_layer), so this page owns a
     // per-response nonce policy like the self-contained sign-in pages do.
     let nonce = hex::nonce();
-    let page = ADMIN_UI_HTML.replace("__QID_CSP_NONCE__", &nonce);
+    let routes = serde_json::json!({
+        "elevation": "/admin/api/v1/:realm/elevation",
+        "overview": "/admin/api/v1/:realm/overview",
+        "password": state.paths.auth_password,
+        "webauthnAuthStart": state.paths.auth_webauthn_auth_start,
+        "webauthnAuthFinish": state.paths.auth_webauthn_auth_finish,
+        "totpAuthenticate": "/api/v1/:realm/auth/totp/authenticate",
+    });
+    // A configured path is server configuration, but keep a literal
+    // `</script>` out of the inline script regardless of path validation.
+    let routes_json = routes.to_string().replace('<', "\\u003c");
+    let page = ADMIN_UI_HTML
+        .replace("__QID_CSP_NONCE__", &nonce)
+        .replace("__QID_ROUTES_JSON__", &routes_json);
     let csp = format!(
         "default-src 'none'; script-src 'nonce-{nonce}'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
     );

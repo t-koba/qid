@@ -16,7 +16,7 @@ use p256::{
     ecdsa::{SigningKey, signature::Signer},
 };
 use qid_core::state::SharedState;
-use qid_storage::AnyRepository;
+use qid_storage::prelude::Repository;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -41,7 +41,7 @@ fn cbor(value: CborValue) -> Vec<u8> {
 
 /// One router owns the in-memory WebAuthn ceremony state, so start/finish
 /// pairs must use clones of it rather than separately built routers.
-pub(crate) fn auth_router(state: &Arc<SharedState<AnyRepository>>) -> Router {
+pub(crate) fn auth_router<R: Repository>(state: &Arc<SharedState<R>>) -> Router {
     qid_session::auth_routes(&state.paths).with_state(state.clone())
 }
 
@@ -160,13 +160,29 @@ pub(crate) async fn register(router: &Router, cookie: &str) {
 /// Real WebAuthn authentication: the assertion is verified by qid-session and
 /// `complete_webauthn_authentication` creates the `phr`/`webauthn` session.
 pub(crate) async fn webauthn_login(router: &Router) -> (String, String) {
-    let (status, _, challenge) = post(
+    webauthn_login_at(
         router,
         "/api/v1/test/auth/webauthn/auth/start",
-        json!({"email": EMAIL}),
+        "/api/v1/test/auth/webauthn/auth/finish",
+        EMAIL,
         None,
     )
-    .await;
+    .await
+}
+
+/// WebAuthn authentication through caller-supplied concrete routes.
+///
+/// `cookie` is the browser cookie header the caller captured from an earlier
+/// response, if any; the returned cookie is the first `name=value` pair from
+/// this ceremony's `Set-Cookie` response header.
+pub(crate) async fn webauthn_login_at(
+    router: &Router,
+    start_path: &str,
+    finish_path: &str,
+    email: &str,
+    cookie: Option<&str>,
+) -> (String, String) {
+    let (status, _, challenge) = post(router, start_path, json!({"email": email}), cookie).await;
     assert_eq!(status, StatusCode::OK, "authentication start: {challenge}");
 
     let client_data = serde_json::to_vec(&json!({
@@ -186,9 +202,9 @@ pub(crate) async fn webauthn_login(router: &Router) -> (String, String) {
 
     let (status, headers, body) = post(
         router,
-        "/api/v1/test/auth/webauthn/auth/finish",
+        finish_path,
         json!({
-            "email": EMAIL,
+            "email": email,
             "response": {
                 "id": URL_SAFE_NO_PAD.encode(b"cred"),
                 "rawId": URL_SAFE_NO_PAD.encode(b"cred"),
@@ -201,7 +217,7 @@ pub(crate) async fn webauthn_login(router: &Router) -> (String, String) {
                 },
             },
         }),
-        None,
+        cookie,
     )
     .await;
     assert_eq!(status, StatusCode::OK, "authentication finish: {body}");

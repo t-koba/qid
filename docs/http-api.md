@@ -530,10 +530,20 @@ require their configured reason and, when enabled, a valid
 
 `GET /admin/ui` serves a self-contained HTML page with no external assets. The shell
 itself requires no authentication because it contains no data. An administrator enters
-a realm and clicks **Load overview**; the page calls
+a realm and can either load the overview with an existing browser session or sign in
+in the page. Password sign-in uses the configured `auth_password` route; passkey
+sign-in uses the configured `auth_webauthn_auth_start` and
+`auth_webauthn_auth_finish` routes through the browser WebAuthn API. When a password
+sign-in returns the push challenge, the page shows the transaction number and can
+complete that same-browser challenge after device approval. When elevation reports
+that TOTP step-up is required, the page can complete the fixed
+`/api/v1/:realm/auth/totp/authenticate` route with the user id returned by password
+sign-in. After any successful sign-in, the page retries
 `POST /admin/api/v1/:realm/elevation` with the browser-session cookie and
-`x-qid-admin-reason: admin-overview`, then calls `GET /admin/api/v1/:realm/overview`
-with the returned `admin_session_id`. Server data is rendered as text only.
+`x-qid-admin-reason: admin-overview`; a session that does not meet the configured
+admin assurance still fails elevation with the server's step-up message. On success,
+the page calls `GET /admin/api/v1/:realm/overview` with the returned
+`admin_session_id`. Server data is rendered as text only.
 
 `GET /admin/api/v1/:realm/overview` is read-only and requires `DirectoryAdmin`
 (`directory.admin`). It returns `realm_id`, `issuer` (`null` when absent), `users` and
@@ -548,7 +558,7 @@ header is required for this read.
 | Method | Path | Notes |
 | --- | --- | --- |
 | `POST` | `/admin/api/v1/:realm/elevation` | Exchange a stored browser session for a bounded admin elevation. |
-| `GET` | `/admin/ui` | Admin overview HTML page (no data, no authentication required). |
+| `GET` | `/admin/ui` | Admin overview HTML page with browser sign-in/step-up controls (no data, no authentication required for the shell). |
 | `GET` | `/admin/api/v1/:realm/overview` | Realm issuer, exact user/client counts, and audit summary. Requires `DirectoryAdmin`; audit fields only with `AuditRead`. |
 | `POST` | `/admin/api/v1/breakglass/sessions/:session_id/revoke` | Revoke break-glass session. |
 | `POST` | `/admin/api/v1/key-rotation/plan` | Admin key rotation planning. |

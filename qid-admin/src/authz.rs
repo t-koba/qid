@@ -21,7 +21,7 @@ where
     R: Repository,
 {
     Router::new()
-        .route("/admin/ui", get(admin_ui))
+        .route("/admin/ui", get(admin_ui::<R>))
         .route(
             "/admin/api/v1/:realm/elevation",
             post(crate::elevation::exchange::<R>),

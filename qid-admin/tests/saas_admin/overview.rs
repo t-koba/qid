@@ -519,6 +519,7 @@ async fn overview_reports_exact_audit_total_beyond_recent_event_limit() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["cache-control"], "no-store");
     let body = response_json(response).await;
     assert_eq!(body["audit_total"].as_u64(), Some(expected_total));
     assert_eq!(body["recent_audit_events"].as_array().unwrap().len(), 10);

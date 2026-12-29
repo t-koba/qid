@@ -16,6 +16,16 @@ pub(crate) const ADMIN_AMR_HEADER: &str = "x-qid-admin-amr";
 #[cfg(test)]
 pub(crate) const ADMIN_ELEVATION_EXPIRES_AT_HEADER: &str = "x-qid-admin-elevation-expires-at";
 
+async fn no_store_admin_response(
+    mut response: axum::response::Response,
+) -> axum::response::Response {
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
 pub fn admin_routes<R>(_paths: &ServerPaths) -> Router<Arc<SharedState<R>>>
 where
     R: Repository,
@@ -229,6 +239,7 @@ where
         )
         .route("/admin/api/v1/audit", get(list_global_audit::<R>))
         .route("/admin/api/v1/:realm/audit", get(list_realm_audit::<R>))
+        .layer(axum::middleware::map_response(no_store_admin_response))
 }
 
 pub(crate) fn admin_reason(headers: &HeaderMap) -> QidResult<String> {

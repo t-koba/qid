@@ -478,7 +478,10 @@ without a live ceremony is refused without reading the realm.
 
 ## Admin API
 
-Admin mutations require admin authorization checks and, depending on config, reason, step-up, approval, or break-glass controls.
+Every matched `/admin/api/v1` response carries `Cache-Control: no-store`,
+including authorization failures; browsers and intermediaries must not store
+administrative data. Admin mutations also require admin authorization checks and,
+depending on config, reason, step-up, approval, or break-glass controls.
 
 ### Browser-session elevation
 

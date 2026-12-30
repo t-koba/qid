@@ -87,8 +87,6 @@ pub struct ServerPaths {
     pub auth_webauthn_discoverable_start: String,
     #[serde(default = "default_auth_webauthn_discoverable_finish_path")]
     pub auth_webauthn_discoverable_finish: String,
-    #[serde(default = "default_capport_details_path")]
-    pub capport_details: String,
 }
 
 impl Default for ServerPaths {
@@ -136,7 +134,6 @@ impl Default for ServerPaths {
             auth_webauthn_auth_finish: default_auth_webauthn_auth_finish_path(),
             auth_webauthn_discoverable_start: default_auth_webauthn_discoverable_start_path(),
             auth_webauthn_discoverable_finish: default_auth_webauthn_discoverable_finish_path(),
-            capport_details: default_capport_details_path(),
         }
     }
 }
@@ -194,7 +191,6 @@ impl ServerPaths {
         self.validate_authzen_discovery_collisions(public_base_url, &paths)?;
         self.validate_authzen_limits()?;
         self.validate_email_magic_link_paths()?;
-        self.validate_capport_paths()?;
         Ok(())
     }
 
@@ -284,7 +280,6 @@ impl ServerPaths {
                 "auth_webauthn_discoverable_finish",
                 self.auth_webauthn_discoverable_finish.as_str(),
             ),
-            ("capport_details", self.capport_details.as_str()),
         ];
         for (_, p) in &paths {
             if p.is_empty() {
@@ -316,7 +311,7 @@ impl ServerPaths {
         // fixed string, while no default, test, or example config gives any
         // of them an intentional `:param` use. Intentional-pattern fields
         // (`assertion`, `auth_password`, `auth_email_magic_link_*`,
-        // `auth_session_*`, `auth_webauthn_*`, `capport_details`,
+        // `auth_session_*`, `auth_webauthn_*`,
         // `dynamic_client_registration_management`) are excluded here and
         // keep their own per-field rules. Reject before any collision check,
         // regardless of collision outcome; derivation and collision logic
@@ -523,28 +518,6 @@ impl ServerPaths {
         }
         Ok(())
     }
-
-    fn validate_capport_paths(&self) -> QidResult<()> {
-        if !self
-            .capport_details
-            .split('/')
-            .any(|segment| segment == ":realm")
-        {
-            return Err(QidError::Config {
-                message: "server.paths.capport_details must contain a ':realm' segment".to_string(),
-            });
-        }
-        if [CAPPORT_BIND_PATH, CAPPORT_UNBIND_PATH, CAPPORT_LOOKUP_PATH]
-            .contains(&self.capport_details.as_str())
-        {
-            return Err(QidError::Config {
-                message:
-                    "server.paths.capport_details must not overlap a fixed CAPPORT control route"
-                        .to_string(),
-            });
-        }
-        Ok(())
-    }
 }
 
 fn default_health_path() -> String {
@@ -664,7 +637,4 @@ fn default_auth_webauthn_discoverable_start_path() -> String {
 }
 fn default_auth_webauthn_discoverable_finish_path() -> String {
     "/api/v1/:realm/auth/webauthn/discoverable/finish".to_string()
-}
-fn default_capport_details_path() -> String {
-    "/api/v1/:realm/captive-portal/api/v1/details".to_string()
 }

@@ -77,7 +77,7 @@ pub(crate) fn build_http_app(
 
     // CAPPORT stays off unless at least one realm enables network_aaa.capport.
     if capport_routes_enabled(config) {
-        app = app.merge(captive_portal_routes::<AnyRepository>(paths));
+        app = app.merge(captive_portal_routes::<AnyRepository>());
     }
 
     app = merge_optional_protocol_routes(app, config, state);

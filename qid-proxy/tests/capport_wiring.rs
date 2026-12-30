@@ -3,7 +3,7 @@ use axum::{
     http::{Request, StatusCode},
 };
 use qid_core::{
-    config::{PepCapabilityConfig, PepRegistrationConfig, ServerPaths},
+    config::{PepCapabilityConfig, PepRegistrationConfig},
     jwt::{Audience, JwtClaims, Signer},
     models::Session,
     state::SharedState,
@@ -53,79 +53,40 @@ fn capport_routes_enable_when_any_realm_opts_in() {
     assert!(capport_routes_enabled(&all_on));
 }
 
-#[test]
-fn captive_portal_routes_accept_default_and_custom_details_paths() {
-    let default_paths = ServerPaths::default();
-    assert_eq!(
-        default_paths.capport_details,
-        "/api/v1/:realm/captive-portal/api/v1/details"
-    );
-    let _default_router = captive_portal_routes::<FileRepository>(&default_paths);
-
-    let custom_paths = ServerPaths {
-        capport_details: "/capport/:realm/status".to_string(),
-        ..ServerPaths::default()
-    };
-    let _custom_router = captive_portal_routes::<FileRepository>(&custom_paths);
-}
-
 #[tokio::test]
-async fn capport_details_rejects_disabled_realms_on_default_and_custom_paths() {
-    for route in [
-        "/api/v1/:realm/captive-portal/api/v1/details",
-        "/capport/:realm/status",
-    ] {
-        let mut config = config_with_capport(&[("disabled", false), ("enabled", true)]);
-        config.server.paths.capport_details = route.to_string();
-        config.validate().expect("valid CAPPORT test config");
+async fn qid_does_not_serve_capport_status() {
+    let config = config_with_capport(&[("enabled", true)]);
+    config.validate().expect("valid CAPPORT test config");
 
-        let path =
-            std::env::temp_dir().join(format!("qid-capport-isolation-{}.json", ulid::Ulid::new()));
-        let repo = Arc::new(
-            FileRepository::new(path.to_str().expect("valid temp path"))
-                .await
-                .expect("file repository"),
-        );
-        repo.migrate().await.expect("file repository migration");
-        let signer = Arc::new(qid_crypto::LocalSigner::from_secret(
-            "capport-test",
-            b"capport realm isolation test key",
-        ));
-        let state = Arc::new(
-            SharedState::new(
-                config.clone(),
-                Arc::clone(&repo),
-                signer,
-                serde_json::json!({}),
-            )
+    let path = std::env::temp_dir().join(format!("qid-capport-status-{}.json", ulid::Ulid::new()));
+    let repo = Arc::new(
+        FileRepository::new(path.to_str().expect("valid temp path"))
+            .await
+            .expect("file repository"),
+    );
+    repo.migrate().await.expect("file repository migration");
+    let signer = Arc::new(qid_crypto::LocalSigner::from_secret(
+        "capport-test",
+        b"capport status test key",
+    ));
+    let state = Arc::new(
+        SharedState::new(config, Arc::clone(&repo), signer, serde_json::json!({}))
             .expect("shared state"),
-        );
-        let app = captive_portal_routes::<FileRepository>(&config.server.paths)
-            .with_state(Arc::clone(&state));
+    );
+    let app = captive_portal_routes::<FileRepository>().with_state(state);
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/enabled/captive-portal/api/v1/details")
+                .body(Body::empty())
+                .expect("GET request"),
+        )
+        .await
+        .expect("CAPPORT status response");
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
 
-        for (realm, expected) in [
-            ("disabled", StatusCode::NOT_FOUND),
-            ("enabled", StatusCode::OK),
-        ] {
-            let uri = route.replace(":realm", realm);
-            let response = app
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .uri(uri)
-                        .body(Body::empty())
-                        .expect("GET request"),
-                )
-                .await
-                .expect("CAPPORT response");
-            assert_eq!(response.status(), expected, "realm {realm} at {route}");
-        }
-
-        drop(app);
-        drop(state);
-        drop(repo);
-        let _ = std::fs::remove_file(path);
-    }
+    drop(repo);
+    let _ = std::fs::remove_file(path);
 }
 
 #[test]
@@ -246,8 +207,7 @@ async fn capport_bind_validates_sessions_before_creating_or_replacing_bindings()
         )
         .expect("shared state"),
     );
-    let app = captive_portal_routes::<FileRepository>(&config.server.paths)
-        .with_state(Arc::clone(&state));
+    let app = captive_portal_routes::<FileRepository>().with_state(Arc::clone(&state));
     let active = capport_session(&realm, now);
     repo.create_session(&active).await.expect("active session");
 

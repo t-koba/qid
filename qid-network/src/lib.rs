@@ -22,7 +22,6 @@ use qid_core::error::{QidError, QidResult};
 #[cfg(feature = "quic")]
 pub mod quic;
 
-pub mod capport;
 #[cfg(feature = "radius-tls")]
 pub mod eap_tls;
 #[cfg(feature = "radius-tls")]

@@ -103,7 +103,6 @@ fn server_paths_intentional_pattern_params_remain_valid() {
         "/custom/:realm/webauthn/discoverable/finish".to_string();
     config.server.paths.dynamic_client_registration_management =
         "/custom/register/:client_id".to_string();
-    config.server.paths.capport_details = "/custom/:realm/details".to_string();
     config.server.paths.auth_email_magic_link_send = "/mail/:realm/send".to_string();
     config.server.paths.auth_email_magic_link_verify = "/mail/:realm/confirm".to_string();
     config

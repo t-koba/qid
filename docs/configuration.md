@@ -206,10 +206,10 @@ Profiles are not marketing labels. They are validation bundles that make a deplo
 | `fapi` | HTTP Message Signatures, PAR, RAR, DPoP, mTLS, private_key_jwt, JARM, required PAR, signed request objects, JWT introspection, and sender-constrained or high-risk resource servers. |
 | `vc` | All `fapi` requirements plus a dedicated `issuer_key_ref` for every realm; the deployment serves the qid-private credential issuance, status and presentation-verification routes, plus OID4VCI `jwt_vc_json` (`qid_identity_jwt_vc_json`) and the opt-in `dc+sd-jwt` (`qid_identity_dc_sd_jwt`, draft-28 Type Metadata `vct`) profiles for supported asymmetric issuer signers; `dc+sd-jwt` additionally requires a valid HTTPS `server.public_base_url`. |
 | `workload` | SPIFFE Workload API, X.509-SVID, JWT-SVID, short-lived credentials, RATS/EAT, OAuth token exchange, workload CA key reference, mTLS, and private_key_jwt. |
-| `network-aaa` | At least one RADIUS authentication transport (UDP or RadSec), EAP and EAP-TLS configuration, CAPPORT, CoA and accounting with UDP bind addresses, directory authority with an enabled provider, mTLS, and a 16+ byte shared secret. |
+| `network-aaa` | At least one RADIUS authentication transport (UDP or RadSec), EAP and EAP-TLS configuration, CAPPORT session-binding control, CoA and accounting with UDP bind addresses, directory authority with an enabled provider, mTLS, and a 16+ byte shared secret. |
 | `high-assurance` | All `fapi` requirements plus a remote KMS/HSM/PKCS#11 keyring declaration, admin approval, admin step-up, a declared backup target, passkeys, mTLS, and passwordless-only realms. Runtime support currently covers AWS KMS ES256 when `aws-kms-signer` is enabled; official qidd release binaries include this feature. |
 
-CAPPORT HTTP routes are toggled independently of RADIUS. For an OIDC deployment that only needs CAPPORT routes under `network_aaa`, use profile `oidc` and set only `realms[].protocols.network_aaa.capport: true`, as in the captive-portal sample; the `network-aaa` profile remains a full AAA profile and continues to require EAP-TLS material.
+CAPPORT session-binding control routes are toggled independently of RADIUS. For an OIDC deployment that only needs those control routes under `network_aaa`, use profile `oidc` and set only `realms[].protocols.network_aaa.capport: true`, as in the captive-portal sample; the `network-aaa` profile remains a full AAA profile and continues to require EAP-TLS material. qidd does not serve RFC 8908 status; the enforcement point reports its own observed network-access state.
 
 Under `realms[].protocols.network_aaa`, select one or both authentication transports per realm. `radius: true` enables UDP authentication and requires `radius_authentication_bind`. `radius_tls: true` enables RadSec and requires `radius_tls_bind`, `radius_tls_certificate_path`, `radius_tls_private_key_path`, `radius_tls_client_ca_path`, and `radius_tls_client_fingerprints`. For RadSec-only authentication, leave `radius` false and omit `radius_authentication_bind`; qidd does not open a UDP authentication socket. Accounting still requires its own UDP listener, and UDP CoA is gated by `coa` + `coa_bind`; `coa_tls: true` (requires `radius_tls`) additionally answers CoA/Disconnect over the RadSec listener without opening the UDP CoA listener. `tacacs_plus: true` enables TACACS+ over TCP and requires `tacacs_plus_bind` (a socket address) and the realm `shared_secret`; `tacacs_plus_bind` follows the same bind-address rules as `accounting_bind`. `tacacs_plus_max_priv_lvl` (range 0-15, default 1) caps the `priv-lvl` granted in authorization replies. `tacacs_plus_single_connect_idle_timeout_seconds` (any positive value, default 300) bounds the wait for the next header once single-connect is advertised on the first reply; a timeout closes the connection. `accounting_sink_queue_capacity` (any positive value that fits in `usize`, default 1024; the queue allocates only for records actually enqueued, so the value is a logical length cap, not a preallocation) bounds the shared async accounting sink queue (lines) and `accounting_sink_record_timeout_seconds` (any positive value, default 5) bounds how long each record may wait for the flush before the request fails; both are deployment policy set per realm under `network_aaa`.
 
@@ -424,7 +424,7 @@ Important subkeys:
   Without `keys`, configure `http_message_signatures.shared_secret` for HMAC and optionally pin `http_message_signatures.key_id`. This secret is not a fallback for unknown key IDs in a configured list.
 - `cors.allowed_origins`: absolute HTTP(S) origins or `*`.
 - `cors.allow_credentials`: cannot be combined with wildcard origin.
-- `paths`: configurable canonical paths for health, discovery, OAuth, session auth, WebAuthn, PEP, logout, CAPPORT details, and related endpoints.
+- `paths`: configurable canonical paths for health, discovery, OAuth, session auth, WebAuthn, PEP, logout, and related endpoints.
 - `trust_chain_max_depth`: deployment-wide maximum statements including leaf and anchor for `/federation/v1/trust-chain/validate` (positive `u64`, default 5). Checked before signed token decoding and during structural validation. Validation fails closed if the limit cannot fit `usize`. `/federation/:realm/discover` routes inbound providers and does not process signed chains.
 - `max_dcr_request_bytes`: maximum dynamic client registration request body in bytes; default 2097152 (2 MiB, matching axum's previous default); must be positive; requests over the limit are rejected before parsing. On signed routes the same limit also bounds the HTTP message signature layer's first content-digest read+hash, so oversized signed bodies are rejected with HTTP 413 before signature verification and never reach parsing. Values above 16 MiB (16777216) are rejected at load when HTTP message signatures are enabled with `require_content_digest`, because the content-digest verifier buffers request bodies up to that limit; lower the DCR limit or disable digest requirement to use a larger value.
 - `dcr_registration_access_token_ttl_seconds`: lifetime in seconds of dynamic client registration access tokens; positive `u64` at most `usize::MAX` (platform representation of the `exp` claim), default 3600 (one hour). Issuance computes `exp` with checked arithmetic and fails closed if `now + ttl` is unrepresentable.
@@ -553,7 +553,7 @@ claiming success; if a commit outcome is ambiguous, any intents that did commit
 remain owned by the worker. The queue never grows past the configured capacity,
 and expired records are cleaned in bounded batches.
 
-Path values must start with `/`, must not be empty, and must be unique. `paths.capport_details` must additionally contain an Axum `:realm` segment and must not reuse the fixed CAPPORT bind, unbind, or lookup path.
+Path values must start with `/`, must not be empty, and must be unique.
 
 OAuth clients using `tls_client_auth` or `self_signed_tls_client_auth` can authenticate directly to `qidd` when `tls.client_ca` is configured. The TLS layer validates the certificate path before the OAuth layer binds the SHA-256 leaf thumbprint. Authenticated PEP-provided mTLS metadata remains available for deployments that terminate client TLS at a registered enforcement point.
 
@@ -581,11 +581,11 @@ Selected default paths:
 | `authzen_search_max` | `100` |
 | `authzen_search_scan_max` | `1000` |
 | `well_known_authzen_configuration` | `/.well-known/authzen-configuration` |
-| `capport_details` | `/api/v1/:realm/captive-portal/api/v1/details` |
 
-The CAPPORT routes are mounted only when at least one realm sets
-`network_aaa.capport: true` (default `false`), and every CAPPORT handler
-re-checks the requested realm, so enabling one realm never enables another.
+The CAPPORT bind, unbind, and lookup control routes are mounted only when
+at least one realm sets `network_aaa.capport: true` (default `false`); each
+handler re-checks the requested realm. qidd does not expose the RFC 8908 status
+API, which belongs at the enforcement point that observes network admission.
 
 ## Storage
 

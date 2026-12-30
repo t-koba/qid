@@ -119,8 +119,8 @@ smallest interoperable OIDC authorization-code deployment, then move to
 
 ### 09-network-access
 
-- `radius-eap-tls.yaml`: network-aaa profile with RADIUS/TLS, EAP-TLS material, CAPPORT, accounting, and directory authority. EAP-TLS runs on each enabled authentication transport through one bounded per-realm coordinator; provision an explicit leaf-certificate fingerprint-to-user mapping (the empty default denies all) and validate the separately provisioned files with `qidc check`. The tested OCSP peer boundary is documented in [development](../docs/development.md#independent-radius-eap-tls-ocsp-peer).
-- `captive-portal-oidc-bridge.yaml`: OIDC profile with only the CAPPORT HTTP flag enabled. It does not configure a RADIUS listener or require EAP-TLS material.
+- `radius-eap-tls.yaml`: network-aaa profile with RADIUS/TLS, EAP-TLS material, CAPPORT session-binding control, accounting, and directory authority. EAP-TLS runs on each enabled authentication transport through one bounded per-realm coordinator; provision an explicit leaf-certificate fingerprint-to-user mapping (the empty default denies all) and validate the separately provisioned files with `qidc check`. The tested OCSP peer boundary is documented in [development](../docs/development.md#independent-radius-eap-tls-ocsp-peer).
+- `captive-portal-oidc-bridge.yaml`: OIDC profile with only the CAPPORT session-binding control flag enabled. It does not configure a RADIUS listener or require EAP-TLS material.
 
 ### 10-storage-and-ops
 

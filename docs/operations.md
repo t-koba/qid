@@ -812,8 +812,10 @@ RADIUS/DTLS is not implemented. This includes RFC 7360 and DTLS 1.3 from RFC 914
 
 CAPPORT bind/unbind/lookup state is process-local and not shared across qidd
 instances. Restarts discard bindings; a lookup routed to another instance can
-report `not_bound`. Do not enable CAPPORT in a multi-instance deployment; use a
-single `qidd` instance. The RFC 8908 details endpoint is independent of this state.
+report `not_bound`. Use one qidd instance while binding is enabled. qidd does
+not publish RFC 8908 status: the network enforcement point must report the live
+access state it observes, because a qid session or binding does not establish
+that the network has admitted the client.
 
 If RadSec is enabled, configure separate [RadSec and EAP-TLS material](configuration.md#profiles), including the per-realm RadSec leaf pins. The RadSec listener requires mutual TLS with a pinned client leaf, disables TLS session resumption, and accepts 20–4,096 byte RADIUS frames using the packet Length. Each realm defaults to at most 128 simultaneous RadSec streams and a 10-second TLS handshake deadline; authenticated connections are reclaimed after the configured idle, frame, and write deadlines (see the RadSec limits in [configuration](configuration.md)), freeing their slot for a healthy peer. It handles Access-Request only; accounting and CoA remain on UDP. The configured realm shared secret and a valid Message-Authenticator are still required over both transports.
 

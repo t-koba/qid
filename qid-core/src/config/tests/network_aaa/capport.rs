@@ -11,7 +11,7 @@ fn capport_can_be_enabled_without_radius_or_eap_tls_in_oidc_profile() {
     assert!(!network_aaa.eap_tls);
     config
         .validate()
-        .expect("CAPPORT HTTP routes do not require RADIUS or EAP-TLS material");
+        .expect("CAPPORT binding routes do not require RADIUS or EAP-TLS material");
 
     config.realms[0].protocols.network_aaa = serde_json::from_value(serde_json::json!({
         "capport": true,

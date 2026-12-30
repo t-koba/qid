@@ -5,7 +5,7 @@ Development should follow the product model documented in [README.md](README.md)
 ## Workspace Ownership
 
 - Put shared config, runtime plan, domain models, and cross-field validation in `qid-core`.
-- Put PEP decision, signed assertion, and captive portal bridge behavior in `qid-proxy`.
+- Put PEP decision, signed assertion, and authenticated captive-portal session binding in `qid-proxy`; the network enforcement point owns RFC 8908 status.
 - Put protocol-specific behavior in the corresponding protocol crate, such as `qid-oauth`, `qid-oidc`, `qid-saml`, `qid-scim`, or `qid-federation`.
 - Put lifecycle, governance, risk, resource, and operations behavior in their domain crates.
 - Treat PEP request body values as assertions to validate, not as authentication truth.

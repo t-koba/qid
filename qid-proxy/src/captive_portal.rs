@@ -9,14 +9,14 @@ use qid_core::web::JsonObject;
 use qid_core::{
     config::{
         CAPPORT_BIND_PATH, CAPPORT_LOOKUP_PATH, CAPPORT_UNBIND_PATH, NetworkAaaProtocolConfig,
-        QidConfig, ServerPaths,
+        QidConfig,
     },
     error::{QidError, QidResult},
     state::SharedState,
     util::now_seconds,
 };
 use qid_storage::prelude::*;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::collections::{BTreeSet, HashMap};
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -24,28 +24,6 @@ use std::sync::Mutex;
 
 const CAPPORT_CONTROL_CAPABILITY: &str = "captive_portal";
 const CAPPORT_CONTROL_CAPABILITY_ALIAS: &str = "capport";
-
-/// RFC 8908 §4.1 captive-portal API response body.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct CaptivePortalApiResponse {
-    /// RFC 8908 §4.1.1: `true` when the requesting client is operating from
-    /// inside a captive portal. When `false` the other fields MAY be omitted
-    /// or returned as `null`.
-    pub captive: bool,
-    /// RFC 8908 §4.1.2: URL the user should be redirected to in order to
-    /// satisfy the portal's terms. Omitted when `captive` is `false`.
-    #[serde(rename = "user-portal-url", skip_serializing_if = "Option::is_none")]
-    pub user_portal_url: Option<String>,
-    /// RFC 8908 §4.1.3: URL that human operators can visit to learn more
-    /// about the venue that is operating the captive portal.
-    #[serde(rename = "venue-info-url", skip_serializing_if = "Option::is_none")]
-    pub venue_info_url: Option<String>,
-    /// RFC 8908 §4.1.4: seconds remaining until the current grant of
-    /// network access expires. Omitted when the portal does not enforce
-    /// a time limit.
-    #[serde(rename = "seconds-remaining", skip_serializing_if = "Option::is_none")]
-    pub seconds_remaining: Option<u64>,
-}
 
 type Key = (String, IpAddr);
 type Bindings = Arc<Mutex<Leases>>;
@@ -150,14 +128,12 @@ fn lease_deadline(session: &qid_core::Session, realm: &str, now: u64, limit: u64
     (session.realm_id == realm && session.is_active(now) && now < end).then_some(end)
 }
 
-pub fn captive_portal_routes<R: Repository>(paths: &ServerPaths) -> Router<Arc<SharedState<R>>> {
+pub fn captive_portal_routes<R: Repository>() -> Router<Arc<SharedState<R>>> {
     Router::new()
         .route(CAPPORT_BIND_PATH, post(captive_portal_bind::<R>))
         .route(CAPPORT_UNBIND_PATH, post(captive_portal_unbind::<R>))
         .route(CAPPORT_LOOKUP_PATH, get(captive_portal_lookup::<R>))
         .layer(Extension(Bindings::default()))
-        // RFC 8908 §4.1 CAPPORT API path (configurable via server.paths).
-        .route(&paths.capport_details, get(captive_portal_details::<R>))
         .layer(axum::middleware::map_response(no_store))
 }
 
@@ -359,30 +335,8 @@ fn authenticate_capport_control_adapter<R: Repository>(
     }
 }
 
-/// RFC 8908 §4.1 CAPPORT API handler.
-async fn captive_portal_details<R: Repository>(
-    State(state): State<Arc<SharedState<R>>>,
-    Path(realm): Path<String>,
-) -> Response {
-    if let Err(error) = require_capport_realm(&state, &realm) {
-        return qid_http::error_response(error);
-    }
-    let body = CaptivePortalApiResponse {
-        captive: false,
-        user_portal_url: None,
-        venue_info_url: Some(format!(
-            "{}/api/v1/{}/captive-portal/venue",
-            state.plan.public_base_url.trim_end_matches('/'),
-            realm
-        )),
-        seconds_remaining: None,
-    };
-    Json(body).into_response()
-}
-
 async fn no_store(mut response: Response) -> Response {
-    // The `Cache-Control` header on CAPPORT responses must forbid
-    // shared caching to avoid leaking session state across users.
+    // CAPPORT control responses must not be shared across users.
     response.headers_mut().insert(
         axum::http::header::CACHE_CONTROL,
         axum::http::HeaderValue::from_static("no-store, max-age=0"),

@@ -78,12 +78,12 @@ flowchart LR
 | `qid-directory` | LDAP/AD connectors, directory routes, sync logic, filter handling. |
 | `qid-federation` | Inbound OIDC/SAML/social broker, OpenID Federation discovery and trust-chain validation. |
 | `qid-resource` | Device registry, FedCM, CIAM, SPIFFE/workload identity routes. |
-| `qid-proxy` | Generic PEP decision/AuthZEN, PEP assertion, captive portal bridge. |
+| `qid-proxy` | Generic PEP decision/AuthZEN, PEP assertion, authenticated captive-portal session binding. |
 | `qid-policy` | Native policy engine and policy models. |
 | `qid-risk` | Risk scoring and `/risk/v1/evaluate`. |
 | `qid-iga` | Entitlements, access packages, grants, JIT privilege, reviews, certifications, ReBAC, findings. |
 | `qid-vc` | Credential issuance, status and presentation verification with selective-disclosure, mdoc, HAIP and bitstring helpers. |
-| `qid-network` | RADIUS wire authentication and RADIUS/TLS transport; EAP-TLS framing, Rustls conversation, and replay-safe RADIUS State coordination used by qidd's UDP and RADIUS/TLS authentication listeners; CAPPORT and QUIC helpers. |
+| `qid-network` | RADIUS wire authentication and RADIUS/TLS transport; EAP-TLS framing, Rustls conversation, and replay-safe RADIUS State coordination used by qidd's UDP and RADIUS/TLS authentication listeners; QUIC helpers. |
 | `qid-admin` | Admin REST API, tenant/SaaS objects, audit export/verification, key rotation planning, policy simulation. |
 | `qid-ops` | Backup/restore planning, cache keys, key rotation plans, cluster/cache operations. |
 | `qidd` | HTTP daemon and runtime assembly. |
@@ -149,7 +149,7 @@ A client id is unique within a realm, so the authorization server resolves the c
 
 ## HTTP Assembly
 
-`qidd` always installs the core health/readiness/JWKS, OIDC/OAuth, admin, session, directory, risk, IGA, captive portal, middleware, metrics, CSRF, CSP, HSTS, security header, and CORS surfaces required by the configured profile.
+`qidd` installs the core health/readiness/JWKS, OIDC/OAuth, admin, session, directory, risk, IGA, middleware, metrics, CSRF, CSP, HSTS, security header, and CORS surfaces required by the configured profile. Authenticated CAPPORT binding control routes are conditional on `network_aaa.capport`; the RFC 8908 status API stays at the enforcement point, which observes network admission.
 
 Optional route surfaces are enabled from config:
 

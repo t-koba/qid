@@ -717,7 +717,6 @@ Repeating the same evaluation inputs with freshly authenticated requests returns
 | `POST` | `/api/v1/:realm/captive-portal/bind` | Bind captive portal session. |
 | `POST` | `/api/v1/:realm/captive-portal/unbind` | Unbind captive portal session. |
 | `GET` | `/api/v1/:realm/captive-portal/lookup` | Lookup captive portal binding. |
-| `GET` | configurable `capport_details`, default `/api/v1/:realm/captive-portal/api/v1/details` | CAPPORT details. |
 
 For a PEP assertion, send `application/json` with `edge` (the registration
 name) and exactly one of `session` or `access_token`. Do not send query
@@ -726,9 +725,12 @@ parameters. An access token must target the registration audience and have
 `POST` and the public URL of the configured assertion route for that realm.
 The non-cacheable response carries `assertion` and `expires_at` (Unix seconds).
 
-CAPPORT routes are mounted only when at least one realm enables
-`network_aaa.capport` (default `false`), and every CAPPORT handler rejects
-realms without the flag, so enabling one realm never enables another.
+The authenticated CAPPORT binding routes are mounted only when at least
+one realm enables `network_aaa.capport` (default `false`), and each control
+handler rejects realms without the flag. qidd does not serve the RFC 8908
+status API: the enforcement point must publish that endpoint from its observed
+per-client network-access state. A qid session or binding alone does not prove
+that the network has admitted a client.
 
 CAPPORT control requires a bearer token for a registered adapter with the
 `captive_portal` capability. Bind accepts JSON `src_ip` (IPv4 or IPv6),
@@ -743,8 +745,9 @@ session in the realm instead of just the given IP.
 
 CAPPORT bind/unbind/lookup state is process-local and not shared across qidd
 instances. A restart drops bindings, and a lookup routed to another instance can
-report `not_bound`; use one qidd instance while CAPPORT is enabled. The RFC 8908
-details endpoint is independent of this binding state.
+report `not_bound`; use one qidd instance while CAPPORT binding is enabled.
+The enforcement point serves RFC 8908 independently and reports its own live
+network-access state.
 
 ## SCIM
 

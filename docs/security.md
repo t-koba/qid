@@ -12,6 +12,17 @@ qid is fail-closed by default because it sits on identity, token, policy, and PE
 | PEP to qid | credential-bound registration, audience, replay, capability, schema, and fail-closed validation. |
 | qid to PEP | short-lived signed assertions or signed decision responses where configured, minimal PII, scoped audience. |
 
+## Inbound OIDC identity broker
+
+Inbound OIDC/social code callbacks use the upstream provider to authenticate a
+person, not to broker upstream API authority to qid clients. qid verifies the
+provider's ID token when present; otherwise it uses the access token to fetch
+UserInfo. It maps the resulting trusted claims to a local identity and does not
+persist or return the provider's access or refresh tokens. Any tokens qid issues
+to its own clients follow qid's authorization and policy controls. Upstream
+provider consent is not authorization for a qid client to call that provider's
+APIs.
+
 ## Server-fetched client callbacks
 
 Backchannel logout and CIBA ping use independent, per-realm exact-origin allowlists

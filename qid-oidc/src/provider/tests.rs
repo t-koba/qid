@@ -99,6 +99,52 @@ fn public_clients_require_s256_and_optional_confidential_clients_reject_other_me
 }
 
 #[test]
+fn loopback_redirect_port_variance_is_limited_to_public_clients() {
+    use serde_json::json;
+
+    let config = qid_core::test_helpers::test_config();
+    let realm_id = config.realms[0].id.clone();
+    let registered = "http://127.0.0.1:3000/callback?tenant=acme";
+    let requested = "http://127.0.0.1:51004/callback?tenant=acme";
+    let make_client = |client_type: &str| -> qid_core::models::Client {
+        serde_json::from_value(json!({
+            "id": "client-registration",
+            "client_id": "client",
+            "realm_id": realm_id,
+            "client_type": client_type,
+            "token_endpoint_auth_method": if client_type == "public" { "none" } else { "client_secret_basic" },
+            "redirect_uris": [registered],
+            "grant_types": ["authorization_code"]
+        }))
+        .unwrap()
+    };
+    let challenge = qid_core::util::sha256_base64url("test verifier");
+    let make_request = |redirect_uri: &str| {
+        serde_json::from_value(json!({
+            "client_id": "client",
+            "response_type": "code",
+            "redirect_uri": redirect_uri,
+            "code_challenge": challenge,
+            "code_challenge_method": "S256"
+        }))
+        .unwrap()
+    };
+
+    let public = make_client("public");
+    super::validate_authorize_request(&config, &make_request(requested), &public).unwrap();
+
+    let confidential = make_client("confidential");
+    assert!(
+        super::validate_authorize_request(&config, &make_request(requested), &confidential)
+            .is_err()
+    );
+    assert!(
+        super::validate_authorize_request(&config, &make_request(registered), &confidential)
+            .is_ok()
+    );
+}
+
+#[test]
 fn cimd_boundary_admits_suffix_and_blocks_lookalikes() {
     use serde_json::json;
     let mut config = qid_core::test_helpers::test_config();

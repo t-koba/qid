@@ -48,7 +48,11 @@ pub(super) fn validate_authorize_request(
         return Err(bad_request("JARM response_mode=jwt is required"));
     }
 
-    if !client.redirect_uris.contains(&req.redirect_uri) {
+    if !qid_core::oauth::registered_redirect_uri_matches(
+        &client.redirect_uris,
+        &req.redirect_uri,
+        client.client_type == qid_core::models::ClientType::Public,
+    ) {
         tracing::warn!(
             client_id = %client.client_id,
             realm = %client.realm_id,

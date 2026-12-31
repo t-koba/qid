@@ -61,6 +61,10 @@ and client-actionable messages.
 | `GET` | `/.well-known/webfinger` | WebFinger discovery. |
 
 Registered redirect, post-logout redirect, and front-channel logout URIs are validated: no wildcards, fragments or userinfo, HTTPS except true loopback HTTP, and no reserved response parameter name (`code`, `state`, `iss`, `error`, `error_description`, `response`) in the query; registrations carrying such a query are rejected.
+At authorization, a public client may vary only the port of a registered
+HTTP loopback-IP redirect URI; its IP literal, path, and query remain exact. The
+actual redirect URI is stored with the code and must match exactly at token
+redemption.
 
 ## OAuth
 

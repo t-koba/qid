@@ -116,3 +116,49 @@ async fn authorize_rejects_reserved_query_name_in_registered_redirect() {
         "{body}"
     );
 }
+
+#[tokio::test]
+async fn public_native_client_can_redeem_code_from_ephemeral_loopback_port() {
+    let (app, state) = setup().await;
+    let registered = "http://127.0.0.1:3000/callback?tenant=acme";
+    let requested = "http://127.0.0.1:51004/callback?tenant=acme";
+    register_query_bearing_redirect_uri(&state, registered).await;
+    create_browser_session(&state, "sid-loopback-port").await;
+
+    let response = get_uri(
+        app.clone(),
+        format!(
+            "{}?client_id=par-client&response_type=code&redirect_uri={}&scope=openid&state=loopback-state&nonce=loopback-nonce&code_challenge={}&code_challenge_method=S256",
+            state.paths.authorize,
+            urlencoding::encode(requested),
+            util::sha256_base64url(PKCE_VERIFIER)
+        ),
+        Some("__Host-qid=sid-loopback-port"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+    let location = redirect_location(&response);
+    assert!(location.starts_with(&format!("{requested}&")), "{location}");
+    let code = extract_query_param(&location, "code").expect("authorization code");
+
+    let redeem = |redirect_uri: &str| {
+        format!(
+            "grant_type=authorization_code&client_id=par-client&code={}&redirect_uri={}&code_verifier={}",
+            urlencoding::encode(&code),
+            urlencoding::encode(redirect_uri),
+            urlencoding::encode(PKCE_VERIFIER)
+        )
+    };
+    let wrong_port = post_form(
+        app.clone(),
+        state.paths.token.clone(),
+        &redeem("http://127.0.0.1:51005/callback?tenant=acme"),
+    )
+    .await;
+    assert_eq!(wrong_port.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(json_body(wrong_port).await["error"], "invalid_grant");
+
+    let redeemed = post_form(app, state.paths.token.clone(), &redeem(requested)).await;
+    assert_eq!(redeemed.status(), StatusCode::OK);
+    assert!(json_body(redeemed).await["access_token"].is_string());
+}

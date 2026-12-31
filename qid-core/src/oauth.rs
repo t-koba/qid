@@ -167,6 +167,69 @@ pub fn is_loopback_host(host: Option<url::Host<&str>>) -> bool {
     }
 }
 
+/// Whether a requested redirect URI matches one registered URI.
+///
+/// When enabled for a public client, the only permitted difference is
+/// the port of an HTTP loopback-IP URI (RFC 8252 §§7.3, 8.4; RFC 9700 §4.1.3).
+/// Every other URI component remains byte-for-byte identical.
+pub fn registered_redirect_uri_matches(
+    registered: &[String],
+    requested: &str,
+    allow_loopback_port_variation: bool,
+) -> bool {
+    registered.iter().any(|candidate| {
+        candidate == requested
+            || (allow_loopback_port_variation
+                && loopback_uri_without_port(candidate)
+                    .zip(loopback_uri_without_port(requested))
+                    .is_some_and(|(candidate, requested)| candidate == requested))
+    })
+}
+
+fn loopback_uri_without_port(uri: &str) -> Option<String> {
+    let parsed = url::Url::parse(uri).ok()?;
+    if parsed.scheme() != "http"
+        || parsed.fragment().is_some()
+        || !is_loopback_ip_literal(parsed.host())
+    {
+        return None;
+    }
+    let authority_start = uri.find("://")? + 3;
+    let rest = &uri[authority_start..];
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let (host_end, port) = if authority.starts_with('[') {
+        let close = authority.find(']')?;
+        (close + 1, &authority[close + 1..])
+    } else {
+        let host_end = authority.find(':').unwrap_or(authority.len());
+        (host_end, &authority[host_end..])
+    };
+    if !port.is_empty() {
+        let digits = port.strip_prefix(':')?;
+        if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+    }
+
+    let mut without_port = String::with_capacity(uri.len());
+    without_port.push_str(&uri[..authority_start]);
+    without_port.push_str(&authority[..host_end]);
+    without_port.push_str(&rest[authority_end..]);
+    Some(without_port)
+}
+
+fn is_loopback_ip_literal(host: Option<url::Host<&str>>) -> bool {
+    match host {
+        Some(url::Host::Ipv4(address)) => address.is_loopback(),
+        Some(url::Host::Ipv6(address)) => address.is_loopback(),
+        Some(url::Host::Domain(_)) | None => false,
+    }
+}
+
 /// Why one header field value is not a usable `Bearer` credential.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BearerCredentialError {

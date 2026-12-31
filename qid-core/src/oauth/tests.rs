@@ -1,7 +1,7 @@
 use super::{
     BearerCredentialError, RedirectUriError, bearer_credential, bearer_token_from,
-    client_registration_matches, reject_sender_constrained_bearer_token,
-    validate_authorization_details, validate_redirect_uri,
+    client_registration_matches, registered_redirect_uri_matches,
+    reject_sender_constrained_bearer_token, validate_authorization_details, validate_redirect_uri,
 };
 use crate::config::{OAuthProtocolConfig, OAuthResourceServerConfig, ProtocolConfig, RealmConfig};
 use axum::http::{HeaderMap, HeaderValue};
@@ -145,6 +145,38 @@ fn redirect_uri_accepts_https_and_true_loopback_http() {
         "http://[::1]:3000/cb",
     ] {
         validate_redirect_uri(uri).expect(uri);
+    }
+}
+
+#[test]
+fn loopback_redirect_matching_varies_only_the_port_when_enabled() {
+    let registered = vec![
+        "http://127.0.0.1:3000/callback?tenant=acme".to_string(),
+        "http://[::1]:3000/callback?tenant=acme".to_string(),
+    ];
+    let ipv4 = "http://127.0.0.1:51004/callback?tenant=acme";
+    let ipv6 = "http://[::1]:61023/callback?tenant=acme";
+    assert!(registered_redirect_uri_matches(&registered, ipv4, true));
+    assert!(registered_redirect_uri_matches(&registered, ipv6, true));
+    assert!(!registered_redirect_uri_matches(&registered, ipv4, false));
+    assert!(registered_redirect_uri_matches(
+        &registered,
+        "http://127.0.0.1:3000/callback?tenant=acme",
+        false
+    ));
+
+    for changed in [
+        "http://127.0.0.2:51004/callback?tenant=acme",
+        "http://127.0.0.1:51004/other?tenant=acme",
+        "http://127.0.0.1:51004/callback?tenant=other",
+        "https://127.0.0.1:51004/callback?tenant=acme",
+        "http://192.0.2.1:51004/callback?tenant=acme",
+        "http://localhost:51004/callback?tenant=acme",
+    ] {
+        assert!(
+            !registered_redirect_uri_matches(&registered, changed, true),
+            "accepted {changed}"
+        );
     }
 }
 

@@ -106,6 +106,95 @@ where
     );
 }
 
+/// Recent audit lists are ordered, realm-scoped and limited consistently.
+pub async fn assert_audit_list_order_and_limit<R>(repo: &R)
+where
+    R: AuditRepository + RealmRepository,
+{
+    let realm = RealmId("realm-audit-page".to_string());
+    let other_realm = RealmId("realm-audit-page-other".to_string());
+    repo.create_realm(
+        &TenantId("tenant-audit-page".to_string()),
+        &realm,
+        "https://audit-page.example.com",
+        Some("Audit Page Realm"),
+    )
+    .await
+    .expect("create audit page realm failed");
+    repo.create_realm(
+        &TenantId("tenant-audit-page-other".to_string()),
+        &other_realm,
+        "https://audit-page-other.example.com",
+        Some("Other Audit Page Realm"),
+    )
+    .await
+    .expect("create other audit page realm failed");
+
+    let event = |id: &str, realm_id: &RealmId, created_at| AuditEvent {
+        id: id.to_string(),
+        realm_id: Some(realm_id.0.clone()),
+        actor: "audit-page-test".to_string(),
+        action: "audit.page.test".to_string(),
+        target_type: "test".to_string(),
+        target_id: id.to_string(),
+        reason: "audit page contract".to_string(),
+        metadata_json: serde_json::json!({}),
+        created_at,
+        previous_hash: None,
+        event_hash: None,
+    };
+    for event in [
+        event("audit-page-old", &realm, 1),
+        event("audit-page-tie-a", &realm, 9),
+        event("audit-page-tie-z", &realm, 9),
+        event("audit-page-other-newest", &other_realm, 10),
+    ] {
+        repo.append_audit_event(&event)
+            .await
+            .expect("append audit page event failed");
+    }
+
+    let page = repo
+        .list_audit_events(Some(&realm), 2)
+        .await
+        .expect("list limited realm audit events failed");
+    assert_eq!(
+        page.iter()
+            .map(|event| event.id.as_str())
+            .collect::<Vec<_>>(),
+        ["audit-page-tie-z", "audit-page-tie-a"]
+    );
+    assert!(
+        repo.list_audit_events(Some(&realm), 0)
+            .await
+            .expect("list zero-sized audit page failed")
+            .is_empty()
+    );
+
+    let all_realm_events = repo
+        .list_audit_events(Some(&realm), 10)
+        .await
+        .expect("list full realm audit page failed");
+    assert_eq!(
+        all_realm_events
+            .iter()
+            .map(|event| event.id.as_str())
+            .collect::<Vec<_>>(),
+        ["audit-page-tie-z", "audit-page-tie-a", "audit-page-old"]
+    );
+    let global_page = repo
+        .list_audit_events(None, 2)
+        .await
+        .expect("list limited global audit page failed");
+    assert_eq!(
+        global_page
+            .iter()
+            .map(|event| event.id.as_str())
+            .collect::<Vec<_>>(),
+        ["audit-page-other-newest", "audit-page-tie-z"]
+    );
+}
+
 /// Retention replaces one stream without changing the global or other realm streams.
 pub async fn assert_audit_retention_stream_identity<R: AuditRepository>(repo: &R) {
     let mut configs = [None, Some("realm-a"), Some("realm-b"), Some("__global__")].map(|realm| {

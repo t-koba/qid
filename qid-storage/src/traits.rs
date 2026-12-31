@@ -108,6 +108,8 @@ pub trait PolicyRepository: Send + Sync + 'static {
 #[async_trait]
 pub trait AuditRepository: Send + Sync + 'static {
     async fn append_audit_event(&self, event: &AuditEvent) -> QidResult<()>;
+    /// Return up to `limit` events newest first by descending `(created_at, id)`.
+    /// A missing realm selects all realms; zero returns no events.
     async fn list_audit_events(
         &self,
         realm_id: Option<&RealmId>,

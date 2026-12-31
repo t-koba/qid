@@ -327,6 +327,14 @@ async fn audit_event_identity_ownership_holds_in_both_backends() {
 }
 
 #[tokio::test]
+async fn audit_event_list_order_and_limit_hold_in_both_backends() {
+    let sql = support::sql_repo().await;
+    contracts::assert_audit_list_order_and_limit(&sql).await;
+    let file = support::file_repo("ownership-contract-audit-page").await;
+    contracts::assert_audit_list_order_and_limit(&file).await;
+}
+
+#[tokio::test]
 async fn admin_approval_identity_ownership_holds_in_both_backends() {
     let sql = support::sql_repo().await;
     contracts::assert_admin_approval_identity_ownership(&sql).await;

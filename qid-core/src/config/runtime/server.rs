@@ -6,6 +6,9 @@ pub const DEFAULT_MAX_DCR_REQUEST_BYTES: usize = 2 * 1024 * 1024;
 
 pub const DEFAULT_DCR_REGISTRATION_ACCESS_TOKEN_TTL_SECONDS: u64 = 3600;
 
+pub const DEFAULT_DEVICE_VERIFICATION_USER_CODE_MAX_ATTEMPTS_PER_IP: u32 = 20;
+pub const DEFAULT_DEVICE_VERIFICATION_USER_CODE_WINDOW_SECONDS: u64 = 300;
+
 /// Largest request body the HTTP message signature content-digest verifier
 /// buffers in memory before hashing (qid-http middleware). Configured
 /// per-route body limits above this cannot be honored while content-digest
@@ -27,6 +30,24 @@ fn default_dcr_registration_access_token_ttl_seconds() -> u64 {
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct DeviceVerificationUserCodeRateLimitConfig {
+    /// Maximum submitted user codes per TCP peer address in one fixed window.
+    pub max_attempts_per_ip: u32,
+    /// Fixed rate-limit window in seconds.
+    pub window_seconds: u64,
+}
+
+impl Default for DeviceVerificationUserCodeRateLimitConfig {
+    fn default() -> Self {
+        Self {
+            max_attempts_per_ip: DEFAULT_DEVICE_VERIFICATION_USER_CODE_MAX_ATTEMPTS_PER_IP,
+            window_seconds: DEFAULT_DEVICE_VERIFICATION_USER_CODE_WINDOW_SECONDS,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ServerConfig {
     pub listen: String,
@@ -45,6 +66,9 @@ pub struct ServerConfig {
     pub hsts: HstsConfig,
     #[serde(default)]
     pub quic: QuicConfig,
+    /// Process-local budget for device user-code lookups, keyed by TCP peer IP.
+    #[serde(default)]
+    pub device_verification_user_code_rate_limit: DeviceVerificationUserCodeRateLimitConfig,
     #[serde(default = "default_max_dcr_request_bytes")]
     pub max_dcr_request_bytes: usize,
     #[serde(default = "default_dcr_registration_access_token_ttl_seconds")]
@@ -159,6 +183,20 @@ impl ServerNotificationConfig {
 
 impl ServerConfig {
     pub(crate) fn validate(&self) -> QidResult<()> {
+        if self
+            .device_verification_user_code_rate_limit
+            .max_attempts_per_ip
+            == 0
+        {
+            return Err(QidError::Config {
+                message: "server.device_verification_user_code_rate_limit.max_attempts_per_ip must be positive".to_string(),
+            });
+        }
+        if self.device_verification_user_code_rate_limit.window_seconds == 0 {
+            return Err(QidError::Config {
+                message: "server.device_verification_user_code_rate_limit.window_seconds must be positive".to_string(),
+            });
+        }
         if self.trust_chain_max_depth == 0 {
             return Err(QidError::Config {
                 message: "server.trust_chain_max_depth must be positive".to_string(),

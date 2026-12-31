@@ -10,6 +10,9 @@ server:
   public_base_url: "https://id.example.com"
   # max_dcr_request_bytes: 2097152 # Dynamic client registration body limit.
   # dcr_registration_access_token_ttl_seconds: 3600 # Registration access token lifetime in seconds.
+  # device_verification_user_code_rate_limit:
+  #   max_attempts_per_ip: 20 # Submitted user codes per TCP peer in one fixed window.
+  #   window_seconds: 300 # Process-local; tune for shared proxies/NAT.
   # Optional shared delivery; required to enable email magic-link login.
   # notification:
   #   provider: https://notifications.example.com/deliver

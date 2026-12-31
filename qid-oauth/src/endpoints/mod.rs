@@ -5,6 +5,9 @@ mod saml_decrypt_limit;
 use axum::{
     Router,
     extract::DefaultBodyLimit,
+    http::{HeaderValue, header},
+    middleware,
+    response::Response,
     routing::{get, post},
 };
 use qid_core::config::{OAuthProtocolConfig, RealmConfig, TokenTtlConfig};
@@ -15,6 +18,13 @@ use qid_core::{config::ServerPaths, state::SharedState};
 use qid_storage::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+
+async fn no_store_device_flow_response(mut response: Response) -> Response {
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
 
 macro_rules! error_response_or_return {
     ($result:expr) => {
@@ -95,11 +105,24 @@ pub fn unsigned_routes<R: Repository>(paths: &ServerPaths) -> Router<Arc<SharedS
     let device_denial_path = format!("{}/deny", paths.device_authorization);
     let ciba_approval_path = format!("{}/approve", paths.backchannel_authentication);
     let ciba_denial_path = format!("{}/deny", paths.backchannel_authentication);
+    let no_store_device_flow = middleware::map_response(no_store_device_flow_response);
     Router::new()
-        .route(&paths.device_authorization, post(device_authorization))
-        .route(&device_approval_path, post(device_authorization_approve))
-        .route(&device_denial_path, post(device_authorization_deny))
-        .route(&paths.device_verification, get(device_verification_page))
+        .route(
+            &paths.device_authorization,
+            post(device_authorization).layer(no_store_device_flow.clone()),
+        )
+        .route(
+            &device_approval_path,
+            post(device_authorization_approve).layer(no_store_device_flow.clone()),
+        )
+        .route(
+            &device_denial_path,
+            post(device_authorization_deny).layer(no_store_device_flow.clone()),
+        )
+        .route(
+            &paths.device_verification,
+            get(device_verification_page).layer(no_store_device_flow.clone()),
+        )
         .route(
             &paths.backchannel_authentication,
             post(backchannel_authentication),

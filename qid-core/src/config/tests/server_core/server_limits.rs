@@ -35,6 +35,64 @@ fn server_max_dcr_request_bytes_defaults_and_rejects_zero() {
 }
 
 #[test]
+fn device_verification_user_code_rate_limit_defaults_and_rejects_zero() {
+    let config = minimal_config();
+    assert_eq!(
+        config
+            .server
+            .device_verification_user_code_rate_limit
+            .max_attempts_per_ip,
+        DEFAULT_DEVICE_VERIFICATION_USER_CODE_MAX_ATTEMPTS_PER_IP
+    );
+    assert_eq!(
+        config
+            .server
+            .device_verification_user_code_rate_limit
+            .window_seconds,
+        DEFAULT_DEVICE_VERIFICATION_USER_CODE_WINDOW_SECONDS
+    );
+    assert!(config.validate().is_ok());
+
+    let configured: ServerConfig = Figment::new()
+        .merge(Yaml::string(
+            "listen: 127.0.0.1:8080\npublic_base_url: https://id.example.com\ndevice_verification_user_code_rate_limit:\n  max_attempts_per_ip: 7",
+        ))
+        .extract()
+        .unwrap();
+    assert_eq!(
+        configured
+            .device_verification_user_code_rate_limit
+            .max_attempts_per_ip,
+        7
+    );
+    assert_eq!(
+        configured
+            .device_verification_user_code_rate_limit
+            .window_seconds,
+        DEFAULT_DEVICE_VERIFICATION_USER_CODE_WINDOW_SECONDS
+    );
+
+    let mut config = minimal_config();
+    config
+        .server
+        .device_verification_user_code_rate_limit
+        .max_attempts_per_ip = 0;
+    let err = config.validate().unwrap_err();
+    assert!(
+        err.message()
+            .contains("max_attempts_per_ip must be positive")
+    );
+
+    let mut config = minimal_config();
+    config
+        .server
+        .device_verification_user_code_rate_limit
+        .window_seconds = 0;
+    let err = config.validate().unwrap_err();
+    assert!(err.message().contains("window_seconds must be positive"));
+}
+
+#[test]
 fn server_dcr_registration_access_token_ttl_defaults_and_rejects_zero() {
     assert_eq!(DEFAULT_DCR_REGISTRATION_ACCESS_TOKEN_TTL_SECONDS, 3600);
     let config = minimal_config();

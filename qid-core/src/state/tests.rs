@@ -52,6 +52,7 @@ fn config() -> QidConfig {
             max_dcr_request_bytes: DEFAULT_MAX_DCR_REQUEST_BYTES,
             dcr_registration_access_token_ttl_seconds:
                 DEFAULT_DCR_REGISTRATION_ACCESS_TOKEN_TTL_SECONDS,
+            device_verification_user_code_rate_limit: Default::default(),
             trust_chain_max_depth: crate::config::DEFAULT_FEDERATION_TRUST_CHAIN_MAX_DEPTH,
         },
         admin: AdminConfig::default(),

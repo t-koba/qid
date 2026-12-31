@@ -37,7 +37,7 @@ pub(super) async fn serve_https(
     axum_server::from_tcp(std_listener)
         .acceptor(acceptor)
         .handle(handle)
-        .serve(app.into_make_service())
+        .serve(app.into_make_service_with_connect_info::<std::net::SocketAddr>())
         .await
         .map_err(|e| qid_core::error::QidError::Internal {
             message: format!("server error: {e}"),

@@ -64,6 +64,22 @@ handlers at an allowed origin. Operators remain responsible for trusted origin
 ownership and network egress controls. Callback warnings contain realm/client IDs,
 purpose and bounded reason codes, never submitted URLs or callback payloads.
 
+## Device authorization verification
+
+Submitted RFC 8628 user codes are checked against a process-local, fixed-window
+limit keyed by the TCP peer IP. The default is 20 lookups per 300 seconds; invalid
+codes count, while the blank entry form does not. qidd uses transport peer metadata
+for cleartext and both TLS listeners and does not trust `Forwarded` or
+`X-Forwarded-For`. A missing peer address fails closed before code lookup. Device authorization, verification, approval and denial responses use
+`Cache-Control: no-store`.
+
+This is a per-process backstop, not a cluster-wide quota or a guarantee across many
+addresses, restarts or the grant lifetime. Clients behind shared proxies/NAT share
+one peer budget; operators should tune `server.device_verification_user_code_rate_limit`
+and, where needed, enforce client-address limits at a trusted edge while restricting
+backend access. `no-store` does not remove codes from URLs, browser history or access
+logs, so deployments must avoid logging query strings on this route.
+
 ## Config Hardening
 
 Config structs reject unknown fields. This prevents misspelled security settings from being silently ignored.

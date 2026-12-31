@@ -313,12 +313,14 @@ async fn device_verification_uri_reaches_interaction_page() {
         .await
         .unwrap();
 
-    let json = post_token_json(
+    let device_response = post_form(
         app.clone(),
         &state.paths.device_authorization,
-        "client_id=device-verify&scope=api".to_string(),
+        "client_id=device-verify&scope=api",
     )
     .await;
+    assert_eq!(device_response.headers()["cache-control"], "no-store");
+    let json = json_body(device_response).await;
     let user_code = json["user_code"].as_str().unwrap();
     let verification_uri = json["verification_uri"].as_str().unwrap();
     let complete_uri = json["verification_uri_complete"].as_str().unwrap();
@@ -327,11 +329,13 @@ async fn device_verification_uri_reaches_interaction_page() {
     // The bare URI serves code entry, not grant creation.
     let entry = get_response(app.clone(), verification_uri).await;
     assert_eq!(entry.status(), StatusCode::OK);
+    assert_eq!(entry.headers()["cache-control"], "no-store");
     assert_eq!(entry.headers()["content-type"], "text/html; charset=utf-8");
 
     // The complete URI reaches the approval interaction for the grant.
     let page = get_response(app.clone(), complete_uri).await;
     assert_eq!(page.status(), StatusCode::OK);
+    assert_eq!(page.headers()["cache-control"], "no-store");
     let html = String::from_utf8(
         page.into_body()
             .collect()
@@ -348,6 +352,7 @@ async fn device_verification_uri_reaches_interaction_page() {
     // Unknown codes fail closed; the interaction path accepts no POSTs.
     let missing = get_response(app.clone(), "/oauth2/device?user_code=QID-UNKNOWN").await;
     assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    assert_eq!(missing.headers()["cache-control"], "no-store");
     let post_to_page = post_form(app, verification_uri, "user_code=whatever").await;
     assert_eq!(post_to_page.status(), StatusCode::METHOD_NOT_ALLOWED);
 }

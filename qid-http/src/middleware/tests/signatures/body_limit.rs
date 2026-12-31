@@ -175,6 +175,7 @@ async fn production_signed_assembly_stops_first_read_at_dcr_budget() {
         max_dcr_request_bytes: BUDGET,
         dcr_registration_access_token_ttl_seconds:
             qid_core::config::DEFAULT_DCR_REGISTRATION_ACCESS_TOKEN_TTL_SECONDS,
+        device_verification_user_code_rate_limit: Default::default(),
         trust_chain_max_depth: qid_core::config::DEFAULT_FEDERATION_TRUST_CHAIN_MAX_DEPTH,
     };
     let assembly = HttpMessageSignatureConfig::for_server_config(&server).unwrap();

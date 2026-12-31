@@ -104,12 +104,14 @@ Registration and management request bodies are capped by `server.max_dcr_request
 | `POST` | configurable `device_authorization`, default `/oauth2/device_authorization` | Device authorization. |
 | `POST` | `<device_authorization>/approve` | Authenticated device-flow approval. |
 | `POST` | `<device_authorization>/deny` | Authenticated device-flow denial. |
-| `GET` | configurable `device_verification`, default `/oauth2/device` | Device verification interaction page with approve and deny actions. |
+| `GET` | configurable `device_verification`, default `/oauth2/device` | Device verification interaction page with approve and deny actions. User-code lookups are limited by the deployment's `server.device_verification_user_code_rate_limit`; the blank entry form is not counted. |
 | `POST` | configurable `backchannel_authentication`, default `/oauth2/backchannel-authentication` | CIBA back-channel authentication. |
 | `GET, POST` | `<backchannel_authentication>/approve` | CIBA decision context (`GET ?auth_req_id=...`, matching browser session only) and approval (`POST`). |
 | `POST` | `<backchannel_authentication>/deny` | Authenticated CIBA denial. |
 | `POST` | `/oauth2/challenge` | OAuth challenge helper (see below). |
 | `POST` | configurable `par`, default `/oauth2/par` | Pushed Authorization Request, installed when PAR is enabled. |
+
+Device authorization, verification, approval and denial responses use `Cache-Control: no-store`. The verification GET also serves HEAD; submitted user-code lookups that exceed the configured per-peer budget receive HTTP 429.
 
 JWT-bearer grants accept an assertion `aud` equal to the realm issuer or token
 endpoint; SAML-bearer grants accept the same values in each

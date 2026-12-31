@@ -158,15 +158,18 @@ pub(crate) async fn serve_http(
         tls::serve_https(tls, listener, app, shutdown).await
     } else {
         info!(tls = false, "listening without TLS");
-        axum::serve(listener, app)
-            .with_graceful_shutdown(async move {
-                shutdown.await;
-                info!("initiating graceful shutdown");
-            })
-            .await
-            .map_err(|e| qid_core::error::QidError::Internal {
-                message: format!("server error: {e}"),
-            })
-            .map_err(anyhow::Error::from)
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            shutdown.await;
+            info!("initiating graceful shutdown");
+        })
+        .await
+        .map_err(|e| qid_core::error::QidError::Internal {
+            message: format!("server error: {e}"),
+        })
+        .map_err(anyhow::Error::from)
     }
 }

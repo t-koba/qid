@@ -199,3 +199,74 @@ async fn cimd_boundary_only_round_trip_for_two_admitted_clients() {
         assert_eq!(json_body(replay).await["error"], "invalid_grant");
     }
 }
+
+#[tokio::test]
+async fn cimd_loopback_redirect_port_can_vary_and_remains_exact_at_redemption() {
+    use qid_oauth::client_metadata::with_document;
+
+    const ID: &str = "https://app.example.com/client.json";
+    const ACTUAL: &str = "http://127.0.0.1:43123/callback";
+    const WRONG_PORT: &str = "http://127.0.0.1:43124/callback";
+    const RESOURCE: &str = "https://api.example.com/profile";
+    const DOC: &[u8] = br#"{"client_id":"https://app.example.com/client.json","redirect_uris":["http://127.0.0.1:0/callback"]}"#;
+
+    let mut config = test_helpers::test_config();
+    let oauth = &mut config.realms[0].protocols.oauth;
+    oauth.resource_servers.push(
+        serde_json::from_value(serde_json::json!({
+            "audience":"api://profile", "resources":[RESOURCE], "scopes":["read"]
+        }))
+        .unwrap(),
+    );
+    oauth.cimd_clients.push(
+        serde_json::from_value(serde_json::json!({
+            "client_id":ID,"resource":RESOURCE,"allowed_scopes":["read"],
+            "address":"8.8.8.8","timeout_seconds":1,"max_bytes":1024
+        }))
+        .unwrap(),
+    );
+    let (app, state) = setup_with_config(config).await;
+    create_browser_session(&state, "sid-cimd-loopback").await;
+
+    let client = urlencoding::encode(ID);
+    let redirect = urlencoding::encode(ACTUAL);
+    let resource = urlencoding::encode(RESOURCE);
+    let query = format!(
+        "{}?client_id={client}&response_type=code&redirect_uri={redirect}&scope=read&resource={resource}&code_challenge={}&code_challenge_method=S256",
+        state.paths.authorize,
+        util::sha256_base64url(PKCE_VERIFIER)
+    );
+    let response = with_document(
+        state.clone(),
+        ID,
+        Ok(DOC),
+        get_uri(app.clone(), query, Some("__Host-qid=sid-cimd-loopback")),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+    let location = redirect_location(&response);
+    assert!(location.starts_with(&format!("{ACTUAL}?")));
+    let code = extract_query_param(&location, "code").expect("authorization code");
+
+    let redeem = async |redirect_uri: &str| {
+        let body = format!(
+            "grant_type=authorization_code&client_id={client}&code={}&redirect_uri={}&code_verifier={PKCE_VERIFIER}&resource={resource}",
+            urlencoding::encode(&code),
+            urlencoding::encode(redirect_uri)
+        );
+        with_document(
+            state.clone(),
+            ID,
+            Ok(DOC),
+            post_form(app.clone(), &state.paths.token, &body),
+        )
+        .await
+    };
+    let wrong_port = redeem(WRONG_PORT).await;
+    assert_eq!(wrong_port.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(json_body(wrong_port).await["error"], "invalid_grant");
+
+    let redeemed = redeem(ACTUAL).await;
+    assert_eq!(redeemed.status(), StatusCode::OK);
+    assert!(json_body(redeemed).await["access_token"].is_string());
+}

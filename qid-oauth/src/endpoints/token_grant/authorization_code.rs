@@ -205,8 +205,11 @@ fn authorize_client_admission<'a, R: Repository>(
     let admission = realm.protocols.oauth.cimd_admission(&client.client_id);
     if cimd != admission.is_some()
         || admission.is_some_and(|admission| {
-            !client.redirect_uris.contains(&auth_code.redirect_uri)
-                || !admission.allows(&auth_code.resource, &scopes)
+            !qid_core::oauth::registered_redirect_uri_matches(
+                &client.redirect_uris,
+                &auth_code.redirect_uri,
+                client.client_type == qid_core::models::ClientType::Public,
+            ) || !admission.allows(&auth_code.resource, &scopes)
                 || auth_code.authorization_details.is_some()
                 || req.authorization_details.is_some()
                 || auth_code.code_challenge.is_none()

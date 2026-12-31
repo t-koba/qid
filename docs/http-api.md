@@ -702,7 +702,8 @@ the realm profile is configured for release.
 
 The OpenID ASC draft mechanisms (Transformed Claims and Selective Abort/Omit)
 are not offered: `::` aliases never transform values and `_asc` rule groups
-are ignored, so requests keep IDA Errata 1 semantics. Support is revisited
+are ignored, so requests keep OpenID Connect for Identity Assurance 1.0
+Errata Set 1 semantics. Support is revisited
 when the draft settles its consent semantics for predefined results.
 
 ## PEP, AuthZEN, Captive Portal

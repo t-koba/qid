@@ -298,7 +298,11 @@ async fn overview_page_takes_a_fresh_browser_through_sign_in_and_step_up() {
             id: "admin-operator".to_string(),
             tenant_id: TENANT.to_string(),
             subject: "operator".to_string(),
-            roles: vec!["directory.admin".to_string(), "security.admin".to_string()],
+            roles: vec![
+                "directory.admin".to_string(),
+                "realm.admin".to_string(),
+                "security.admin".to_string(),
+            ],
             created_at: qid_core::util::now_seconds(),
         })
         .await
@@ -527,7 +531,7 @@ async fn overview_reports_exact_audit_total_beyond_recent_event_limit() {
 }
 
 #[tokio::test]
-async fn overview_omits_audit_without_audit_read_permission() {
+async fn overview_sections_follow_single_role_permissions() {
     let (app, state, db) = setup_with_config_and_admins(test_helpers::test_config(), &[]).await;
     seed_realm_and_admin(
         &state,
@@ -536,6 +540,25 @@ async fn overview_omits_audit_without_audit_read_permission() {
         &["directory.admin"],
     )
     .await;
+    for (subject, source_session_id, role) in [
+        ("app-admin", "app-source-session", "app.admin"),
+        ("realm-admin", "realm-source-session", "realm.admin"),
+        ("auditor", "auditor-source-session", "auditor"),
+        ("unrelated-admin", "unrelated-source-session", "support"),
+    ] {
+        seed_source_session(&state.repo, REALM, subject, source_session_id).await;
+        state
+            .repo
+            .upsert_admin(&Admin {
+                id: format!("admin-{subject}"),
+                tenant_id: TENANT.to_string(),
+                subject: subject.to_string(),
+                roles: vec![role.to_string()],
+                created_at: qid_core::util::now_seconds(),
+            })
+            .await
+            .unwrap();
+    }
     seed_extra_records(&state).await;
     let cookie_name = state
         .require_realm(REALM)
@@ -543,18 +566,61 @@ async fn overview_omits_audit_without_audit_read_permission() {
         .browser_session
         .cookie_name
         .clone();
+    let realm_id = RealmId::from(REALM);
+    let expected_users = state.repo.count_users(&realm_id).await.unwrap();
+    let expected_clients = state.repo.count_clients(&realm_id).await.unwrap();
+    for (source_session_id, issuer, users, clients, audit) in [
+        ("directory-source-session", false, true, false, false),
+        ("app-source-session", false, false, true, false),
+        ("realm-source-session", true, false, true, false),
+        ("auditor-source-session", false, false, false, true),
+    ] {
+        let admin_session_id = elevate(&app, &cookie_name, source_session_id).await;
+        let expected_audit_total = state.repo.count_audit_events(&realm_id).await.unwrap();
+        let response = app
+            .clone()
+            .oneshot(overview_request(Some(&admin_session_id)))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{source_session_id}");
+        let body = response_json(response).await;
+        assert_eq!(body["realm_id"], REALM);
+        for (key, expected) in [
+            ("issuer", issuer),
+            ("users", users),
+            ("clients", clients),
+            ("audit_total", audit),
+            ("recent_audit_events", audit),
+        ] {
+            assert_eq!(
+                body.get(key).is_some(),
+                expected,
+                "{key} visibility for {source_session_id}: {body}"
+            );
+        }
+        if issuer {
+            assert_eq!(body["issuer"], "https://id.example.com");
+        }
+        if users {
+            assert_eq!(body["users"].as_u64(), Some(expected_users));
+        }
+        if clients {
+            assert_eq!(body["clients"].as_u64(), Some(expected_clients));
+        }
+        if audit {
+            assert_eq!(body["audit_total"].as_u64(), Some(expected_audit_total));
+            assert_eq!(
+                body["recent_audit_events"].as_array().unwrap().len(),
+                expected_audit_total.min(10) as usize
+            );
+        }
+    }
 
-    let admin_session_id = elevate(&app, &cookie_name, "directory-source-session").await;
+    let unrelated_session = elevate(&app, &cookie_name, "unrelated-source-session").await;
     let response = app
-        .clone()
-        .oneshot(overview_request(Some(&admin_session_id)))
+        .oneshot(overview_request(Some(&unrelated_session)))
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = response_json(response).await;
-    assert_eq!(body["users"].as_u64(), Some(2));
-    assert_eq!(body["clients"].as_u64(), Some(1));
-    assert!(body.get("audit_total").is_none());
-    assert!(body.get("recent_audit_events").is_none());
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     db.close().await;
 }

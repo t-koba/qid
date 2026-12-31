@@ -134,30 +134,47 @@ pub(crate) async fn overview<R: Repository>(
     headers: HeaderMap,
     Path(realm): Path<String>,
 ) -> impl IntoResponse {
-    let (_admin, _elevation) = admin_read!(state, &headers, Perm::DirectoryAdmin, Some(&realm));
-    let realm_id = RealmId(realm.clone());
-    let issuer = match state.repo.get_realm_issuer(&realm_id).await {
-        Ok(issuer) => issuer,
-        Err(e) => return qid_http::error_response(e),
-    };
-    let users = match state.repo.count_users(&realm_id).await {
-        Ok(count) => count,
-        Err(e) => return qid_http::error_response(e),
-    };
-    let clients = match state.repo.count_clients(&realm_id).await {
-        Ok(count) => count,
-        Err(e) => return qid_http::error_response(e),
-    };
-    let audit = if authorize_admin(
+    let (_admin, _elevation, permissions) = match authorize_admin_any(
         &state,
         &headers,
-        Perm::AuditRead,
+        &[
+            Perm::RealmAdmin,
+            Perm::DirectoryAdmin,
+            Perm::TenantAdmin,
+            Perm::AuditRead,
+        ],
         &state.config.admin.security,
         Some(&realm),
     )
     .await
-    .is_ok()
     {
+        Ok(context) => context,
+        Err(error) => return qid_http::error_response(error),
+    };
+    let realm_id = RealmId(realm.clone());
+    let mut body = serde_json::json!({ "realm_id": realm });
+    if permissions.contains(&Perm::RealmAdmin) {
+        let issuer = match state.repo.get_realm_issuer(&realm_id).await {
+            Ok(issuer) => issuer,
+            Err(e) => return qid_http::error_response(e),
+        };
+        body["issuer"] = serde_json::json!(issuer);
+    }
+    if permissions.contains(&Perm::DirectoryAdmin) {
+        let users = match state.repo.count_users(&realm_id).await {
+            Ok(count) => count,
+            Err(e) => return qid_http::error_response(e),
+        };
+        body["users"] = serde_json::json!(users);
+    }
+    if permissions.contains(&Perm::TenantAdmin) {
+        let clients = match state.repo.count_clients(&realm_id).await {
+            Ok(count) => count,
+            Err(e) => return qid_http::error_response(e),
+        };
+        body["clients"] = serde_json::json!(clients);
+    }
+    if permissions.contains(&Perm::AuditRead) {
         let total = match state.repo.count_audit_events(&realm_id).await {
             Ok(count) => count,
             Err(e) => return qid_http::error_response(e),
@@ -166,17 +183,6 @@ pub(crate) async fn overview<R: Repository>(
             Ok(events) => events,
             Err(e) => return qid_http::error_response(e),
         };
-        Some((total, events))
-    } else {
-        None
-    };
-    let mut body = serde_json::json!({
-        "realm_id": realm,
-        "issuer": issuer,
-        "users": users,
-        "clients": clients,
-    });
-    if let Some((total, events)) = audit {
         let recent: Vec<serde_json::Value> = events
             .into_iter()
             .map(|event| audit_event_json(event, true))
@@ -340,9 +346,15 @@ const ADMIN_UI_HTML: &str = r##"<!doctype html>
       var data = await readJson(overviewResponse);
       statusEl.textContent = '';
       line(overviewEl, 'Realm', data.realm_id);
-      line(overviewEl, 'Issuer', data.issuer);
-      line(overviewEl, 'Users', data.users);
-      line(overviewEl, 'Clients', data.clients);
+      if (Object.prototype.hasOwnProperty.call(data, 'issuer')) {
+        line(overviewEl, 'Issuer', data.issuer);
+      }
+      if (Object.prototype.hasOwnProperty.call(data, 'users')) {
+        line(overviewEl, 'Users', data.users);
+      }
+      if (Object.prototype.hasOwnProperty.call(data, 'clients')) {
+        line(overviewEl, 'Clients', data.clients);
+      }
       if (Object.prototype.hasOwnProperty.call(data, 'audit_total')) {
         line(overviewEl, 'Audit total', data.audit_total);
         var list = document.createElement('ul');
@@ -359,10 +371,6 @@ const ADMIN_UI_HTML: &str = r##"<!doctype html>
           });
         }
         overviewEl.appendChild(list);
-      } else {
-        var note = document.createElement('p');
-        note.textContent = 'Audit events are not shown for your role.';
-        overviewEl.appendChild(note);
       }
     } catch (error) {
       clear(overviewEl);

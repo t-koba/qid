@@ -488,18 +488,16 @@ pub(crate) async fn resolve_authenticated_admin<R: Repository>(
     Ok((admin, elevation))
 }
 
-/// Returns (Admin, AdminElevation) so callers can use both for audit logging.
-pub(crate) async fn authorize_admin<R: Repository>(
+async fn authorize_admin_context<R: Repository>(
     state: &Arc<SharedState<R>>,
     headers: &HeaderMap,
-    permission: AdminPermission,
     security: &AdminSecurityConfig,
     realm: Option<&str>,
 ) -> QidResult<(Admin, AdminElevation)> {
     let (admin, elevation) = resolve_authenticated_admin(state, headers).await?;
     enforce_admin_tenant_binding(state, realm, &admin, &elevation, None).await?;
-
     enforce_admin_assurance(elevation.acr.as_deref(), &elevation.amr, security)?;
+
     let now = qid_core::util::now_seconds();
     if elevation.elevation_expires_at <= now {
         return Err(QidError::Unauthorized {
@@ -511,7 +509,18 @@ pub(crate) async fn authorize_admin<R: Repository>(
             message: "admin elevation lifetime exceeds configured maximum".to_string(),
         });
     }
+    Ok((admin, elevation))
+}
 
+/// Returns (Admin, AdminElevation) so callers can use both for audit logging.
+pub(crate) async fn authorize_admin<R: Repository>(
+    state: &Arc<SharedState<R>>,
+    headers: &HeaderMap,
+    permission: AdminPermission,
+    security: &AdminSecurityConfig,
+    realm: Option<&str>,
+) -> QidResult<(Admin, AdminElevation)> {
+    let (admin, elevation) = authorize_admin_context(state, headers, security, realm).await?;
     if admin
         .roles
         .iter()
@@ -522,6 +531,34 @@ pub(crate) async fn authorize_admin<R: Repository>(
     Err(QidError::Unauthorized {
         message: "admin role is not allowed for this operation".to_string(),
     })
+}
+
+/// Authorizes one request against several independent read permissions and
+/// returns the permissions granted by the same validated admin elevation.
+pub(crate) async fn authorize_admin_any<R: Repository>(
+    state: &Arc<SharedState<R>>,
+    headers: &HeaderMap,
+    permissions: &[AdminPermission],
+    security: &AdminSecurityConfig,
+    realm: Option<&str>,
+) -> QidResult<(Admin, AdminElevation, Vec<AdminPermission>)> {
+    let (admin, elevation) = authorize_admin_context(state, headers, security, realm).await?;
+    let granted: Vec<_> = permissions
+        .iter()
+        .copied()
+        .filter(|permission| {
+            admin
+                .roles
+                .iter()
+                .any(|role| role_allows(*permission, role, security))
+        })
+        .collect();
+    if granted.is_empty() {
+        return Err(QidError::Unauthorized {
+            message: "admin role is not allowed for this operation".to_string(),
+        });
+    }
+    Ok((admin, elevation, granted))
 }
 
 pub(crate) async fn authorize_admin_for_tenant<R: Repository>(

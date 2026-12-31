@@ -548,12 +548,15 @@ admin assurance still fails elevation with the server's step-up message. On succ
 the page calls `GET /admin/api/v1/:realm/overview` with the returned
 `admin_session_id`. Server data is rendered as text only.
 
-`GET /admin/api/v1/:realm/overview` is read-only and requires `DirectoryAdmin`
-(`directory.admin`). It returns `realm_id`, `issuer` (`null` when absent), `users` and
-`clients` exact counts for the realm. When the administrator also has `AuditRead`
-(`auditor` or `security.admin`), the response includes `audit_total` and
-`recent_audit_events` (at most the 10 most recent events); otherwise both keys are
-omitted. Authorization failure for audit never fails the overview itself. No reason
+`GET /admin/api/v1/:realm/overview` is read-only. It validates the admin elevation and
+realm binding, then returns `realm_id` with each available section governed by the same
+read permission as its corresponding admin surface: `issuer` (`null` when absent)
+requires `RealmAdmin` (`realm.admin`), `users` is an exact count requiring
+`DirectoryAdmin` (`directory.admin`), and `clients` is an exact count requiring
+`TenantAdmin` (`tenant.owner`, `realm.admin`, or `app.admin`). `audit_total` and `recent_audit_events`
+(at most the 10 most recent events) require `AuditRead` (`auditor` or `security.admin`).
+Fields for permissions the caller lacks are omitted; their absence is not a zero count.
+A valid elevated caller with none of these permissions is unauthorized. No reason
 header is required for this read.
 
 ### Routes

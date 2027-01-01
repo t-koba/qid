@@ -2,25 +2,66 @@ use super::super::*;
 use super::{hmac_only_config, sign_test_request_with, timestamped};
 
 #[test]
-fn http_signature_authority_keeps_single_host_in_base() {
+fn http_signature_normalizes_target_uri_components() {
     let req = axum::http::Request::builder()
         .method("GET")
-        .uri("https://example.com/path")
-        .header("host", "example.com")
+        .uri("HTTP://Target.Example:80")
+        .header("host", "different.example")
         .body(axum::body::Body::empty())
         .unwrap();
-    let parsed = parse_signature_input("sig1=(\"@authority\");alg=\"hmac-sha256\"").unwrap();
-    let base = build_signature_base(&req, &parsed).unwrap();
-    assert!(
-        base.contains("\"@authority\": example.com"),
-        "unexpected base: {base}"
-    );
+    let parsed =
+        parse_signature_input("sig1=(\"@authority\" \"@scheme\" \"@path\");alg=\"hmac-sha256\"")
+            .unwrap();
+    let base = build_signature_base(&req, &parsed, "https").unwrap();
+    assert!(base.contains("\"@authority\": target.example"), "{base}");
+    assert!(base.contains("\"@scheme\": http"), "{base}");
+    assert!(base.contains("\"@path\": /"), "{base}");
 }
+
+#[test]
+fn http_signature_normalizes_origin_form_authority_with_public_scheme() {
+    let req = axum::http::Request::builder()
+        .method("GET")
+        .uri("/path")
+        .header("host", "ID.Example:443")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let parsed =
+        parse_signature_input("sig1=(\"@authority\" \"@scheme\" \"@path\");alg=\"hmac-sha256\"")
+            .unwrap();
+    let base = build_signature_base(&req, &parsed, "https").unwrap();
+    assert!(base.contains("\"@authority\": id.example"), "{base}");
+    assert!(base.contains("\"@scheme\": https"), "{base}");
+    assert!(base.contains("\"@path\": /path"), "{base}");
+}
+
+#[test]
+fn http_signature_uses_public_url_scheme_for_origin_form() {
+    let server = serde_json::from_value(serde_json::json!({
+        "listen": "127.0.0.1:8443",
+        "public_base_url": "http://id.example.com",
+        "http_message_signatures": {"enabled": true}
+    }))
+    .unwrap();
+    let config = HttpMessageSignatureConfig::for_server_config(&server).unwrap();
+    let req = axum::http::Request::builder()
+        .method("GET")
+        .uri("/path")
+        .header("host", "ID.Example:80")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let parsed =
+        parse_signature_input("sig1=(\"@authority\" \"@scheme\");alg=\"hmac-sha256\"").unwrap();
+    let base = build_signature_base(&req, &parsed, &config.public_scheme).unwrap();
+    assert!(base.contains("\"@authority\": id.example"), "{base}");
+    assert!(base.contains("\"@scheme\": http"), "{base}");
+}
+
 #[test]
 fn http_signature_rejects_duplicate_authority_host() {
     let req = axum::http::Request::builder()
         .method("GET")
-        .uri("https://example.com/path")
+        .uri("/path")
         .header("host", "example.com")
         .header("host", "other.example.com")
         .body(axum::body::Body::empty())
@@ -123,7 +164,7 @@ fn http_signature_expires_only_is_bounded_by_max_age() {
 fn http_signature_rejects_non_utf8_authority_host() {
     let req = axum::http::Request::builder()
         .method("GET")
-        .uri("https://example.com/path")
+        .uri("/path")
         .header(HOST, HeaderValue::from_bytes(&[0xff]).unwrap())
         .body(axum::body::Body::empty())
         .unwrap();
@@ -198,7 +239,8 @@ fn http_signature_verifies_public_keys_and_binds_algorithm_to_keyid() {
             r#"sig1=("@method" "@authority" "@path" "content-digest");keyid="signer";alg="{alg}";created={}"#,
             qid_core::util::now_seconds()
         );
-        let base = build_signature_base(&req, &parse_signature_input(&input).unwrap()).unwrap();
+        let base =
+            build_signature_base(&req, &parse_signature_input(&input).unwrap(), "https").unwrap();
         let bytes = if alg == "ed25519" {
             let key = ed25519_dalek::SigningKey::from_pkcs8_pem(&pair.private_pem).unwrap();
             key.sign(base.as_bytes()).to_bytes().to_vec()

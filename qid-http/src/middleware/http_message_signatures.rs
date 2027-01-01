@@ -31,6 +31,9 @@ pub struct HttpMessageSignatureConfig {
     /// Maximum age, in seconds, between `created` and the local clock.
     /// Requests outside the window are rejected.
     pub max_age_seconds: u64,
+    /// External scheme used for origin-form request targets. Absolute-form
+    /// request targets carry their own scheme.
+    pub public_scheme: String,
     /// When `true`, the middleware enforces the mandatory covered
     /// components: `@method`, `@path`, `content-digest`.
     pub require_content_digest: bool,
@@ -74,6 +77,7 @@ impl HttpMessageSignatureConfig {
                 })
                 .collect::<QidResult<_>>()?,
             max_age_seconds: sig.max_age_seconds,
+            public_scheme: qid_core::config::public_url_scheme(&server.public_base_url).to_string(),
             require_content_digest: sig.require_content_digest,
             max_body_bytes: CONTENT_DIGEST_MAX_BODY_BYTES,
             route_max_body_bytes: vec![
@@ -111,6 +115,7 @@ impl Default for HttpMessageSignatureConfig {
             key_id: None,
             keys: Vec::new(),
             max_age_seconds: 300,
+            public_scheme: "https".to_string(),
             require_content_digest: true,
             max_body_bytes: CONTENT_DIGEST_MAX_BODY_BYTES,
             route_max_body_bytes: Vec::new(),
@@ -269,7 +274,7 @@ pub(super) fn verify_http_message_signature(
         return Err("HTTP message signature has expired".to_string());
     }
     let signature_bytes = parse_signature_header(signature, &parsed.label)?;
-    let canonical = build_signature_base(req, &parsed)?;
+    let canonical = build_signature_base(req, &parsed, &config.public_scheme)?;
     let mismatch = || "HTTP message signature mismatch".to_string();
     match key {
         SelectedKeyMaterial::Hmac(secret) => {
@@ -484,10 +489,38 @@ pub(super) fn parse_content_digest_header(input: &str) -> Result<Vec<u8>, String
     Ok(selected.digest.clone())
 }
 
+fn normalized_target_authority(req: &Request, scheme: &str) -> Result<String, String> {
+    let authority = if let Some(authority) = req.uri().authority() {
+        authority.as_str()
+    } else {
+        sole_header_value(req.headers(), &HOST)
+            .map_err(|error| error.message())?
+            .ok_or_else(|| "request authority is missing".to_string())?
+    };
+    let target = url::Url::parse(&format!("{scheme}://{authority}/"))
+        .map_err(|_| "request authority is invalid".to_string())?;
+    if !target.username().is_empty() || target.password().is_some() {
+        return Err("request authority must not contain user information".to_string());
+    }
+    let host = target
+        .host_str()
+        .ok_or_else(|| "request authority is missing a host".to_string())?;
+    Ok(match target.port() {
+        Some(port) => format!("{}:{port}", host.to_ascii_lowercase()),
+        None => host.to_ascii_lowercase(),
+    })
+}
+
 pub(super) fn build_signature_base(
     req: &Request,
     parsed: &ParsedSignatureInput,
+    public_scheme: &str,
 ) -> Result<String, String> {
+    let scheme = req
+        .uri()
+        .scheme_str()
+        .unwrap_or(public_scheme)
+        .to_ascii_lowercase();
     let mut out = String::new();
     for (idx, component) in parsed.covered_components.iter().enumerate() {
         if idx > 0 {
@@ -495,17 +528,18 @@ pub(super) fn build_signature_base(
         }
         match component.name.as_str() {
             "@method" => out.push_str(&format!("\"@method\": {}", req.method())),
-            "@path" => out.push_str(&format!("\"@path\": {}", req.uri().path())),
+            "@path" => {
+                let path = req.uri().path();
+                out.push_str(&format!(
+                    "\"@path\": {}",
+                    if path.is_empty() { "/" } else { path }
+                ));
+            }
             "@authority" => {
-                let authority = sole_header_value(req.headers(), &HOST)
-                    .map_err(|error| error.message())?
-                    .unwrap_or("");
+                let authority = normalized_target_authority(req, &scheme)?;
                 out.push_str(&format!("\"@authority\": {authority}"));
             }
-            "@scheme" => {
-                let scheme = req.uri().scheme_str().unwrap_or("https");
-                out.push_str(&format!("\"@scheme\": {scheme}"));
-            }
+            "@scheme" => out.push_str(&format!("\"@scheme\": {scheme}")),
             "content-digest" => {
                 let digest = sole_header_value(req.headers(), "content-digest")
                     .map_err(|error| error.message())?

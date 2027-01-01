@@ -52,7 +52,7 @@ fn sign_test_request_with(req: &mut Request, body: &[u8], timestamp: &str) {
     let input =
         format!("sig1=(\"@method\" \"@path\" \"content-digest\");alg=\"hmac-sha256\";{timestamp}");
     let parsed = parse_signature_input(&input).unwrap();
-    let base = build_signature_base(req, &parsed).unwrap();
+    let base = build_signature_base(req, &parsed, "https").unwrap();
     let mut mac = Hmac::<Sha256>::new_from_slice(&signing_secret()).unwrap();
     mac.update(base.as_bytes());
     // The colon-wrapped byte-sequence form decodes as standard base64.

@@ -237,7 +237,7 @@ CSRF checks reject state-changing requests with cross-site `Origin`/`Referer`/`S
 The expected scheme always comes from the configured `server.public_base_url` (invalid or unsupported public URLs fall back to https at config resolution); neither `X-Forwarded-Proto` nor the request URI scheme overrides it. Operators must configure the external scheme (typically `https`) when qid runs behind TLS termination, so cookie-based CSRF checks compare against the scheme browsers use.
 The target authority comes from the literal `Host` header, falling back to the request URI authority on native HTTP/2; ingress must preserve the browser-supplied authority unchanged, and forwarded-host headers are not trusted. The configured public URL pins only the expected scheme, not the target host — qid derives the compared authority from each request — so ingress must reject, or never forward, `Host` authorities qid is not configured to serve. Allowlisting authorities at ingress is the operator's trust decision; an authority spoofed or rewritten before it reaches qid becomes the authority CSRF checks compare against.
 
-HTTP Message Signatures can wrap signed OAuth and PEP-facing back-channel routes. Public front-channel and metadata routes stay outside that layer by design.
+HTTP Message Signatures can wrap signed OAuth and PEP-facing back-channel routes. Public front-channel and metadata routes stay outside that layer by design. For signed request targets, qid derives origin-form scheme from `server.public_base_url`; an absolute target URI supplies its own scheme and authority. Qid lowercases the scheme and host, omits the scheme's default port, and serializes an empty path as `/`.
 
 ## Key Material
 

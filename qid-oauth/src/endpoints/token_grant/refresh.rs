@@ -49,6 +49,11 @@ pub async fn refresh_token_grant<R: Repository>(
         &family.user_id,
     )
     .await?;
+    // Authenticate sender-constrained requests before reuse detection can
+    // revoke the family. A stale bearer value without its bound key or
+    // certificate is not evidence that the authorized sender replayed it.
+    check_refresh_mtls_binding(&family, cnf)?;
+    check_refresh_dpop_binding(state, &family, cnf).await?;
     let expected_hash = verify_refresh_reuse(state, &family, refresh_jti).await?;
     state
         .repo
@@ -63,8 +68,6 @@ pub async fn refresh_token_grant<R: Repository>(
     )?;
     check_refresh_scopes_established(&family)?;
     let scopes = resolve_refresh_scopes(req, &family)?;
-    check_refresh_mtls_binding(&family, cnf)?;
-    check_refresh_dpop_binding(state, &family, cnf).await?;
     let family_audience = resolve_refresh_audience(realm, &family, cnf)?;
 
     let ttl = &realm.protocols.oauth.tokens;

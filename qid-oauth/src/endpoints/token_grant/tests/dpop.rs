@@ -65,6 +65,31 @@ async fn dpop_bound_public_refresh_requires_same_key_proof() {
     let ok = grant_refresh(&state, token, &public_client, None, Some(&same)).await;
     assert!(ok.is_ok(), "same-key refresh must succeed: {ok:?}");
 
+    // A stale refresh token with a proof from another key must not revoke
+    // the family's current token before its sender binding is checked.
+    let stale = signed_refresh(&state, &family, "dpop-stale-jti");
+    let err = grant_refresh(&state, stale, &public_client, None, Some(&wrong))
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("DPoP binding required"),
+        "wrong-key replay must fail at sender binding, got {err:?}"
+    );
+    assert!(
+        !get_family(&repo, &family.id).await.revoked,
+        "wrong-key replay must not revoke a DPoP-bound family"
+    );
+
+    // A replay carrying the bound key remains detectable and revokes the
+    // active family to contain a possible refresh-token theft.
+    let stale = signed_refresh(&state, &family, "dpop-stale-jti");
+    assert!(
+        grant_refresh(&state, stale, &public_client, None, Some(&same))
+            .await
+            .is_err()
+    );
+    assert!(get_family(&repo, &family.id).await.revoked);
+
     // Confidential DPoP-bound family without fresh proof still succeeds
     // (bound via client authentication, per RFC 9449 section 5).
     let conf_binding = serde_json::json!({ "jkt": "test-jkt-confidential-key" });

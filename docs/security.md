@@ -101,7 +101,7 @@ Important validation rules:
 
 ## Authentication
 
-Supported authentication surfaces include password, passkeys/WebAuthn, TOTP, opt-in registered-device push MFA for password login, browser sessions, and refresh token rotation. Push delivery is notification-only; a current registered-device signature and same-browser completion are required, and no password-only fallback is issued for an account with an active push registration.
+Supported authentication surfaces include password, passkeys/WebAuthn, TOTP, opt-in registered-device push MFA for password login, browser sessions, and refresh token rotation. Refresh-token reuse detection runs only after required DPoP or mTLS sender-binding checks, so a mismatched proof cannot revoke the active token family. Push delivery is notification-only; a current registered-device signature and same-browser completion are required, and no password-only fallback is issued for an account with an active push registration.
 
 Operational guidance:
 

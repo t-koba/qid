@@ -208,3 +208,45 @@ async fn refresh_preserves_original_authentication_context_file() {
     assert!(!minimal_claims.extra.contains_key("acr"));
     assert!(!minimal_claims.extra.contains_key("amr"));
 }
+
+#[tokio::test]
+async fn mtls_bound_refresh_checks_certificate_before_reuse_revocation() {
+    let (state, repo) = setup_state().await;
+    let client = refresh_test_client(
+        "mtls-refresh-client-id",
+        "mtls-refresh-client",
+        ClientType::Confidential,
+        "client_secret_basic",
+    );
+    repo.create_client(&client).await.unwrap();
+    let user = refresh_test_user("mtls-refresh-user");
+    repo.create_user(&user).await.unwrap();
+
+    let now = util::now_seconds();
+    let mut family = refresh_test_family(
+        "mtls-refresh-family",
+        &user.id,
+        &client,
+        "mtls-current-jti",
+        &["api"],
+        now,
+        now + 86_400,
+    );
+    family.sender_constraint = Some(serde_json::json!({ "x5t#S256": "expected-certificate" }));
+    repo.create_token_family(&family, None).await.unwrap();
+
+    let stale = signed_refresh(&state, &family, "mtls-stale-jti");
+    let wrong_certificate = serde_json::json!({ "x5t#S256": "other-certificate" });
+    let err = grant_refresh(&state, stale, &client, None, Some(&wrong_certificate))
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("mTLS certificate binding required"),
+        "wrong certificate must fail before reuse detection, got {err:?}"
+    );
+    assert!(
+        !get_family(&repo, &family.id).await.revoked,
+        "wrong-certificate replay must not revoke an mTLS-bound family"
+    );
+}

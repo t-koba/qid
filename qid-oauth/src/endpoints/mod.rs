@@ -365,7 +365,10 @@ pub use token_issue::{
     issue_token_pair, release_verified_claims, sign_access_token, sign_refresh_token,
 };
 
-pub(crate) use token_issue::{checked_capped_token_expiry, checked_token_expiry, generate_jti};
+pub(crate) use token_issue::{
+    checked_capped_token_expiry, checked_token_expiry, generate_jti,
+    issue_access_token_bound_to_code, issue_token_pair_bound_to_code,
+};
 
 /// Polling cannot replace the authorization context. Revalidate current policy
 /// and real sender proof before the caller atomically consumes the grant.

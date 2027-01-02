@@ -19,8 +19,12 @@ use std::collections::HashMap;
 use super::{
     TokenIssueClaims, TokenRequest, TokenResponse, access_token_type_for_cnf,
     checked_capped_token_expiry, format_access_token, generate_jti, issue_access_token,
-    issue_id_token, issue_token_pair, sign_refresh_token,
+    issue_access_token_bound_to_code, issue_id_token, issue_token_pair_bound_to_code,
+    sign_refresh_token,
 };
+
+#[cfg(test)]
+use super::issue_token_pair;
 
 async fn check_grant_session<R: Repository>(
     state: &SharedState<R>,

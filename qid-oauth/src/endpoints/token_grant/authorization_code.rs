@@ -377,7 +377,7 @@ async fn issue_cimd_access_token<R: Repository>(
     claims: TokenIssueClaims<'_>,
     sub_override: Option<&str>,
 ) -> QidResult<(String, u64)> {
-    issue_access_token(
+    issue_access_token_bound_to_code(
         state,
         issuer,
         user,
@@ -387,7 +387,7 @@ async fn issue_cimd_access_token<R: Repository>(
         claims,
         sub_override,
         None,
-        Some(auth_code),
+        auth_code,
     )
     .await
 }
@@ -427,7 +427,7 @@ async fn issue_token_pair_for_code<R: Repository>(
     userinfo_verified_claims: Option<VerifiedClaimsSelector>,
     source_code: &AuthorizationCode,
 ) -> QidResult<TokenPair> {
-    issue_token_pair(
+    issue_token_pair_bound_to_code(
         state,
         issuer,
         user,
@@ -438,7 +438,7 @@ async fn issue_token_pair_for_code<R: Repository>(
         claims,
         sub_override,
         userinfo_verified_claims,
-        Some(source_code),
+        source_code,
     )
     .await
 }

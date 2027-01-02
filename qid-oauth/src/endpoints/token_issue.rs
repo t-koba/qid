@@ -86,6 +86,71 @@ pub async fn issue_token_pair<R: Repository>(
     claims: TokenIssueClaims<'_>,
     pairwise_subject: Option<&str>,
     userinfo_verified_claims: Option<qid_core::models::VerifiedClaimsSelector>,
+) -> QidResult<TokenPair> {
+    issue_token_pair_inner(
+        state,
+        issuer,
+        user,
+        client_id,
+        realm_id,
+        client_registration_id,
+        scopes,
+        claims,
+        pairwise_subject,
+        userinfo_verified_claims,
+        None,
+    )
+    .await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "code-bound token pair issuance keeps protocol context explicit at call sites"
+)]
+pub(crate) async fn issue_token_pair_bound_to_code<R: Repository>(
+    state: &SharedState<R>,
+    issuer: &str,
+    user: &User,
+    client_id: &str,
+    realm_id: &str,
+    client_registration_id: &str,
+    scopes: &[String],
+    claims: TokenIssueClaims<'_>,
+    pairwise_subject: Option<&str>,
+    userinfo_verified_claims: Option<qid_core::models::VerifiedClaimsSelector>,
+    source_code: &AuthorizationCode,
+) -> QidResult<TokenPair> {
+    issue_token_pair_inner(
+        state,
+        issuer,
+        user,
+        client_id,
+        realm_id,
+        client_registration_id,
+        scopes,
+        claims,
+        pairwise_subject,
+        userinfo_verified_claims,
+        Some(source_code),
+    )
+    .await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "token pair persistence needs the optional source code for one atomic bind"
+)]
+async fn issue_token_pair_inner<R: Repository>(
+    state: &SharedState<R>,
+    issuer: &str,
+    user: &User,
+    client_id: &str,
+    realm_id: &str,
+    client_registration_id: &str,
+    scopes: &[String],
+    claims: TokenIssueClaims<'_>,
+    pairwise_subject: Option<&str>,
+    userinfo_verified_claims: Option<qid_core::models::VerifiedClaimsSelector>,
     source_code: Option<&AuthorizationCode>,
 ) -> QidResult<TokenPair> {
     let now = qid_core::util::now_seconds();
@@ -307,6 +372,67 @@ pub fn access_token_type_for_cnf(cnf: Option<&serde_json::Value>) -> &'static st
 )]
 /// Return the encoded token and its absolute expiry in Unix seconds.
 pub async fn issue_access_token<R: Repository>(
+    state: &SharedState<R>,
+    issuer: &str,
+    user: &User,
+    client_id: &str,
+    realm_id: &str,
+    scopes: &[String],
+    claims: TokenIssueClaims<'_>,
+    pairwise_subject: Option<&str>,
+    client_registration_id: Option<&str>,
+) -> QidResult<(String, u64)> {
+    issue_access_token_inner(
+        state,
+        issuer,
+        user,
+        client_id,
+        realm_id,
+        scopes,
+        claims,
+        pairwise_subject,
+        client_registration_id,
+        None,
+    )
+    .await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "code-bound access-token issuance keeps protocol context explicit at call sites"
+)]
+pub(crate) async fn issue_access_token_bound_to_code<R: Repository>(
+    state: &SharedState<R>,
+    issuer: &str,
+    user: &User,
+    client_id: &str,
+    realm_id: &str,
+    scopes: &[String],
+    claims: TokenIssueClaims<'_>,
+    pairwise_subject: Option<&str>,
+    client_registration_id: Option<&str>,
+    source_code: &AuthorizationCode,
+) -> QidResult<(String, u64)> {
+    issue_access_token_inner(
+        state,
+        issuer,
+        user,
+        client_id,
+        realm_id,
+        scopes,
+        claims,
+        pairwise_subject,
+        client_registration_id,
+        Some(source_code),
+    )
+    .await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "token persistence needs the optional source code for one atomic bind"
+)]
+async fn issue_access_token_inner<R: Repository>(
     state: &SharedState<R>,
     issuer: &str,
     user: &User,

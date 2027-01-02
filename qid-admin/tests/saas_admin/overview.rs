@@ -383,6 +383,11 @@ async fn overview_page_takes_a_fresh_browser_through_sign_in_and_step_up() {
             recorded(
                 "POST",
                 format!("/admin-overview-sign-in/{REALM}/passkey/start"),
+                404
+            ),
+            recorded(
+                "POST",
+                format!("/admin-overview-sign-in/{REALM}/passkey/start"),
                 200
             ),
             recorded(

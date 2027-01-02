@@ -580,7 +580,7 @@ const ADMIN_UI_HTML: &str = r##"<!doctype html>
 
   async function signInWithPasskey() {
     var realm = requireRealm();
-    var email = (currentUserEmail || emailInput.value).trim();
+    var email = emailInput.value.trim();
     if (!email) {
       throw new Error('Enter your email, then sign in with your passkey.');
     }

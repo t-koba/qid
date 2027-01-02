@@ -305,7 +305,22 @@ pub(crate) fn run_page_journey(
             "Passkey enrolled",
             "passkey enrollment",
         )?;
-        eval_run(&ctx, "__dispatch('passkey-signin', 'click')")?;
+        // Explicit passkey sign-in follows the email the operator selected,
+        // not the account captured for session-bound enrollment.
+        eval_run(
+            &ctx,
+            "__setValue('email', 'different-account@example.invalid'); __dispatch('passkey-signin', 'click')",
+        )?;
+        wait_for_text(
+            &ctx,
+            "__text('status')",
+            "404",
+            "passkey sign-in for the selected account",
+        )?;
+        eval_run(
+            &ctx,
+            &format!("__setValue('email', {}); __dispatch('passkey-signin', 'click')", quoted(email)),
+        )?;
         let overview_text =
             wait_for_text(&ctx, "__text('overview')", "Realm: ", "rendered overview")?;
         pump(&ctx)?;

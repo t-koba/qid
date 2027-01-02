@@ -410,6 +410,18 @@ subset above; custody itself is not an enrollment or trust-bootstrap protocol.
 
 `server.listen` must be a valid socket address. `server.public_base_url` must be a valid URL.
 
+`server.tls.cert` and `server.tls.key` enable HTTPS on qidd's listener. Without
+them, qidd serves plain HTTP; an HTTPS `server.public_base_url` does not encrypt
+the listener. Authenticated API requests can carry passwords, bearer tokens, or
+cookies, so an HTTP-to-HTTPS redirect cannot protect credentials already sent
+over the network. If TLS terminates at a proxy, restrict the plaintext backend
+to that trusted proxy and protect the backend network. For authenticated HTTP
+APIs, [RFC 10095 (BCP 249)](https://www.rfc-editor.org/rfc/rfc10095.html)
+recommends HSTS and HTTPS DNS records. qid emits HSTS when
+`server.public_base_url` uses HTTPS (see below), but clients honor it only after
+an HTTPS connection; it cannot secure a plaintext listener or a first HTTP
+request. HTTPS DNS records are configured by the deployment.
+
 Important subkeys:
 
 - `tls.cert` and `tls.key`: enable TLS in `qidd`.

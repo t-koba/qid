@@ -8,6 +8,9 @@ server:
   # trust_chain_max_depth: 5 # Deployment-wide statement count including leaf and anchor.
   listen: "0.0.0.0:8443"
   public_base_url: "https://id.example.com"
+  # Without tls.cert and tls.key, qidd serves plain HTTP. If TLS terminates
+  # upstream, restrict this listener to the trusted proxy; public_base_url does
+  # not enable listener encryption.
   # max_dcr_request_bytes: 2097152 # Dynamic client registration body limit.
   # dcr_registration_access_token_ttl_seconds: 3600 # Registration access token lifetime in seconds.
   # device_verification_user_code_rate_limit:

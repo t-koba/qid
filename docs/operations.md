@@ -9,7 +9,9 @@ OAuth authorization codes and pushed authorization requests default to 300 secon
 Before starting `qidd`:
 
 1. Validate the config with `qidc check`.
-2. Confirm `server.listen` and `server.public_base_url`.
+2. Confirm `server.listen`, `server.public_base_url`, and whether qidd or a
+   trusted TLS terminator provides HTTPS; restrict plaintext backend access to
+   that terminator.
 3. Confirm `observability.metrics.listen` is loopback.
 4. Confirm storage URL and migration readiness.
 5. Confirm `qid-state/` parent directory is writable and protected.

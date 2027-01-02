@@ -589,7 +589,7 @@ header is required for this read.
 | --- | --- | --- |
 | `POST` | `/admin/api/v1/:realm/elevation` | Exchange a stored browser session for a bounded admin elevation. |
 | `GET` | `/admin/ui` | Admin overview HTML page with browser sign-in/step-up controls (no data, no authentication required for the shell). |
-| `GET` | `/admin/api/v1/:realm/overview` | Realm issuer, exact user/client counts, and audit summary. Requires `DirectoryAdmin`; audit fields only with `AuditRead`. |
+| `GET` | `/admin/api/v1/:realm/overview` | Read-only realm summary. `issuer`, `users`, `clients`, and audit summary require `RealmAdmin`, `DirectoryAdmin`, `TenantAdmin`, and `AuditRead`, respectively; each section is omitted without its permission. |
 | `POST` | `/admin/api/v1/breakglass/sessions/:session_id/revoke` | Revoke break-glass session. |
 | `POST` | `/admin/api/v1/key-rotation/plan` | Admin key rotation planning. |
 | `POST` | `/admin/api/v1/:realm/policy/simulate` | Simulate policy. |

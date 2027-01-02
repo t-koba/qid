@@ -32,6 +32,7 @@ fn reuse_code(
         authorization_details: None,
         expires_at: now + 3600,
         used: false,
+        redemption: None,
         created_at: now,
         session_id: None,
         dpop_jkt: None,

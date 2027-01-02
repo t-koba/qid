@@ -158,6 +158,16 @@ async fn assert_scope(repo: &impl Repository) {
         assert_row(repo, &expected).await;
     }
     repo.revoke_token_family(&expected.id, "b").await.unwrap();
+    assert!(
+        repo.get_access_token(&access.jti)
+            .await
+            .unwrap()
+            .is_some_and(|token| token.revoked),
+        "family revocation must revoke every issued access token"
+    );
+    let mut post_revoke_access = access.clone();
+    post_revoke_access.jti = "after-family-revocation".into();
+    assert!(repo.create_access_token(&post_revoke_access).await.is_err());
     let mut expired = expected.clone();
     expected.revoked = true;
     expected.userinfo_verified_claims = None;
@@ -188,6 +198,12 @@ async fn assert_scope(repo: &impl Repository) {
     assert_row(repo, &expected).await;
     assert_concurrent_rotation(repo, &expected).await;
 
+    let mut retained = expected.clone();
+    retained.id = "family-retain-access".into();
+    retained.revoked = false;
+    retained.userinfo_verified_claims = None;
+    repo.create_token_family(&retained, None).await.unwrap();
+    access.family_id = Some(retained.id.clone());
     access.jti = "long-lived".into();
     access.expires_at = 2000;
     repo.create_access_token(&access).await.unwrap();

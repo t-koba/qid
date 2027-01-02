@@ -838,7 +838,18 @@ pub(crate) fn audit_retention_stream_id(realm_id: Option<&str>) -> String {
 }
 
 pub(crate) fn validate_authorization_code(code: &AuthorizationCode) -> QidResult<()> {
+    let valid_redemption = match &code.redemption {
+        None => true,
+        Some(qid_core::models::AuthorizationCodeRedemption::Pending { .. }) => code.used,
+        Some(qid_core::models::AuthorizationCodeRedemption::TokenFamily { id }) => {
+            code.used && !id.is_empty()
+        }
+        Some(qid_core::models::AuthorizationCodeRedemption::AccessToken { jti }) => {
+            code.used && !jti.is_empty()
+        }
+    };
     if !valid_oauth_times(code.created_at, code.expires_at, code.auth_time)
+        || !valid_redemption
         || (code.used
             && (code.id_token_verified_claims.is_some() || code.userinfo_verified_claims.is_some()))
     {

@@ -3,7 +3,7 @@
 use base64::Engine;
 use qid_core::{
     error::{QidError, QidResult},
-    models::{AccessToken, TokenFamily, TokenFormat, User},
+    models::{AccessToken, AuthorizationCode, TokenFamily, TokenFormat, User},
     state::SharedState,
 };
 use qid_crypto::{Audience, JwtClaims, TokenPair};
@@ -86,6 +86,7 @@ pub async fn issue_token_pair<R: Repository>(
     claims: TokenIssueClaims<'_>,
     pairwise_subject: Option<&str>,
     userinfo_verified_claims: Option<qid_core::models::VerifiedClaimsSelector>,
+    source_code: Option<&AuthorizationCode>,
 ) -> QidResult<TokenPair> {
     let now = qid_core::util::now_seconds();
     let access_jti = generate_jti();
@@ -160,10 +161,17 @@ pub async fn issue_token_pair<R: Repository>(
         refresh_expires_at,
     )?;
 
-    state
-        .repo
-        .create_token_family(&family, Some(&access_token))
-        .await?;
+    if let Some(code) = source_code {
+        state
+            .repo
+            .create_token_family_for_authorization_code(code, &family, &access_token)
+            .await?;
+    } else {
+        state
+            .repo
+            .create_token_family(&family, Some(&access_token))
+            .await?;
+    }
 
     // Carry the absolute expiries actually signed; response builders
     // derive the draft durations sampled at response generation.
@@ -308,6 +316,7 @@ pub async fn issue_access_token<R: Repository>(
     claims: TokenIssueClaims<'_>,
     pairwise_subject: Option<&str>,
     client_registration_id: Option<&str>,
+    source_code: Option<&AuthorizationCode>,
 ) -> QidResult<(String, u64)> {
     let now = qid_core::util::now_seconds();
     let access_jti = generate_jti();
@@ -344,7 +353,14 @@ pub async fn issue_access_token<R: Repository>(
     };
 
     let access = format_access_token(state, issuer, &access_token, claims)?;
-    state.repo.create_access_token(&access_token).await?;
+    if let Some(code) = source_code {
+        state
+            .repo
+            .create_access_token_for_authorization_code(code, &access_token)
+            .await?;
+    } else {
+        state.repo.create_access_token(&access_token).await?;
+    }
     Ok((access, expires_at))
 }
 

@@ -7,6 +7,12 @@ use qid_core::{
     tenant::{RealmId, TenantId},
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthorizationCodeClaimResult {
+    Claimed,
+    Replayed,
+}
+
 #[async_trait]
 pub trait RealmRepository: Send + Sync + 'static {
     async fn create_realm(
@@ -186,6 +192,27 @@ pub trait TokenRepository: Send + Sync + 'static {
         &self,
         code: &AuthorizationCode,
         now: u64,
+    ) -> QidResult<()>;
+    /// Claim a proof-validated code or handle a valid replay. Failed proof
+    /// guesses use `mark_authorization_code_used` and never revoke a target.
+    async fn claim_authorization_code(
+        &self,
+        code: &AuthorizationCode,
+        now: u64,
+    ) -> QidResult<AuthorizationCodeClaimResult>;
+    /// Insert a code-issued family and its initial access token while binding
+    /// the family to that code in the same transaction.
+    async fn create_token_family_for_authorization_code(
+        &self,
+        code: &AuthorizationCode,
+        family: &TokenFamily,
+        initial: &AccessToken,
+    ) -> QidResult<()>;
+    /// Insert a CIMD standalone access token and bind it to the code atomically.
+    async fn create_access_token_for_authorization_code(
+        &self,
+        code: &AuthorizationCode,
+        token: &AccessToken,
     ) -> QidResult<()>;
     async fn create_token_family(
         &self,

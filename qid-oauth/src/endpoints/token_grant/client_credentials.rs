@@ -89,6 +89,7 @@ pub async fn client_credentials_grant<R: Repository>(
         },
         pairwise_subject.as_deref(),
         Some(&client.id),
+        None,
     )
     .await?;
 

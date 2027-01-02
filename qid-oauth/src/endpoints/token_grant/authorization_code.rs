@@ -86,6 +86,7 @@ pub(crate) async fn redeem_code<R: Repository>(
                 policy,
             )
         }),
+        &auth_code,
     )
     .await?;
     log_token_issued(&auth_code.realm_id, &user.id);
@@ -174,7 +175,6 @@ fn validate_code_identity<R: Repository>(
         )
     };
     if code.starts_with(crate::client_metadata::CODE_PREFIX) != cimd
-        || auth_code.used
         || !auth_code.is_live_at(qid_core::util::now_seconds())
         || !redirect_uri_matches
         || auth_code.client_id != client.client_id
@@ -245,7 +245,7 @@ async fn check_dpop_binding<R: Repository>(
             qid_core::util::constant_time_eq(candidate.as_bytes(), expected.as_bytes())
         });
         if !matches {
-            consume_authorization_code(state, auth_code).await?;
+            burn_authorization_code(state, auth_code).await?;
             if presented.is_none() {
                 return Err(QidError::Unauthorized {
                     message: "DPoP proof is required for this authorization code".to_string(),
@@ -283,7 +283,7 @@ async fn verify_pkce<R: Repository>(
         // A failed guess spends the code. An interceptor that already holds
         // the code could redeem it outright, so burning it here removes the
         // ability to repeat guesses without adding a new attack.
-        consume_authorization_code(state, auth_code).await?;
+        burn_authorization_code(state, auth_code).await?;
         return Err(QidError::Unauthorized {
             message: "invalid code_verifier".to_string(),
         });
@@ -315,7 +315,22 @@ async fn consume_authorization_code<R: Repository>(
     let repo = &*state.repo;
     #[cfg(test)]
     let repo = tests::ObservedAuthCode(repo);
-    repo.mark_authorization_code_used(auth_code, qid_core::util::now_seconds())
+    match repo
+        .claim_authorization_code(auth_code, qid_core::util::now_seconds())
+        .await?
+    {
+        AuthorizationCodeClaimResult::Claimed => Ok(()),
+        AuthorizationCodeClaimResult::Replayed => Err(invalid_code()),
+    }
+}
+
+async fn burn_authorization_code<R: Repository>(
+    state: &SharedState<R>,
+    auth_code: &AuthorizationCode,
+) -> QidResult<()> {
+    state
+        .repo
+        .mark_authorization_code_used(auth_code, qid_core::util::now_seconds())
         .await
 }
 
@@ -372,6 +387,7 @@ async fn issue_cimd_access_token<R: Repository>(
         claims,
         sub_override,
         None,
+        Some(auth_code),
     )
     .await
 }
@@ -409,6 +425,7 @@ async fn issue_token_pair_for_code<R: Repository>(
     claims: TokenIssueClaims<'_>,
     sub_override: Option<&str>,
     userinfo_verified_claims: Option<VerifiedClaimsSelector>,
+    source_code: &AuthorizationCode,
 ) -> QidResult<TokenPair> {
     issue_token_pair(
         state,
@@ -421,6 +438,7 @@ async fn issue_token_pair_for_code<R: Repository>(
         claims,
         sub_override,
         userinfo_verified_claims,
+        Some(source_code),
     )
     .await
 }

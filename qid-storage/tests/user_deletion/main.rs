@@ -137,6 +137,7 @@ async fn seed(repo: &impl Repository) {
             authorization_details: None,
             expires_at: 1000,
             used: false,
+            redemption: None,
             created_at: 100,
             session_id: session.map(Into::into),
             dpop_jkt: None,

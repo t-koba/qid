@@ -90,6 +90,254 @@ impl SqlRepository {
         Ok(())
     }
 
+    fn encode_redemption(
+        redemption: &Option<AuthorizationCodeRedemption>,
+    ) -> QidResult<Option<String>> {
+        redemption
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|_| QidError::Storage {
+                message: "invalid authorization code redemption state".into(),
+            })
+    }
+
+    async fn lock_registration_for_code(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+        code: &AuthorizationCode,
+    ) -> QidResult<()> {
+        let Some(registration_id) = code.client_registration_id.as_deref() else {
+            return Ok(());
+        };
+        let registered = match self.database_kind {
+            SqlDatabaseKind::Postgres => sqlx::query_scalar::<_, String>(
+                "SELECT id FROM clients WHERE id = $1 AND realm_id = $2 AND client_id = $3 FOR KEY SHARE",
+            )
+            .bind(registration_id)
+            .bind(&code.realm_id)
+            .bind(&code.client_id)
+            .fetch_optional(&mut **tx)
+            .await,
+            SqlDatabaseKind::Sqlite => sqlx::query_scalar::<_, String>(
+                "UPDATE clients SET updated_at = updated_at WHERE id = $1 AND realm_id = $2 AND client_id = $3 RETURNING id",
+            )
+            .bind(registration_id)
+            .bind(&code.realm_id)
+            .bind(&code.client_id)
+            .fetch_optional(&mut **tx)
+            .await,
+        }
+        .map_err(storage_to_qid_error)?;
+        if registered.is_none() {
+            return Err(crate::ownership::client_registration_conflict(
+                Some(registration_id),
+                &code.client_id,
+                &code.realm_id,
+            ));
+        }
+        Ok(())
+    }
+
+    async fn lock_authorization_code(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+        code_hash: &str,
+    ) -> QidResult<Option<AuthorizationCode>> {
+        let row: Option<AuthCodeRow> = match self.database_kind {
+            SqlDatabaseKind::Postgres => {
+                sqlx::query_as("SELECT * FROM authorization_codes WHERE code_hash = $1 FOR UPDATE")
+                    .bind(code_hash)
+                    .fetch_optional(&mut **tx)
+                    .await
+            }
+            SqlDatabaseKind::Sqlite => {
+                sqlx::query_as(
+                    "UPDATE authorization_codes SET used = used WHERE code_hash = $1 RETURNING *",
+                )
+                .bind(code_hash)
+                .fetch_optional(&mut **tx)
+                .await
+            }
+        }
+        .map_err(storage_to_qid_error)?;
+        row.map(TryInto::try_into).transpose()
+    }
+
+    async fn insert_token_family_in_transaction(
+        &self,
+        transaction: &mut sqlx::Transaction<'_, sqlx::Any>,
+        family: &TokenFamily,
+        initial: Option<&AccessToken>,
+    ) -> QidResult<()> {
+        if let Some(session_id) = family.session_id.as_deref() {
+            let session = match self.database_kind {
+                SqlDatabaseKind::Postgres => sqlx::query_scalar::<_, String>(
+                    "SELECT id FROM sessions WHERE id = $1 AND realm_id = $2 AND user_id = $3 AND revoked = 0 FOR UPDATE",
+                )
+                .bind(session_id)
+                .bind(&family.realm_id)
+                .bind(&family.user_id)
+                .fetch_optional(&mut **transaction)
+                .await,
+                SqlDatabaseKind::Sqlite => sqlx::query_scalar::<_, String>(
+                    "UPDATE sessions SET revoked = revoked WHERE id = $1 AND realm_id = $2 AND user_id = $3 AND revoked = 0 RETURNING id",
+                )
+                .bind(session_id)
+                .bind(&family.realm_id)
+                .bind(&family.user_id)
+                .fetch_optional(&mut **transaction)
+                .await,
+            }
+            .map_err(storage_to_qid_error)?;
+            if session.is_none() {
+                return Err(QidError::Conflict {
+                    message: crate::domain::conflict::browser_session_not_active(),
+                });
+            }
+        }
+        let result = sqlx::query(
+            fenced_insert!(self, "INSERT INTO token_families (id, user_id, client_id, client_registration_id, realm_id, current_refresh_hash, scopes, auth_time, acr, amr, audience, resource, authorization_details, sender_constraint, issued_at, refresh_expires_at, session_id, pairwise_subject, revoked, userinfo_verified_claims) SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20", "$4", "$5", "$3", ")"),
+        )
+        .bind(&family.id)
+        .bind(&family.user_id)
+        .bind(&family.client_id)
+        .bind(&family.client_registration_id)
+        .bind(&family.realm_id)
+        .bind(&family.current_refresh_hash)
+        .bind(serde_json::to_string(&family.scopes).unwrap_or_default())
+        .bind(family.auth_time.map(|value| value as i64))
+        .bind(&family.acr)
+        .bind(serde_json::to_string(&family.amr).unwrap_or_default())
+        .bind(serde_json::to_string(&family.audience).unwrap_or_default())
+        .bind(serde_json::to_string(&family.resource).unwrap_or_default())
+        .bind(
+            family
+                .authorization_details
+                .as_ref()
+                .map(|value| value.to_string()),
+        )
+        .bind(family.sender_constraint.as_ref().map(|value| value.to_string()))
+        .bind(family.issued_at as i64)
+        .bind(family.refresh_expires_at as i64)
+        .bind(&family.session_id)
+        .bind(&family.pairwise_subject)
+        .bind(family.revoked as i64)
+        .bind(encode_selector(&family.userinfo_verified_claims)?)
+        .execute(&mut **transaction)
+        .await
+        .map_err(storage_to_qid_error)?;
+        if result.rows_affected() == 0 {
+            return Err(crate::ownership::client_registration_conflict(
+                family.client_registration_id.as_deref(),
+                &family.client_id,
+                &family.realm_id,
+            ));
+        }
+        if let Some(token) = initial {
+            self.insert_access_token(&mut **transaction, token).await?;
+        }
+        Ok(())
+    }
+
+    async fn revoke_family_for_code_in_transaction(
+        &self,
+        transaction: &mut sqlx::Transaction<'_, sqlx::Any>,
+        code: &AuthorizationCode,
+        family_id: &str,
+    ) -> QidResult<()> {
+        let row: Option<TokenFamilyRow> = match self.database_kind {
+            SqlDatabaseKind::Postgres => {
+                sqlx::query_as("SELECT * FROM token_families WHERE id = $1 FOR UPDATE")
+                    .bind(family_id)
+                    .fetch_optional(&mut **transaction)
+                    .await
+            }
+            SqlDatabaseKind::Sqlite => {
+                sqlx::query_as(
+                    "UPDATE token_families SET revoked = revoked WHERE id = $1 RETURNING *",
+                )
+                .bind(family_id)
+                .fetch_optional(&mut **transaction)
+                .await
+            }
+        }
+        .map_err(storage_to_qid_error)?;
+        let Some(family): Option<TokenFamily> = row.map(TryInto::try_into).transpose()? else {
+            return Ok(());
+        };
+        if family.realm_id != code.realm_id
+            || family.user_id != code.user_id
+            || family.client_id != code.client_id
+            || family.client_registration_id != code.client_registration_id
+        {
+            return Err(QidError::Storage {
+                message: "authorization code family target has a different owner".into(),
+            });
+        }
+        sqlx::query(
+            "UPDATE token_families SET revoked = 1, userinfo_verified_claims = NULL
+             WHERE id = $1 AND realm_id = $2",
+        )
+        .bind(family_id)
+        .bind(&code.realm_id)
+        .execute(&mut **transaction)
+        .await
+        .map_err(storage_to_qid_error)?;
+        sqlx::query("UPDATE access_tokens SET revoked = 1 WHERE family_id = $1 AND realm_id = $2")
+            .bind(family_id)
+            .bind(&code.realm_id)
+            .execute(&mut **transaction)
+            .await
+            .map_err(storage_to_qid_error)?;
+        Ok(())
+    }
+
+    async fn revoke_access_token_for_code_in_transaction(
+        &self,
+        transaction: &mut sqlx::Transaction<'_, sqlx::Any>,
+        code: &AuthorizationCode,
+        jti: &str,
+    ) -> QidResult<()> {
+        let row: Option<AccessTokenRow> = match self.database_kind {
+            SqlDatabaseKind::Postgres => {
+                sqlx::query_as("SELECT * FROM access_tokens WHERE jti = $1 FOR UPDATE")
+                    .bind(jti)
+                    .fetch_optional(&mut **transaction)
+                    .await
+            }
+            SqlDatabaseKind::Sqlite => {
+                sqlx::query_as(
+                    "UPDATE access_tokens SET revoked = revoked WHERE jti = $1 RETURNING *",
+                )
+                .bind(jti)
+                .fetch_optional(&mut **transaction)
+                .await
+            }
+        }
+        .map_err(storage_to_qid_error)?;
+        let Some(token): Option<AccessToken> = row.map(TryInto::try_into).transpose()? else {
+            return Ok(());
+        };
+        if token.realm_id != code.realm_id
+            || token.user_id != code.user_id
+            || token.client_id != code.client_id
+            || token.client_registration_id != code.client_registration_id
+            || token.family_id.is_some()
+        {
+            return Err(QidError::Storage {
+                message: "authorization code access token target has a different owner".into(),
+            });
+        }
+        sqlx::query("UPDATE access_tokens SET revoked = 1 WHERE jti = $1 AND realm_id = $2")
+            .bind(jti)
+            .bind(&code.realm_id)
+            .execute(&mut **transaction)
+            .await
+            .map_err(storage_to_qid_error)?;
+        Ok(())
+    }
+
     async fn insert_authorization_code(
         &self,
         code: &AuthorizationCode,
@@ -100,7 +348,7 @@ impl SqlRepository {
         // client deleted between authentication and code creation leaves no
         // grant behind under a recycled public client id.
         let result = sqlx::query(
-            fenced_insert!(self, "INSERT INTO authorization_codes (code_hash, client_id, client_registration_id, user_id, realm_id, redirect_uri, state, nonce, auth_time, acr, amr, code_challenge, code_challenge_method, scopes, resource, authorization_details, expires_at, used, created_at, session_id, dpop_jkt, id_token_verified_claims, userinfo_verified_claims) SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23 WHERE ($24 = 0 AND $3 <> '' AND EXISTS (SELECT 1 FROM clients WHERE id = $3 AND realm_id = $5 AND client_id = $2", ")) OR ($24 = 1 AND NOT EXISTS (SELECT 1 FROM clients WHERE realm_id = $5 AND client_id = $2))"),
+            fenced_insert!(self, "INSERT INTO authorization_codes (code_hash, client_id, client_registration_id, user_id, realm_id, redirect_uri, state, nonce, auth_time, acr, amr, code_challenge, code_challenge_method, scopes, resource, authorization_details, expires_at, used, created_at, session_id, dpop_jkt, id_token_verified_claims, userinfo_verified_claims, redemption) SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24 WHERE ($25 = 0 AND $3 <> '' AND EXISTS (SELECT 1 FROM clients WHERE id = $3 AND realm_id = $5 AND client_id = $2", ")) OR ($25 = 1 AND NOT EXISTS (SELECT 1 FROM clients WHERE realm_id = $5 AND client_id = $2))"),
         )
         .bind(&code.code_hash)
         .bind(&code.client_id)
@@ -125,6 +373,7 @@ impl SqlRepository {
         .bind(&code.dpop_jkt)
         .bind(encode_selector(&code.id_token_verified_claims)?)
         .bind(encode_selector(&code.userinfo_verified_claims)?)
+        .bind(Self::encode_redemption(&code.redemption)?)
         .bind(i32::from(cimd))
         .execute(&self.pool)
         .await
@@ -338,6 +587,208 @@ impl TokenRepository for SqlRepository {
         })
     }
 
+    async fn claim_authorization_code(
+        &self,
+        code: &AuthorizationCode,
+        now: u64,
+    ) -> QidResult<AuthorizationCodeClaimResult> {
+        let mut transaction = self.pool.begin().await.map_err(storage_to_qid_error)?;
+        self.lock_registration_for_code(&mut transaction, code)
+            .await?;
+        let stored = self
+            .lock_authorization_code(&mut transaction, &code.code_hash)
+            .await?
+            .filter(|stored| crate::domain::auth_code_owner_matches(stored, code))
+            .ok_or_else(|| QidError::NotFound {
+                resource: crate::domain::resource::authorization_code(&code.code_hash),
+            })?;
+        if !stored.is_live_at(now) {
+            return Err(QidError::Unauthorized {
+                message: "invalid code".into(),
+            });
+        }
+        let result = if !stored.used {
+            let redemption = AuthorizationCodeRedemption::Pending { replay_seen: false };
+            let rows = sqlx::query(
+                "UPDATE authorization_codes
+                 SET used = 1, id_token_verified_claims = NULL,
+                     userinfo_verified_claims = NULL, redemption = $2
+                 WHERE code_hash = $1 AND used = 0",
+            )
+            .bind(&code.code_hash)
+            .bind(Self::encode_redemption(&Some(redemption))?)
+            .execute(&mut *transaction)
+            .await
+            .map_err(storage_to_qid_error)?
+            .rows_affected();
+            if rows != 1 {
+                return Err(QidError::Conflict {
+                    message: "authorization code changed while being claimed".into(),
+                });
+            }
+            AuthorizationCodeClaimResult::Claimed
+        } else {
+            match stored.redemption.clone() {
+                Some(AuthorizationCodeRedemption::Pending { replay_seen: false }) => {
+                    let redemption = AuthorizationCodeRedemption::Pending { replay_seen: true };
+                    sqlx::query(
+                        "UPDATE authorization_codes SET redemption = $2
+                         WHERE code_hash = $1 AND used = 1",
+                    )
+                    .bind(&code.code_hash)
+                    .bind(Self::encode_redemption(&Some(redemption))?)
+                    .execute(&mut *transaction)
+                    .await
+                    .map_err(storage_to_qid_error)?;
+                    AuthorizationCodeClaimResult::Replayed
+                }
+                Some(AuthorizationCodeRedemption::TokenFamily { id }) => {
+                    self.revoke_family_for_code_in_transaction(&mut transaction, &stored, &id)
+                        .await?;
+                    AuthorizationCodeClaimResult::Replayed
+                }
+                Some(AuthorizationCodeRedemption::AccessToken { jti }) => {
+                    self.revoke_access_token_for_code_in_transaction(
+                        &mut transaction,
+                        &stored,
+                        &jti,
+                    )
+                    .await?;
+                    AuthorizationCodeClaimResult::Replayed
+                }
+                Some(AuthorizationCodeRedemption::Pending { replay_seen: true }) | None => {
+                    AuthorizationCodeClaimResult::Replayed
+                }
+            }
+        };
+        transaction.commit().await.map_err(storage_to_qid_error)?;
+        Ok(result)
+    }
+
+    async fn create_token_family_for_authorization_code(
+        &self,
+        code: &AuthorizationCode,
+        family: &TokenFamily,
+        initial: &AccessToken,
+    ) -> QidResult<()> {
+        crate::domain::validate_token_family(family)?;
+        crate::domain::validate_family_access(family, initial)?;
+        if family.realm_id != code.realm_id
+            || family.user_id != code.user_id
+            || family.client_id != code.client_id
+            || family.client_registration_id != code.client_registration_id
+        {
+            return Err(QidError::Storage {
+                message: "authorization code family target has a different owner".into(),
+            });
+        }
+        let mut transaction = self.pool.begin().await.map_err(storage_to_qid_error)?;
+        self.lock_registration_for_code(&mut transaction, code)
+            .await?;
+        let stored = self
+            .lock_authorization_code(&mut transaction, &code.code_hash)
+            .await?
+            .filter(|stored| crate::domain::auth_code_owner_matches(stored, code))
+            .ok_or_else(|| QidError::NotFound {
+                resource: crate::domain::resource::authorization_code(&code.code_hash),
+            })?;
+        if !stored.is_live_at(qid_core::util::now_seconds())
+            || !stored.used
+            || stored.redemption
+                != Some(AuthorizationCodeRedemption::Pending { replay_seen: false })
+        {
+            return Err(QidError::Conflict {
+                message: "authorization code was replayed while issuing tokens".into(),
+            });
+        }
+        self.insert_token_family_in_transaction(&mut transaction, family, Some(initial))
+            .await?;
+        let redemption = AuthorizationCodeRedemption::TokenFamily {
+            id: family.id.clone(),
+        };
+        sqlx::query("UPDATE authorization_codes SET redemption = $2 WHERE code_hash = $1")
+            .bind(&code.code_hash)
+            .bind(Self::encode_redemption(&Some(redemption))?)
+            .execute(&mut *transaction)
+            .await
+            .map_err(storage_to_qid_error)?;
+        transaction.commit().await.map_err(storage_to_qid_error)
+    }
+
+    async fn create_access_token_for_authorization_code(
+        &self,
+        code: &AuthorizationCode,
+        token: &AccessToken,
+    ) -> QidResult<()> {
+        crate::domain::validate_access_token_times(token)?;
+        if token.family_id.is_some()
+            || token.realm_id != code.realm_id
+            || token.user_id != code.user_id
+            || token.client_id != code.client_id
+            || token.client_registration_id != code.client_registration_id
+        {
+            return Err(QidError::Storage {
+                message: "authorization code access token target has a different owner".into(),
+            });
+        }
+        let mut transaction = self.pool.begin().await.map_err(storage_to_qid_error)?;
+        self.lock_registration_for_code(&mut transaction, code)
+            .await?;
+        let stored = self
+            .lock_authorization_code(&mut transaction, &code.code_hash)
+            .await?
+            .filter(|stored| crate::domain::auth_code_owner_matches(stored, code))
+            .ok_or_else(|| QidError::NotFound {
+                resource: crate::domain::resource::authorization_code(&code.code_hash),
+            })?;
+        if !stored.is_live_at(qid_core::util::now_seconds())
+            || !stored.used
+            || stored.redemption
+                != Some(AuthorizationCodeRedemption::Pending { replay_seen: false })
+        {
+            return Err(QidError::Conflict {
+                message: "authorization code was replayed while issuing tokens".into(),
+            });
+        }
+        if let Some(session_id) = stored.session_id.as_deref() {
+            let session = match self.database_kind {
+                SqlDatabaseKind::Postgres => sqlx::query_scalar::<_, String>(
+                    "SELECT id FROM sessions WHERE id = $1 AND realm_id = $2 AND user_id = $3 AND revoked = 0 FOR UPDATE",
+                )
+                .bind(session_id)
+                .bind(&stored.realm_id)
+                .bind(&stored.user_id)
+                .fetch_optional(&mut *transaction)
+                .await,
+                SqlDatabaseKind::Sqlite => sqlx::query_scalar::<_, String>(
+                    "UPDATE sessions SET revoked = revoked WHERE id = $1 AND realm_id = $2 AND user_id = $3 AND revoked = 0 RETURNING id",
+                )
+                .bind(session_id)
+                .bind(&stored.realm_id)
+                .bind(&stored.user_id)
+                .fetch_optional(&mut *transaction)
+                .await,
+            }
+            .map_err(storage_to_qid_error)?;
+            if session.is_none() {
+                return Err(QidError::Conflict {
+                    message: crate::domain::conflict::browser_session_not_active(),
+                });
+            }
+        }
+        self.insert_access_token(&mut *transaction, token).await?;
+        let redemption = AuthorizationCodeRedemption::AccessToken {
+            jti: token.jti.clone(),
+        };
+        sqlx::query("UPDATE authorization_codes SET redemption = $2 WHERE code_hash = $1")
+            .bind(&code.code_hash)
+            .bind(Self::encode_redemption(&Some(redemption))?)
+            .execute(&mut *transaction)
+            .await
+            .map_err(storage_to_qid_error)?;
+        transaction.commit().await.map_err(storage_to_qid_error)
+    }
+
     async fn create_token_family(
         &self,
         family: &TokenFamily,
@@ -348,82 +799,8 @@ impl TokenRepository for SqlRepository {
             crate::domain::validate_family_access(family, token)?;
         }
         let mut transaction = self.pool.begin().await.map_err(storage_to_qid_error)?;
-        if let Some(session_id) = family.session_id.as_deref() {
-            // The session lock is shared with RP logout. Admit the family only
-            // while its originating browser session is still live.
-            let session = match self.database_kind {
-                SqlDatabaseKind::Postgres => sqlx::query_scalar::<_, String>(
-                    "SELECT id FROM sessions WHERE id = $1 AND realm_id = $2 AND user_id = $3 AND revoked = 0 FOR UPDATE",
-                )
-                .bind(session_id)
-                .bind(&family.realm_id)
-                .bind(&family.user_id)
-                .fetch_optional(&mut *transaction)
-                .await,
-                SqlDatabaseKind::Sqlite => sqlx::query_scalar::<_, String>(
-                    "UPDATE sessions SET revoked = revoked WHERE id = $1 AND realm_id = $2 AND user_id = $3 AND revoked = 0 RETURNING id",
-                )
-                .bind(session_id)
-                .bind(&family.realm_id)
-                .bind(&family.user_id)
-                .fetch_optional(&mut *transaction)
-                .await,
-            }
-            .map_err(storage_to_qid_error)?;
-            if session.is_none() {
-                transaction.rollback().await.map_err(storage_to_qid_error)?;
-                return Err(QidError::Conflict {
-                    message: crate::domain::conflict::browser_session_not_active(),
-                });
-            }
-        }
-        // The insert and registration check form one statement, so a client
-        // deleted between authentication and family creation leaves no grant
-        // under a recycled public client ID.
-        let result = sqlx::query(
-            fenced_insert!(self, "INSERT INTO token_families (id, user_id, client_id, client_registration_id, realm_id, current_refresh_hash, scopes, auth_time, acr, amr, audience, resource, authorization_details, sender_constraint, issued_at, refresh_expires_at, session_id, pairwise_subject, revoked, userinfo_verified_claims) SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20", "$4", "$5", "$3", ")"),
-        )
-        .bind(&family.id)
-        .bind(&family.user_id)
-        .bind(&family.client_id)
-        .bind(&family.client_registration_id)
-        .bind(&family.realm_id)
-        .bind(&family.current_refresh_hash)
-        .bind(serde_json::to_string(&family.scopes).unwrap_or_default())
-        .bind(family.auth_time.map(|value| value as i64))
-        .bind(&family.acr)
-        .bind(serde_json::to_string(&family.amr).unwrap_or_default())
-        .bind(serde_json::to_string(&family.audience).unwrap_or_default())
-        .bind(serde_json::to_string(&family.resource).unwrap_or_default())
-        .bind(
-            family
-                .authorization_details
-                .as_ref()
-                .map(|value| value.to_string()),
-        )
-        .bind(family.sender_constraint.as_ref().map(|value| value.to_string()))
-        .bind(family.issued_at as i64)
-        .bind(family.refresh_expires_at as i64)
-        .bind(&family.session_id)
-        .bind(&family.pairwise_subject)
-        .bind(family.revoked as i64)
-        .bind(encode_selector(&family.userinfo_verified_claims)?)
-        .execute(&mut *transaction)
-        .await
-        .map_err(storage_to_qid_error)?;
-        // A duplicate key fails above; zero inserted rows mean the named
-        // registration was already gone.
-        if result.rows_affected() == 0 {
-            transaction.rollback().await.map_err(storage_to_qid_error)?;
-            return Err(crate::ownership::client_registration_conflict(
-                family.client_registration_id.as_deref(),
-                &family.client_id,
-                &family.realm_id,
-            ));
-        }
-        if let Some(token) = initial {
-            self.insert_access_token(&mut *transaction, token).await?;
-        }
+        self.insert_token_family_in_transaction(&mut transaction, family, initial)
+            .await?;
         transaction.commit().await.map_err(storage_to_qid_error)
     }
 
@@ -480,13 +857,42 @@ impl TokenRepository for SqlRepository {
     }
 
     async fn revoke_token_family(&self, id: &str, realm_id: &str) -> QidResult<()> {
-        sqlx::query("UPDATE token_families SET revoked = 1, userinfo_verified_claims = NULL WHERE id = $1 AND realm_id = $2")
+        let mut tx = self.pool.begin().await.map_err(storage_to_qid_error)?;
+        let revoked = match self.database_kind {
+            SqlDatabaseKind::Postgres => {
+                sqlx::query_scalar::<_, String>(
+                    "UPDATE token_families SET revoked = 1, userinfo_verified_claims = NULL
+                 WHERE id = $1 AND realm_id = $2 RETURNING id",
+                )
+                .bind(id)
+                .bind(realm_id)
+                .fetch_optional(&mut *tx)
+                .await
+            }
+            SqlDatabaseKind::Sqlite => {
+                sqlx::query_scalar::<_, String>(
+                    "UPDATE token_families SET revoked = 1, userinfo_verified_claims = NULL
+                 WHERE id = $1 AND realm_id = $2 RETURNING id",
+                )
+                .bind(id)
+                .bind(realm_id)
+                .fetch_optional(&mut *tx)
+                .await
+            }
+        }
+        .map_err(storage_to_qid_error)?
+        .is_some();
+        if revoked {
+            sqlx::query(
+                "UPDATE access_tokens SET revoked = 1 WHERE family_id = $1 AND realm_id = $2",
+            )
             .bind(id)
             .bind(realm_id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(storage_to_qid_error)?;
-        Ok(())
+        }
+        tx.commit().await.map_err(storage_to_qid_error)
     }
 
     async fn list_token_families(
@@ -542,7 +948,44 @@ impl TokenRepository for SqlRepository {
 
     async fn create_access_token(&self, token: &AccessToken) -> QidResult<()> {
         crate::domain::validate_access_token_times(token)?;
-        self.insert_access_token(&self.pool, token).await
+        let Some(family_id) = token.family_id.as_deref() else {
+            return self.insert_access_token(&self.pool, token).await;
+        };
+        let mut tx = self.pool.begin().await.map_err(storage_to_qid_error)?;
+        let family = match self.database_kind {
+            SqlDatabaseKind::Postgres => {
+                sqlx::query_as::<_, (String, i64)>(
+                    "SELECT realm_id, revoked FROM token_families WHERE id = $1 FOR UPDATE",
+                )
+                .bind(family_id)
+                .fetch_optional(&mut *tx)
+                .await
+            }
+            SqlDatabaseKind::Sqlite => {
+                sqlx::query_as::<_, (String, i64)>(
+                    "UPDATE token_families SET revoked = revoked WHERE id = $1
+                 RETURNING realm_id, revoked",
+                )
+                .bind(family_id)
+                .fetch_optional(&mut *tx)
+                .await
+            }
+        }
+        .map_err(storage_to_qid_error)?;
+        let Some((family_realm, revoked)) = family else {
+            tx.rollback().await.map_err(storage_to_qid_error)?;
+            return Err(QidError::Storage {
+                message: "access token family not found".into(),
+            });
+        };
+        if family_realm != token.realm_id || revoked != 0 {
+            tx.rollback().await.map_err(storage_to_qid_error)?;
+            return Err(QidError::Conflict {
+                message: "access token family is not active".into(),
+            });
+        }
+        self.insert_access_token(&mut *tx, token).await?;
+        tx.commit().await.map_err(storage_to_qid_error)
     }
 
     async fn get_access_token(&self, jti: &str) -> QidResult<Option<AccessToken>> {

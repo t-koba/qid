@@ -51,6 +51,7 @@ async fn sql_authentication_ownership_migration_drops_orphans_and_preserves_live
         authorization_details: Some(json!([{"type": "example"}])),
         expires_at: 1000,
         used: true,
+        redemption: None,
         created_at: 100,
         session_id: Some("session".into()),
         dpop_jkt: None,

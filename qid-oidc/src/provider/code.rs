@@ -70,6 +70,7 @@ pub(super) async fn issue_authorization_code<R: Repository>(
         authorization_details: req.authorization_details.clone(),
         expires_at,
         used: false,
+        redemption: None,
         created_at: now,
         session_id: auth_result.session_id.clone(),
         dpop_jkt: req.dpop_jkt.clone(),

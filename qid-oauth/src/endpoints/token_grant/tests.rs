@@ -2,7 +2,10 @@ use std::sync::Arc;
 
 use qid_core::{
     error::{QidError, QidResult},
-    models::{AuthorizationCode, Client, ClientType, ServiceAccount, Session, TokenFamily, User},
+    models::{
+        AuthorizationCode, AuthorizationCodeRedemption, Client, ClientType, ServiceAccount,
+        Session, TokenFamily, User,
+    },
     state::SharedState,
     tenant::{RealmId, TenantId},
     test_helpers, util,

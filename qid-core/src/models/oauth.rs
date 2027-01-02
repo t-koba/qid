@@ -46,6 +46,15 @@ impl std::fmt::Debug for VerifiedClaimsSelector {
     }
 }
 
+/// Persisted tokens that were issued from an authorization code.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AuthorizationCodeRedemption {
+    Pending { replay_seen: bool },
+    TokenFamily { id: String },
+    AccessToken { jti: String },
+}
+
 /// An authorization code.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuthorizationCode {
@@ -79,6 +88,7 @@ pub struct AuthorizationCode {
     pub authorization_details: Option<serde_json::Value>,
     pub expires_at: u64,
     pub used: bool,
+    pub redemption: Option<AuthorizationCodeRedemption>,
     pub created_at: u64,
     /// Originating browser session, when the code was issued to one. Carried
     /// into the refresh family so logout ends its refresh lineage.

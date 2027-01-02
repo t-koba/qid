@@ -170,6 +170,7 @@ pub(in crate::sql) struct AuthCodeRow {
     authorization_details: StoredOptJson,
     expires_at: i64,
     used: i64,
+    redemption: Option<String>,
     created_at: i64,
     session_id: Option<String>,
     dpop_jkt: Option<String>,
@@ -199,6 +200,14 @@ impl TryFrom<AuthCodeRow> for AuthorizationCode {
             authorization_details: row.authorization_details.0,
             expires_at: super::stored_time(row.expires_at)?,
             used: super::stored_flag(row.used)?,
+            redemption: row
+                .redemption
+                .map(|value| {
+                    serde_json::from_str(&value).map_err(|_| QidError::Storage {
+                        message: "invalid stored authorization code redemption state".into(),
+                    })
+                })
+                .transpose()?,
             created_at: super::stored_time(row.created_at)?,
             session_id: row.session_id,
             dpop_jkt: row.dpop_jkt,

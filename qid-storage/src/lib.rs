@@ -43,14 +43,14 @@ pub use traits::*;
 /// Convenience module that re-exports all repository traits.
 pub mod prelude {
     pub use crate::{
-        AdminRepository, AuditRepository, CiamRepository, ClientRepository, CredentialRepository,
-        DeviceRepository, FedCmRepository, FileFlushMode, IgaRepository,
-        OidcContinuationRepository, OidcLogoutDeliveryRecord, OidcLogoutDeliveryRepository,
-        OidcLogoutRevocationResult, PolicyRepository, PushRepository, RealmRepository,
-        RebacRepository, Repository, SaasRepository, SamlRepository, ScimRepository,
-        ServiceAccountRepository, SessionRepository, SiemDeliveryRecord, SiemDeliveryRepository,
-        SiemDeliveryStatus, SsfRepository, TokenRepository, UserRepository, VcRepository,
-        WorkloadRepository,
+        AdminRepository, AuditRepository, AuthorizationCodeClaimResult, CiamRepository,
+        ClientRepository, CredentialRepository, DeviceRepository, FedCmRepository, FileFlushMode,
+        IgaRepository, OidcContinuationRepository, OidcLogoutDeliveryRecord,
+        OidcLogoutDeliveryRepository, OidcLogoutRevocationResult, PolicyRepository, PushRepository,
+        RealmRepository, RebacRepository, Repository, SaasRepository, SamlRepository,
+        ScimRepository, ServiceAccountRepository, SessionRepository, SiemDeliveryRecord,
+        SiemDeliveryRepository, SiemDeliveryStatus, SsfRepository, TokenRepository, UserRepository,
+        VcRepository, WorkloadRepository,
     };
 }
 
@@ -263,6 +263,9 @@ delegate!(TokenRepository {
     create_cimd_authorization_code(&self, code: &qid_core::models::AuthorizationCode) -> QidResult<()>;
     get_authorization_code(&self, code_hash: &str) -> QidResult<Option<qid_core::models::AuthorizationCode>>;
     mark_authorization_code_used(&self, code: &qid_core::models::AuthorizationCode, now: u64) -> QidResult<()>;
+    claim_authorization_code(&self, code: &qid_core::models::AuthorizationCode, now: u64) -> QidResult<AuthorizationCodeClaimResult>;
+    create_token_family_for_authorization_code(&self, code: &qid_core::models::AuthorizationCode, family: &qid_core::models::TokenFamily, initial: &qid_core::models::AccessToken) -> QidResult<()>;
+    create_access_token_for_authorization_code(&self, code: &qid_core::models::AuthorizationCode, token: &qid_core::models::AccessToken) -> QidResult<()>;
     create_token_family(&self, family: &qid_core::models::TokenFamily, initial: Option<&qid_core::models::AccessToken>) -> QidResult<()>;
     get_token_family(&self, id: &str) -> QidResult<Option<qid_core::models::TokenFamily>>;
     rotate_refresh_token(&self, token: &qid_core::models::AccessToken, expected_refresh_hash: &str, refresh_hash: &str) -> QidResult<()>;

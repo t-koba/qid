@@ -122,6 +122,7 @@ async fn revocation_can_revoke_refresh_token_family() {
         authorization_details: None,
         expires_at: util::now_seconds() + 300,
         used: false,
+        redemption: None,
         created_at: util::now_seconds(),
         session_id: None,
         dpop_jkt: None,

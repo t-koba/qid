@@ -70,7 +70,7 @@ async fn current_store_round_trips_as_versioned_document() {
 
     let raw = std::fs::read_to_string(&path).unwrap();
     let document: serde_json::Value = serde_json::from_str(&raw).unwrap();
-    assert_eq!(document["format_version"], 1);
+    assert_eq!(document["format_version"], 2);
     assert_eq!(
         document["store"]["realm_issuers"]["realm"],
         "https://realm.example.com"
@@ -102,6 +102,68 @@ async fn current_store_round_trips_as_versioned_document() {
 }
 
 #[tokio::test]
+async fn writable_open_rewrites_v1_authorization_codes_to_current_format() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.json");
+    let code = qid_core::models::AuthorizationCode {
+        id_token_verified_claims: None,
+        userinfo_verified_claims: None,
+        code_hash: "migration-code".into(),
+        client_id: "migration-client".into(),
+        client_registration_id: None,
+        user_id: "migration-user".into(),
+        realm_id: "migration-realm".into(),
+        redirect_uri: "https://app.example/callback".into(),
+        state: None,
+        nonce: None,
+        auth_time: None,
+        acr: None,
+        amr: Vec::new(),
+        code_challenge: None,
+        code_challenge_method: None,
+        scopes: Vec::new(),
+        resource: Vec::new(),
+        authorization_details: None,
+        expires_at: 100,
+        used: false,
+        redemption: None,
+        created_at: 1,
+        session_id: None,
+        dpop_jkt: None,
+    };
+    let mut store = Store::default();
+    store
+        .authorization_codes
+        .insert(code.code_hash.clone(), code);
+    let mut document = current_store_document(&store);
+    document["format_version"] = serde_json::json!(1);
+    document["store"]["authorization_codes"]["migration-code"]
+        .as_object_mut()
+        .unwrap()
+        .remove("redemption");
+    std::fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+
+    let repo = FileRepository::new(path.to_str().unwrap()).await.unwrap();
+    assert!(
+        repo.get_authorization_code("migration-code")
+            .await
+            .unwrap()
+            .is_some_and(|code| code.redemption.is_none())
+    );
+    drop(repo);
+    let upgraded: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(upgraded["format_version"], 2);
+    assert_eq!(
+        upgraded["store"]["authorization_codes"]["migration-code"]["redemption"],
+        serde_json::Value::Null
+    );
+    FileRepository::open_read_only(path.to_str().unwrap())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn runtime_rejects_unversioned_and_unsupported_documents_without_rewrite() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("store.json");
@@ -119,7 +181,7 @@ async fn runtime_rejects_unversioned_and_unsupported_documents_without_rewrite()
     assert_eq!(std::fs::read(&path).unwrap(), legacy);
 
     let mut document = current_store_document(&Store::default());
-    document["format_version"] = serde_json::json!(2);
+    document["format_version"] = serde_json::json!(3);
     let unsupported = serde_json::to_vec(&document).unwrap();
     std::fs::write(&path, &unsupported).unwrap();
     let error = FileRepository::new(path.to_str().unwrap())
@@ -128,7 +190,7 @@ async fn runtime_rejects_unversioned_and_unsupported_documents_without_rewrite()
     assert!(
         error
             .message()
-            .contains("unsupported file store format_version 2")
+            .contains("unsupported file store format_version 3")
     );
     assert_eq!(std::fs::read(&path).unwrap(), unsupported);
     let error = FileRepository::open_read_only(path.to_str().unwrap())
@@ -137,7 +199,7 @@ async fn runtime_rejects_unversioned_and_unsupported_documents_without_rewrite()
     assert!(
         error
             .message()
-            .contains("unsupported file store format_version 2")
+            .contains("unsupported file store format_version 3")
     );
     assert_eq!(std::fs::read(&path).unwrap(), unsupported);
 }

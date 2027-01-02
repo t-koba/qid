@@ -61,6 +61,7 @@ pub(super) async fn issue_pairwise_userinfo_tokens(
             authorization_details: None,
             expires_at: created_at + 3600,
             used: false,
+            redemption: None,
             created_at,
             session_id: None,
             dpop_jkt: None,

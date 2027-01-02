@@ -600,6 +600,7 @@ pub(crate) async fn device_code_grant<R: Repository>(
         },
         pairwise_subject.as_deref(),
         None,
+        None,
     )
     .await?;
     Ok(TokenResponse::from_pair(

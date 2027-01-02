@@ -15,10 +15,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::{
-    AdminRepository, AuditRepository, CiamRepository, ClientRepository, CredentialRepository,
-    DeviceRepository, FedCmRepository, IgaRepository, OidcLogoutDeliveryRecord,
-    OidcLogoutDeliveryRepository, PolicyRepository, RealmRepository, RebacRepository,
-    SaasRepository, ScimDeviceRecord, ScimEventSubscriptionRecord, ScimRepository,
+    AdminRepository, AuditRepository, AuthorizationCodeClaimResult, CiamRepository,
+    ClientRepository, CredentialRepository, DeviceRepository, FedCmRepository, IgaRepository,
+    OidcLogoutDeliveryRecord, OidcLogoutDeliveryRepository, PolicyRepository, RealmRepository,
+    RebacRepository, SaasRepository, ScimDeviceRecord, ScimEventSubscriptionRecord, ScimRepository,
     ServiceAccountRepository, SessionRepository, SiemDeliveryRecord, SiemDeliveryRepository,
     SiemDeliveryStatus, SsfRepository, SsfStreamRecord, TokenRepository, UserRepository,
     VcRepository, WorkloadRepository,
@@ -496,9 +496,9 @@ impl FileRepository {
         // the exact versioned root owner marker. Never adopt older stages.
         let stage_dir = p.with_added_extension("stage");
         recover_owned_stage(&stage_dir, p.file_name())?;
-        let store: Store = match tokio::fs::read_to_string(&p).await {
-            Ok(content) => parse_current_store(&content)?,
-            Err(e) if e.kind() == ErrorKind::NotFound => Store::default(),
+        let (store, migrated): (Store, bool) = match tokio::fs::read_to_string(&p).await {
+            Ok(content) => parse_store_for_writable_open(&content)?,
+            Err(e) if e.kind() == ErrorKind::NotFound => (Store::default(), false),
             Err(e) => {
                 return Err(QidError::Internal {
                     message: format!("failed to read store file: {e}"),
@@ -516,11 +516,14 @@ impl FileRepository {
             #[cfg(test)]
             admin_elevation_cleanup_visits: Arc::default(),
             _process_lock: Some(Arc::new(process_lock)),
-            dirty: Arc::new(AtomicBool::new(false)),
+            dirty: Arc::new(AtomicBool::new(migrated)),
             flush_mode,
             interval_flush_task: None,
             read_only: false,
         };
+        if migrated {
+            repo.flush().await?;
+        }
         if let FileFlushMode::Interval(interval) = flush_mode {
             let task_repo = repo.clone();
             let (shutdown, mut receiver) = tokio::sync::oneshot::channel();
@@ -789,6 +792,6 @@ mod store_format;
 use index::index_loaded_store;
 use process_lock::{ProcessLock, acquire_process_lock};
 use store_format::encode_store_document;
-use store_format::parse_current_store;
 #[cfg(test)]
 use store_format::{current_store_document, decode_current_store_bytes};
+use store_format::{parse_current_store, parse_store_for_writable_open};

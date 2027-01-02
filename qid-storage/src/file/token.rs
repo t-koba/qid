@@ -3,6 +3,46 @@ use std::collections::BinaryHeap;
 
 use super::*;
 
+enum AuthorizationCodeClaimUndo {
+    Code {
+        hash: String,
+        code: AuthorizationCode,
+    },
+    Family {
+        id: String,
+        family: TokenFamily,
+        access_tokens: Vec<(String, AccessToken)>,
+    },
+    AccessToken {
+        jti: String,
+        token: AccessToken,
+    },
+}
+
+impl AuthorizationCodeClaimUndo {
+    fn restore(self, store: &mut Store) {
+        match self {
+            Self::Code { hash, code } => {
+                store.authorization_codes.insert(hash, code);
+            }
+            Self::Family {
+                id,
+                family,
+                access_tokens,
+            } => {
+                store.selectors.add_family(&family);
+                store.token_families.insert(id, family);
+                for (jti, token) in access_tokens {
+                    store.access_tokens.insert(jti, token);
+                }
+            }
+            Self::AccessToken { jti, token } => {
+                store.access_tokens.insert(jti, token);
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub(super) struct SelectorExpiry {
     families: BTreeSet<(u64, String)>,
@@ -337,6 +377,297 @@ impl TokenRepository for FileRepository {
         .await
     }
 
+    async fn claim_authorization_code(
+        &self,
+        code: &AuthorizationCode,
+        now: u64,
+    ) -> QidResult<AuthorizationCodeClaimResult> {
+        let code = code.clone();
+        self.commit_change(move |store| {
+            let stored = store
+                .authorization_codes
+                .get(&code.code_hash)
+                .filter(|stored| crate::domain::auth_code_owner_matches(stored, &code))
+                .ok_or_else(|| QidError::NotFound {
+                    resource: crate::domain::resource::authorization_code(&code.code_hash),
+                })?;
+            if !stored.is_live_at(now) {
+                return Err(QidError::Unauthorized {
+                    message: "invalid code".into(),
+                });
+            }
+            let (used, redemption, before) =
+                (stored.used, stored.redemption.clone(), stored.clone());
+            let (result, undo) = if !used {
+                let stored = store.authorization_codes.get_mut(&code.code_hash).unwrap();
+                stored.used = true;
+                stored.id_token_verified_claims = None;
+                stored.userinfo_verified_claims = None;
+                stored.redemption = Some(AuthorizationCodeRedemption::Pending {
+                    replay_seen: false,
+                });
+                (
+                    AuthorizationCodeClaimResult::Claimed,
+                    Some(AuthorizationCodeClaimUndo::Code {
+                        hash: code.code_hash.clone(),
+                        code: before,
+                    }),
+                )
+            } else {
+                match redemption {
+                    Some(AuthorizationCodeRedemption::Pending {
+                        replay_seen: false,
+                    }) => {
+                        store.authorization_codes.get_mut(&code.code_hash).unwrap().redemption =
+                            Some(AuthorizationCodeRedemption::Pending { replay_seen: true });
+                        (
+                            AuthorizationCodeClaimResult::Replayed,
+                            Some(AuthorizationCodeClaimUndo::Code {
+                                hash: code.code_hash.clone(),
+                                code: before,
+                            }),
+                        )
+                    }
+                    Some(AuthorizationCodeRedemption::Pending { replay_seen: true }) | None => {
+                        (AuthorizationCodeClaimResult::Replayed, None)
+                    }
+                    Some(AuthorizationCodeRedemption::TokenFamily { id }) => {
+                        let Some(family) = store.token_families.get(&id).cloned() else {
+                            return Ok((AuthorizationCodeClaimResult::Replayed, None));
+                        };
+                        if family.realm_id != code.realm_id
+                            || family.user_id != code.user_id
+                            || family.client_id != code.client_id
+                            || family.client_registration_id != code.client_registration_id
+                        {
+                            return Err(QidError::Storage {
+                                message: "authorization code family target has a different owner".into(),
+                            });
+                        }
+                        let access_before: Vec<_> = store
+                            .access_tokens
+                            .iter()
+                            .filter(|(_, token)| token.family_id.as_deref() == Some(id.as_str()))
+                            .map(|(jti, token)| {
+                                if token.realm_id != code.realm_id
+                                    || token.user_id != code.user_id
+                                    || token.client_id != code.client_id
+                                    || token.client_registration_id != code.client_registration_id
+                                {
+                                    return Err(QidError::Storage {
+                                        message: "authorization code family access token has a different owner".into(),
+                                    });
+                                }
+                                Ok((jti.clone(), token.clone()))
+                            })
+                            .collect::<QidResult<Vec<_>>>()?;
+                        let family_changed = !family.revoked || family.userinfo_verified_claims.is_some();
+                        let access_changed = access_before.iter().any(|(_, token)| !token.revoked);
+                        if !family_changed && !access_changed {
+                            (AuthorizationCodeClaimResult::Replayed, None)
+                        } else {
+                            let family_row = store.token_families.get_mut(&id).unwrap();
+                            family_row.revoked = true;
+                            store.selectors.clear_family(family_row);
+                            let revoked_access: Vec<_> = access_before
+                                .into_iter()
+                                .filter_map(|(jti, token)| {
+                                    if token.revoked {
+                                        None
+                                    } else {
+                                        store.access_tokens.get_mut(&jti).unwrap().revoked = true;
+                                        Some((jti, token))
+                                    }
+                                })
+                                .collect();
+                            (
+                                AuthorizationCodeClaimResult::Replayed,
+                                Some(AuthorizationCodeClaimUndo::Family {
+                                    id,
+                                    family,
+                                    access_tokens: revoked_access,
+                                }),
+                            )
+                        }
+                    }
+                    Some(AuthorizationCodeRedemption::AccessToken { jti }) => {
+                        let Some(token) = store.access_tokens.get(&jti).cloned() else {
+                            return Ok((AuthorizationCodeClaimResult::Replayed, None));
+                        };
+                        if token.realm_id != code.realm_id
+                            || token.user_id != code.user_id
+                            || token.client_id != code.client_id
+                            || token.client_registration_id != code.client_registration_id
+                            || token.family_id.is_some()
+                        {
+                            return Err(QidError::Storage {
+                                message: "authorization code access token target has a different owner".into(),
+                            });
+                        }
+                        if token.revoked {
+                            (AuthorizationCodeClaimResult::Replayed, None)
+                        } else {
+                            store.access_tokens.get_mut(&jti).unwrap().revoked = true;
+                            (
+                                AuthorizationCodeClaimResult::Replayed,
+                                Some(AuthorizationCodeClaimUndo::AccessToken { jti, token }),
+                            )
+                        }
+                    }
+                }
+            };
+            Ok((
+                result,
+                undo.map(|undo| move |store: &mut Store, _| undo.restore(store)),
+            ))
+        })
+        .await
+    }
+
+    async fn create_token_family_for_authorization_code(
+        &self,
+        code: &AuthorizationCode,
+        family: &TokenFamily,
+        initial: &AccessToken,
+    ) -> QidResult<()> {
+        crate::domain::validate_token_family(family)?;
+        crate::domain::validate_family_access(family, initial)?;
+        let code = code.clone();
+        let family = family.clone();
+        let initial = initial.clone();
+        self.commit_change(move |store| {
+            let stored = store
+                .authorization_codes
+                .get(&code.code_hash)
+                .filter(|stored| crate::domain::auth_code_owner_matches(stored, &code))
+                .ok_or_else(|| QidError::NotFound {
+                    resource: crate::domain::resource::authorization_code(&code.code_hash),
+                })?;
+            if !stored.is_live_at(qid_core::util::now_seconds())
+                || !stored.used
+                || stored.redemption
+                    != Some(AuthorizationCodeRedemption::Pending { replay_seen: false })
+            {
+                return Err(QidError::Conflict {
+                    message: "authorization code was replayed while issuing tokens".into(),
+                });
+            }
+            if family.realm_id != code.realm_id
+                || family.user_id != code.user_id
+                || family.client_id != code.client_id
+                || family.client_registration_id != code.client_registration_id
+            {
+                return Err(QidError::Storage {
+                    message: "authorization code family target has a different owner".into(),
+                });
+            }
+            if let Some(session_id) = family.session_id.as_deref()
+                && !store.sessions.get(session_id).is_some_and(|session| {
+                    session.realm_id == family.realm_id
+                        && session.user_id == family.user_id
+                        && !session.revoked
+                })
+            {
+                return Err(QidError::Conflict {
+                    message: crate::domain::conflict::browser_session_not_active(),
+                });
+            }
+            Self::client_registration_live(
+                &store.clients,
+                family.client_registration_id.as_deref(),
+                &family.realm_id,
+                &family.client_id,
+            )?;
+            if store.token_families.contains_key(&family.id) {
+                return Err(QidError::Storage {
+                    message: format!("duplicate family {}", family.id),
+                });
+            }
+            let access_jti =
+                Self::insert_access_token(&store.clients, &mut store.access_tokens, initial)?;
+            let family_id = family.id.clone();
+            let code_hash = code.code_hash.clone();
+            let code_before = stored.clone();
+            store.selectors.add_family(&family);
+            store.token_families.insert(family_id.clone(), family);
+            store
+                .authorization_codes
+                .get_mut(&code_hash)
+                .unwrap()
+                .redemption = Some(AuthorizationCodeRedemption::TokenFamily {
+                id: family_id.clone(),
+            });
+            Ok((
+                (),
+                Some(move |store: &mut Store, ()| {
+                    if let Some(mut removed) = store.token_families.remove(&family_id) {
+                        store.selectors.clear_family(&mut removed);
+                    }
+                    store.access_tokens.remove(&access_jti);
+                    store.authorization_codes.insert(code_hash, code_before);
+                }),
+            ))
+        })
+        .await
+    }
+
+    async fn create_access_token_for_authorization_code(
+        &self,
+        code: &AuthorizationCode,
+        token: &AccessToken,
+    ) -> QidResult<()> {
+        crate::domain::validate_access_token_times(token)?;
+        let code = code.clone();
+        let token = token.clone();
+        self.commit_change(move |store| {
+            let stored = store
+                .authorization_codes
+                .get(&code.code_hash)
+                .filter(|stored| crate::domain::auth_code_owner_matches(stored, &code))
+                .ok_or_else(|| QidError::NotFound {
+                    resource: crate::domain::resource::authorization_code(&code.code_hash),
+                })?;
+            if !stored.is_live_at(qid_core::util::now_seconds())
+                || !stored.used
+                || stored.redemption
+                    != Some(AuthorizationCodeRedemption::Pending { replay_seen: false })
+            {
+                return Err(QidError::Conflict {
+                    message: "authorization code was replayed while issuing tokens".into(),
+                });
+            }
+            if token.family_id.is_some()
+                || token.realm_id != code.realm_id
+                || token.user_id != code.user_id
+                || token.client_id != code.client_id
+                || token.client_registration_id != code.client_registration_id
+            {
+                return Err(QidError::Storage {
+                    message: "authorization code access token target has a different owner".into(),
+                });
+            }
+            let access_jti =
+                Self::insert_access_token(&store.clients, &mut store.access_tokens, token)?;
+            let code_hash = code.code_hash.clone();
+            let code_before = stored.clone();
+            store
+                .authorization_codes
+                .get_mut(&code_hash)
+                .unwrap()
+                .redemption = Some(AuthorizationCodeRedemption::AccessToken {
+                jti: access_jti.clone(),
+            });
+            Ok((
+                (),
+                Some(move |store: &mut Store, ()| {
+                    store.access_tokens.remove(&access_jti);
+                    store.authorization_codes.insert(code_hash, code_before);
+                }),
+            ))
+        })
+        .await
+    }
+
     async fn create_token_family(
         &self,
         family: &TokenFamily,
@@ -443,11 +774,28 @@ impl TokenRepository for FileRepository {
             let before = family.clone();
             family.revoked = true;
             store.selectors.clear_family(family);
+            let revoked_access: Vec<_> = store
+                .access_tokens
+                .iter_mut()
+                .filter(|(_, token)| {
+                    token.family_id.as_deref() == Some(id.as_str())
+                        && token.realm_id == realm_id
+                        && !token.revoked
+                })
+                .map(|(jti, token)| {
+                    let old = token.clone();
+                    token.revoked = true;
+                    (jti.clone(), old)
+                })
+                .collect();
             Ok((
                 (),
                 Some(move |store: &mut Store, ()| {
                     store.selectors.add_family(&before);
                     store.token_families.insert(id, before);
+                    for (jti, token) in revoked_access {
+                        store.access_tokens.insert(jti, token);
+                    }
                 }),
             ))
         })
@@ -497,14 +845,17 @@ impl TokenRepository for FileRepository {
         crate::domain::validate_access_token_times(token)?;
         let token = token.clone();
         self.commit_change(move |store| {
-            if token
-                .family_id
-                .as_ref()
-                .is_some_and(|id| !store.token_families.contains_key(id))
-            {
-                return Err(QidError::Storage {
-                    message: "access token family not found".into(),
-                });
+            if let Some(family_id) = token.family_id.as_deref() {
+                let Some(family) = store.token_families.get(family_id) else {
+                    return Err(QidError::Storage {
+                        message: "access token family not found".into(),
+                    });
+                };
+                if family.realm_id != token.realm_id || family.revoked {
+                    return Err(QidError::Conflict {
+                        message: "access token family is not active".into(),
+                    });
+                }
             }
             let jti = Self::insert_access_token(&store.clients, &mut store.access_tokens, token)?;
             Ok((

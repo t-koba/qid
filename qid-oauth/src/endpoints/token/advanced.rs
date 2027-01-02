@@ -739,6 +739,7 @@ pub(super) async fn issue_advanced_subject_token<R: Repository>(
         claims,
         pairwise_subject,
         Some(&client.id),
+        None,
     )
     .await
 }

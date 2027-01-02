@@ -11,10 +11,10 @@ use sqlx::{
 use std::collections::BTreeMap;
 
 use crate::{
-    AdminRepository, AuditRepository, CiamRepository, ClientRepository, CredentialRepository,
-    DeviceRepository, FedCmRepository, IgaRepository, OidcLogoutDeliveryRecord,
-    OidcLogoutDeliveryRepository, PolicyRepository, RealmRepository, RebacRepository,
-    SaasRepository, ScimDeviceRecord, ScimEventSubscriptionRecord, ScimRepository,
+    AdminRepository, AuditRepository, AuthorizationCodeClaimResult, CiamRepository,
+    ClientRepository, CredentialRepository, DeviceRepository, FedCmRepository, IgaRepository,
+    OidcLogoutDeliveryRecord, OidcLogoutDeliveryRepository, PolicyRepository, RealmRepository,
+    RebacRepository, SaasRepository, ScimDeviceRecord, ScimEventSubscriptionRecord, ScimRepository,
     ServiceAccountRepository, SessionRepository, SiemDeliveryRecord, SiemDeliveryRepository,
     SiemDeliveryStatus, SsfRepository, SsfStreamRecord, TokenRepository, UserRepository,
     VcRepository, WorkloadRepository,

@@ -4,7 +4,9 @@ mod support;
 
 use qid_core::{
     error::QidError,
-    models::{AuthorizationCode, User},
+    models::{
+        AccessToken, AuthorizationCode, AuthorizationCodeRedemption, TokenFamily, TokenFormat, User,
+    },
 };
 use qid_storage::prelude::*;
 
@@ -30,9 +32,66 @@ fn auth_code(hash: &str, realm: &str, client: &str, user: &str, now: u64) -> Aut
         authorization_details: Some(serde_json::json!([{"type": "example"}])),
         expires_at: now + 3600,
         used: false,
+        redemption: None,
         created_at: now,
         session_id: Some("session-b".into()),
         dpop_jkt: None,
+    }
+}
+
+fn family_for_code(code: &AuthorizationCode, id: &str, now: u64) -> TokenFamily {
+    TokenFamily {
+        userinfo_verified_claims: None,
+        id: id.into(),
+        user_id: code.user_id.clone(),
+        client_id: code.client_id.clone(),
+        client_registration_id: code.client_registration_id.clone(),
+        realm_id: code.realm_id.clone(),
+        current_refresh_hash: format!("refresh-{id}"),
+        scopes: code.scopes.clone(),
+        auth_time: code.auth_time,
+        acr: code.acr.clone(),
+        amr: code.amr.clone(),
+        audience: code.resource.clone(),
+        resource: code.resource.clone(),
+        authorization_details: code.authorization_details.clone(),
+        sender_constraint: None,
+        issued_at: now,
+        refresh_expires_at: now + 3600,
+        session_id: None,
+        pairwise_subject: None,
+        revoked: false,
+    }
+}
+
+fn access_for_code(
+    code: &AuthorizationCode,
+    jti: &str,
+    family_id: Option<&str>,
+    now: u64,
+) -> AccessToken {
+    AccessToken {
+        jti: jti.into(),
+        family_id: family_id.map(str::to_owned),
+        user_id: code.user_id.clone(),
+        client_id: code.client_id.clone(),
+        client_registration_id: code.client_registration_id.clone(),
+        realm_id: code.realm_id.clone(),
+        pairwise_subject: None,
+        scopes: code.scopes.clone(),
+        audience: code.resource.clone(),
+        resource: code.resource.clone(),
+        authorization_details: code.authorization_details.clone(),
+        cnf: None,
+        auth_time: code.auth_time,
+        acr: code.acr.clone(),
+        amr: code.amr.clone(),
+        nonce: code.nonce.clone(),
+        sender_constraint: None,
+        token_format: TokenFormat::default(),
+        expires_at: now + 1800,
+        revoked: false,
+        issued_at: now,
     }
 }
 
@@ -216,6 +275,119 @@ async fn assert_scope(repo: &impl Repository) {
             .is_none()
     );
     assert_row(repo, &raced).await;
+
+    // A valid replay revokes the entire refresh family and its access token.
+    let mut replay = auth_code("code-valid-replay", "b", "client-b", "user-b", now);
+    replay.session_id = None;
+    repo.create_authorization_code(&replay).await.unwrap();
+    assert_eq!(
+        repo.claim_authorization_code(&replay, now).await.unwrap(),
+        AuthorizationCodeClaimResult::Claimed
+    );
+    let family = family_for_code(&replay, "family-valid-replay", now);
+    let family_access = access_for_code(&replay, "access-valid-replay", Some(&family.id), now);
+    repo.create_token_family_for_authorization_code(&replay, &family, &family_access)
+        .await
+        .unwrap();
+    let saved = repo
+        .get_authorization_code(&replay.code_hash)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        saved.redemption,
+        Some(AuthorizationCodeRedemption::TokenFamily {
+            id: family.id.clone()
+        })
+    );
+    assert_eq!(
+        repo.claim_authorization_code(&replay, now).await.unwrap(),
+        AuthorizationCodeClaimResult::Replayed
+    );
+    assert!(
+        repo.get_token_family(&family.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .revoked
+    );
+    assert!(
+        repo.get_access_token(&family_access.jti)
+            .await
+            .unwrap()
+            .unwrap()
+            .revoked
+    );
+
+    // CIMD grants do not have a family: the standalone access-token row is the
+    // revocation target recorded with the code.
+    let mut cimd = auth_code(
+        "code-cimd-replay",
+        "b",
+        "https://cimd.example.com/client.json",
+        "user-b",
+        now,
+    );
+    cimd.client_registration_id = None;
+    cimd.session_id = None;
+    repo.create_cimd_authorization_code(&cimd).await.unwrap();
+    assert_eq!(
+        repo.claim_authorization_code(&cimd, now).await.unwrap(),
+        AuthorizationCodeClaimResult::Claimed
+    );
+    let cimd_access = access_for_code(&cimd, "access-cimd-replay", None, now);
+    repo.create_access_token_for_authorization_code(&cimd, &cimd_access)
+        .await
+        .unwrap();
+    assert_eq!(
+        repo.claim_authorization_code(&cimd, now).await.unwrap(),
+        AuthorizationCodeClaimResult::Replayed
+    );
+    assert!(
+        repo.get_access_token(&cimd_access.jti)
+            .await
+            .unwrap()
+            .unwrap()
+            .revoked
+    );
+
+    // A concurrent replay observed during pending issuance prevents the first
+    // claimant from creating a token family.
+    let mut pending = auth_code("code-pending-replay", "b", "client-b", "user-b", now);
+    pending.session_id = None;
+    repo.create_authorization_code(&pending).await.unwrap();
+    let (first, second) = tokio::join!(
+        repo.claim_authorization_code(&pending, now),
+        repo.claim_authorization_code(&pending, now)
+    );
+    assert!(matches!(
+        (first, second),
+        (
+            Ok(AuthorizationCodeClaimResult::Claimed),
+            Ok(AuthorizationCodeClaimResult::Replayed)
+        ) | (
+            Ok(AuthorizationCodeClaimResult::Replayed),
+            Ok(AuthorizationCodeClaimResult::Claimed)
+        )
+    ));
+    let pending_family = family_for_code(&pending, "family-pending-replay", now);
+    let pending_access = access_for_code(
+        &pending,
+        "access-pending-replay",
+        Some(&pending_family.id),
+        now,
+    );
+    assert!(matches!(
+        repo.create_token_family_for_authorization_code(&pending, &pending_family, &pending_access)
+            .await,
+        Err(QidError::Conflict { .. })
+    ));
+    assert!(
+        repo.get_token_family(&pending_family.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]

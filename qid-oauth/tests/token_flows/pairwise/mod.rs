@@ -54,6 +54,7 @@ async fn redeem_pairwise_code(
             authorization_details: None,
             expires_at: util::now_seconds() + 300,
             used: false,
+            redemption: None,
             created_at: util::now_seconds(),
             session_id: None,
             dpop_jkt: None,

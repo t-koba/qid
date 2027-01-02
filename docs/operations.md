@@ -69,9 +69,16 @@ Backend selection:
 - `sqlite:*` or `postgres:*`: SQL backend.
 - Any other path: file-backed JSON backend.
 
-The file store is one versioned JSON document. The daemon opens only the current
-format and refuses unversioned or unsupported documents instead of rewriting
-them. On Unix, store and replacement files are requested with owner-only mode
+The file store is one versioned JSON document. Read-only opens require the
+current format. Writable opens also migrate format version 1 to the current
+version 2: existing authorization codes receive `redemption: null`, and the
+migrated document is flushed before writes proceed. Unversioned and unsupported
+versions are refused. A code already spent in version 1 has no recorded token
+target, so a later replay cannot revoke tokens from that earlier redemption.
+New successful redemptions link their code to the refresh family or standalone
+CIMD access-token record; valid replay revokes those stored records, but cannot
+recall an ID token or a JWT already accepted by an offline validator. On Unix,
+store and replacement files are requested with owner-only mode
 (`0600`); a restrictive umask may narrow it further. Run `qidd` as the dedicated
 service identity that must access the store. Other platforms use the filesystem's
 inherited access controls.

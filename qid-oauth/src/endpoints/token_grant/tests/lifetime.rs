@@ -18,6 +18,7 @@ async fn pair_response_reports_only_remaining_access_lifetime() {
         TokenIssueClaims::default(),
         None,
         None,
+        None,
     )
     .await
     .unwrap();

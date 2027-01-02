@@ -245,6 +245,33 @@ pub(super) fn authzen_request_maps_to_policy_context() {
 }
 
 #[test]
+pub(super) fn authzen_policy_context_rejects_malformed_list_properties() {
+    for (name, value) in [
+        ("groups", serde_json::json!("admin")),
+        ("roles", serde_json::json!(["admin", 7])),
+        ("entitlements", serde_json::json!({"read": true})),
+    ] {
+        let mut request = authzen_request();
+        request
+            .subject
+            .as_mut()
+            .expect("subject")
+            .properties
+            .insert(name.to_string(), value);
+        let error = authzen_policy_context(&request).unwrap_err();
+        assert!(error.message().contains(name), "{error}");
+        assert!(error.message().contains("array of strings"), "{error}");
+    }
+
+    let mut request = authzen_request();
+    request
+        .context
+        .insert("posture".to_string(), serde_json::json!("managed"));
+    let error = authzen_policy_context(&request).unwrap_err();
+    assert!(error.message().contains("posture"), "{error}");
+}
+
+#[test]
 pub(super) fn pep_decision_cache_key_covers_identity_and_decision_inputs() {
     let key = pep_decision_cache_key(&request(), "policy-rev-1").unwrap();
     let rendered = key

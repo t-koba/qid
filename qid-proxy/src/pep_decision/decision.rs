@@ -167,14 +167,14 @@ pub(crate) fn authzen_policy_context(req: &AuthZenEvaluationRequest) -> QidResul
 
     Ok(PolicyContext {
         subject_id,
-        groups: string_array_property(&subject.properties, "groups"),
-        roles: string_array_property(&subject.properties, "roles"),
-        entitlements: string_array_property(&subject.properties, "entitlements"),
+        groups: string_array_property(&subject.properties, "groups")?,
+        roles: string_array_property(&subject.properties, "roles")?,
+        entitlements: string_array_property(&subject.properties, "entitlements")?,
         device_id: string_property(&subject.properties, "device_id")
             .or_else(|| string_property(&req.context, "device_id")),
-        posture: string_array_property(&subject.properties, "posture")
+        posture: string_array_property(&subject.properties, "posture")?
             .into_iter()
-            .chain(string_array_property(&req.context, "posture"))
+            .chain(string_array_property(&req.context, "posture")?)
             .collect(),
         acr: string_property(&subject.properties, "acr")
             .or_else(|| {
@@ -226,18 +226,25 @@ fn string_property(properties: &HashMap<String, serde_json::Value>, name: &str) 
 fn string_array_property(
     properties: &HashMap<String, serde_json::Value>,
     name: &str,
-) -> Vec<String> {
-    properties
-        .get(name)
-        .and_then(serde_json::Value::as_array)
-        .map(|values| {
-            values
-                .iter()
-                .filter_map(serde_json::Value::as_str)
+) -> QidResult<Vec<String>> {
+    let Some(value) = properties.get(name) else {
+        return Ok(Vec::new());
+    };
+    let invalid_property = || QidError::BadRequest {
+        message: format!("AuthZEN {name} property must be an array of strings"),
+    };
+    let Some(values) = value.as_array() else {
+        return Err(invalid_property());
+    };
+    values
+        .iter()
+        .map(|value| {
+            value
+                .as_str()
                 .map(ToString::to_string)
-                .collect()
+                .ok_or_else(&invalid_property)
         })
-        .unwrap_or_default()
+        .collect()
 }
 
 fn append_destination_risk_tags(

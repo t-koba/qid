@@ -155,6 +155,22 @@ pub(super) async fn authzen_boxcar_per_item_errors_keep_siblings_and_return_200(
     let (status, json) = post_authzen_boxcar(boxcar_app(&state), &state, &body).await;
     assert_eq!(status, StatusCode::OK, "{json}");
     assert_error_then_permit(&json, "expected shape");
+
+    // A malformed known policy attribute must not be projected as an empty
+    // list, which could satisfy a negated membership rule.
+    let body = serde_json::json!({
+        "subject": {"type": "user", "id": "alice@example.com"},
+        "action": {"name": "document.read"},
+        "resource": {"type": "document", "id": "doc-1"},
+        "evaluations": [
+            {"subject": {"type": "user", "id": "alice@example.com",
+                          "properties": {"groups": "finance"}}},
+            {}
+        ]
+    });
+    let (status, json) = post_authzen_boxcar(boxcar_app(&state), &state, &body).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_error_then_permit(&json, "groups property must be an array of strings");
 }
 
 #[tokio::test]

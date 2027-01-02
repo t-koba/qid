@@ -95,6 +95,12 @@ pub(super) async fn authzen_evaluation_error_responses() {
             r#"{"subject":{"type":"user","id":"alice@example.com"},"action":{"name":"read"},"resource":{"type":"document","id":"  "}}"#,
             "resource.id",
         ),
+        (
+            "malformed groups property",
+            "application/json",
+            r#"{"subject":{"type":"user","id":"alice@example.com","properties":{"groups":"admin"}},"action":{"name":"read"},"resource":{"type":"document","id":"doc-1"}}"#,
+            "groups property must be an array of strings",
+        ),
     ];
 
     for (case, content_type, body, fragment) in cases {

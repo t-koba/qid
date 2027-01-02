@@ -195,6 +195,36 @@ impl RebacEvaluator for FailingRebacEvaluator {
     }
 }
 
+#[tokio::test]
+async fn test_rebac_forbid_fails_closed_on_evaluator_error() {
+    let mut forbid = make_forbid_rule("rebac-unavailable");
+    forbid.expression = Some(Expression::RebacCheck {
+        namespace: "doc".to_string(),
+        object_id: "doc-1".to_string(),
+        relation: "viewer".to_string(),
+        subject_namespace: "user".to_string(),
+    });
+
+    let evaluator = Arc::new(FailingRebacEvaluator);
+    let mut engine = NativePolicyEngine::new().with_rebac_evaluator(evaluator);
+    engine.load(
+        PolicyBundle {
+            version: "1".to_string(),
+            rules: vec![make_allow_rule("allow-all"), forbid],
+            default_decision: Decision::Allow,
+        },
+        "test".to_string(),
+    );
+
+    let ctx = PolicyContext {
+        subject_id: Some("alice".to_string()),
+        ..test_context()
+    };
+    let details = engine.decide(&ctx).await;
+    assert_eq!(details.decision, Decision::Deny);
+    assert_eq!(details.policy_id, "rebac-unavailable");
+}
+
 fn negated_rebac_allow_rule() -> Rule {
     Rule {
         name: "non-member-access".to_string(),

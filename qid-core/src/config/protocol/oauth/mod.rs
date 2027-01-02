@@ -31,6 +31,8 @@ pub struct OAuthProtocolConfig {
     #[serde(default)]
     pub tokens: TokenTtlConfig,
     #[serde(default)]
+    pub identity_chaining: IdentityChainingConfig,
+    #[serde(default)]
     pub resource_servers: Vec<OAuthResourceServerConfig>,
     /// Declares, per AuthZEN resource type, the resource identifiers belonging
     /// to that type for Authorization API 1.0 §8 resource search.
@@ -69,6 +71,7 @@ impl Default for OAuthProtocolConfig {
             jarm: ProtocolFeatureConfig::default(),
             default_scope: default_oauth_scope(),
             tokens: TokenTtlConfig::default(),
+            identity_chaining: IdentityChainingConfig::default(),
             resource_servers: Vec::new(),
             authzen_resource_types: BTreeMap::new(),
             cimd_clients: Vec::new(),
@@ -82,6 +85,7 @@ impl Default for OAuthProtocolConfig {
 impl OAuthProtocolConfig {
     pub(crate) fn validate(&self, realm_id: &str) -> crate::error::QidResult<()> {
         self.tokens.validate(realm_id)?;
+        self.identity_chaining.validate(realm_id)?;
         const PATH: &str = "protocols.oauth.authzen_resource_types";
         for (resource_type, identifiers) in &self.authzen_resource_types {
             if resource_type.trim().is_empty() {
@@ -130,10 +134,11 @@ impl OAuthProtocolConfig {
 
 mod cimd;
 mod client_registration;
+mod identity_chaining;
 mod resource;
 mod token;
 
-pub use {cimd::*, client_registration::*, resource::*, token::*};
+pub use {cimd::*, client_registration::*, identity_chaining::*, resource::*, token::*};
 
 fn default_oauth_scope() -> String {
     "api".to_string()

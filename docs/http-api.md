@@ -117,12 +117,45 @@ Registration and management request bodies are capped by `server.max_dcr_request
 
 Device authorization, verification, approval and denial responses use `Cache-Control: no-store`. The verification GET also serves HEAD; submitted user-code lookups that exceed the configured per-peer budget receive HTTP 429.
 
-JWT-bearer grants accept an assertion `aud` equal to the realm issuer or token
-endpoint; SAML-bearer grants accept the same values in each
+Ordinary JWT-bearer grants accept an assertion `aud` equal to the realm issuer
+or token endpoint; SAML-bearer grants accept the same values in each
 `AudienceRestriction`, while the SAML bearer `Recipient` must still be the
-token endpoint. Token-exchange JWT and SAML subject/actor tokens remain
+token endpoint. Identity-chaining grants accept exactly one of those same two
+audiences; qid-issued grants use the realm issuer. Token-exchange JWT and SAML subject/actor tokens remain
 token-endpoint-only. This does not change `private_key_jwt` client
 authentication, which requires the realm issuer as its sole audience.
+
+### Cross-domain identity chaining
+
+The optional [RFC 10092](https://www.rfc-editor.org/rfc/rfc10092.html) profile
+issues a short-lived JWT authorization grant only when the source realm's
+`protocols.oauth.identity_chaining` enables the exact destination and requester.
+Use the token-exchange grant with a qid access-token subject,
+`requested_token_type=urn:ietf:params:oauth:token-type:jwt`, one configured
+`audience`, and an explicit scope. The scope must be in both the subject token
+and the destination policy; this profile accepts neither `resource` nor
+`authorization_details`. The response has `issued_token_type` set to the JWT
+Token Type URI and `token_type` set to `N_A`; it is not an access token and has
+no refresh token.
+
+At the destination, present that grant through the JWT-bearer grant. The
+redeemer authenticates independently and must be named in the trusted issuer's
+`requester_client_ids`; the assertion signature must verify against that
+issuer's configured public JWKS, `iss` must match exactly, and `aud` must be
+either the exact destination realm issuer or its token endpoint (never multiple
+audiences). Grants are single-use per issuer `jti`
+and must fit the destination's configured maximum lifetime. The destination
+then applies its ordinary access-token audience and scope policy and issues no
+refresh token for this grant flow.
+
+The profile transcribes only a pairwise pseudonymous subject, a scope ceiling,
+and optional `act` and `cnf`, plus the required `urn:qid:identity-chaining`
+profile marker (`v1`) that distinguishes grants from ordinary access tokens;
+it does not map external subjects to local accounts or pass arbitrary claims. Source and destination trust and key
+configuration are independent and static. The metadata field
+`identity_chaining_requested_token_types_supported` is advertised only when
+at least one source destination is configured. See [configuration](configuration.md#oauth-identity-chaining)
+for the trust fields and default lifetime.
 
 ### Step-up challenge helper
 

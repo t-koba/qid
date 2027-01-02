@@ -19,6 +19,45 @@ async fn discovery_metadata_advertises_refresh_token_expiration_types() {
 }
 
 #[tokio::test]
+async fn discovery_metadata_advertises_identity_chaining_only_when_issuance_is_configured() {
+    let (app, state) = setup().await;
+    let metadata = get_json(
+        app,
+        state.paths.well_known_oauth_authorization_server.clone(),
+        None,
+    )
+    .await;
+    assert!(
+        metadata
+            .get("identity_chaining_requested_token_types_supported")
+            .is_none()
+    );
+
+    let mut config = test_helpers::test_config();
+    config.realms[0].protocols.oauth.identity_chaining.enabled = true;
+    config.realms[0]
+        .protocols
+        .oauth
+        .identity_chaining
+        .destinations = vec![qid_core::config::IdentityChainingDestination {
+        issuer: "https://as.destination.example".to_string(),
+        scopes: vec!["read".to_string()],
+        requester_client_ids: vec!["exchange-client".to_string()],
+    }];
+    let (app, state) = setup_with_config(config).await;
+    let metadata = get_json(
+        app,
+        state.paths.well_known_oauth_authorization_server.clone(),
+        None,
+    )
+    .await;
+    assert_eq!(
+        metadata["identity_chaining_requested_token_types_supported"],
+        serde_json::json!(["urn:ietf:params:oauth:token-type:jwt"])
+    );
+}
+
+#[tokio::test]
 async fn discovery_metadata_advertises_implemented_bearer_grants() {
     let mut config = test_helpers::test_config();
     config.realms[0].protocols.federation.enabled = true;

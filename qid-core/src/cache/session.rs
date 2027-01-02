@@ -14,6 +14,8 @@ pub(super) const NONCE_CACHE_TTL_SECS: u64 = 300;
 pub const ASSERTION_SCOPE_OAUTH_PRIVATE_KEY_JWT: &str = "oauth-private-key-jwt";
 /// Protocol scope for OAuth JWT-bearer / token-exchange assertion replay keys.
 pub const ASSERTION_SCOPE_OAUTH_JWT_BEARER: &str = "oauth-jwt-bearer";
+/// Protocol scope for single-use RFC 10092 JWT authorization grant replay keys.
+pub const ASSERTION_SCOPE_OAUTH_IDENTITY_CHAINING: &str = "oauth-identity-chaining";
 /// Protocol scope for PAR `private_key_jwt` assertion replay keys.
 pub const ASSERTION_SCOPE_PAR_PRIVATE_KEY_JWT: &str = "par-private-key-jwt";
 

@@ -246,6 +246,14 @@ fn oauth_authorization_server_response<R: Repository>(
         json!(format!("{}{}", base, state.paths.jwks)),
     );
     metadata.insert("grant_types_supported".to_string(), json!(grant_types));
+    if oauth.is_some_and(|config| {
+        config.identity_chaining.enabled && !config.identity_chaining.destinations.is_empty()
+    }) {
+        metadata.insert(
+            "identity_chaining_requested_token_types_supported".to_string(),
+            json!(["urn:ietf:params:oauth:token-type:jwt"]),
+        );
+    }
     metadata.insert(
         "token_endpoint_auth_methods_supported".to_string(),
         json!(auth_methods),

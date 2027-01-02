@@ -10,6 +10,8 @@ mod common;
 mod dcr;
 #[path = "token_flows/device/mod.rs"]
 mod device;
+#[path = "token_flows/identity_chaining.rs"]
+mod identity_chaining;
 #[path = "token_flows/introspection_revocation/mod.rs"]
 mod introspection_revocation;
 #[path = "token_flows/jwt_bearer.rs"]

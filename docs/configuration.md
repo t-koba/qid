@@ -781,7 +781,7 @@ Validation rules:
 | Section | Purpose |
 | --- | --- |
 | `oidc` | OIDC enablement, auth code, PKCE, request object policy, discovery, userinfo, logout, session management. |
-| `oauth` | Introspection, revocation, PAR, RAR, DPoP, mTLS, device flow, CIBA, DCR, private_key_jwt, JARM, token TTL, resource servers. |
+| `oauth` | Introspection, revocation, PAR, RAR, DPoP, mTLS, device flow, CIBA, DCR, private_key_jwt, JARM, token TTL, resource servers, and optional identity chaining. |
 | `saml` | SAML IdP routes, metadata signing, assertion signing/encryption, SP registration, clock skew. SP signing certificates accept PEM or bare standard base64 DER; encryption certificates require a compact bare standard base64 DER value. |
 | `scim` | SCIM base path, cursor secret, callback host allowlist, [Bulk limits](#scim-bulk-limits), and optional [custom User schemas](#scim-custom-user-schemas). |
 | `fedcm` | FedCM route surface. The `enabled` switch decides whether a realm serves the FedCM routes and appears in the FedCM discovery documents; it is off unless the configuration sets it. |
@@ -792,6 +792,73 @@ Validation rules:
 | `workload` | SPIFFE, SVID, RATS/EAT, token exchange, CA key reference. |
 | `network_aaa` | RADIUS/TLS/EAP/CAPPORT/CoA/accounting/directory authority. |
 | `aauth` | Opt-in Person Server discovery (`person_server_issuer`) plus the subject secret file (`subject_secret_file`) that enables person-token issuance. Disabled unless set. |
+
+### OAuth identity chaining
+
+`protocols.oauth.identity_chaining` is disabled by default. A source realm lists
+exact destination authorization-server issuers, the allowed scope ceiling, and
+the local clients allowed to request grants:
+
+```yaml
+protocols:
+  oauth:
+    identity_chaining:
+      enabled: true
+      grant_ttl_seconds: 60
+      destinations:
+        - issuer: "https://as-b.example"
+          scopes: [read]
+          requester_client_ids: ["service-a"]
+```
+
+A source realm must also configure `pairwise_subject_secret`; the issued grant
+contains a destination-specific pseudonymous `sub`, never the source user ID,
+and the `urn:qid:identity-chaining` claim set to `v1` so the destination can
+distinguish it from ordinary access tokens. The request must set
+`requested_token_type` to
+`urn:ietf:params:oauth:token-type:jwt`, provide exactly one configured
+`audience`, and explicitly request `scope`. The requested scope must be present
+in both the qid access token and the destination's configured `scopes` list.
+`resource` and `authorization_details` are not accepted by this profile.
+
+The destination realm opts in separately and pins the source issuer's public
+signing keys plus the local redeemers it trusts:
+
+```yaml
+protocols:
+  oauth:
+    identity_chaining:
+      enabled: true
+      grant_ttl_seconds: 60
+      trusted_issuers:
+        - issuer: "https://as-a.example"
+          jwks:
+            keys:
+              - kty: EC
+                crv: P-256
+                kid: "replace-with-source-signing-kid"
+                use: sig
+                alg: ES256
+                x: "replace-with-source-public-x"
+                y: "replace-with-source-public-y"
+          requester_client_ids: ["service-b"]
+```
+
+Replace the JWK placeholders with the source realm's real public signing key;
+private JWK members are rejected, and qid does not fetch trust keys from a URL.
+`grant_ttl_seconds` defaults to 60: the source uses it as its grant lifetime,
+and the destination rejects grants whose `exp - iat` exceeds its configured
+maximum. Keep the two settings compatible. The destination accepts one exact
+`aud` equal to its realm issuer or token endpoint; it does not accept multiple
+audiences. For source-key rotation, deploy the new public JWK to every
+`trusted_issuers[].jwks.keys` set before the source begins signing with it;
+keep the old key until grants signed by it have expired (the configured maximum
+lifetime plus up to 60 seconds for accepted future `iat` skew), then remove it.
+qid does not refresh issuer keys dynamically. The destination client must also
+independently authenticate and allow `urn:ietf:params:oauth:grant-type:jwt-bearer`;
+its requested access-token audience and scopes still pass the destination's
+normal resource-server policy. See [cross-domain identity chaining](http-api.md#cross-domain-identity-chaining)
+and the [RFC 10092 boundary](standards.md#rfc-10092-oauth-identity-and-authorization-chaining-across-domains).
 
 `protocols.aauth` carries `person_server_issuer` and an optional
 `subject_secret_file`. `person_server_issuer` is a dedicated Person Server

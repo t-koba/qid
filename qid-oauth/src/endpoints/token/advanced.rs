@@ -3,6 +3,8 @@
 
 use super::*;
 
+const IDENTITY_CHAINING_PROFILE_CLAIM: &str = "urn:qid:identity-chaining";
+
 /// The client realm with its static OAuth configuration, resolved once for an
 /// advanced grant.
 pub(super) struct AdvancedGrantRealm<'a> {
@@ -22,6 +24,7 @@ pub(super) struct AdvancedSubject {
     inherited_acr: Option<String>,
     inherited_amr: Vec<String>,
     actor_claim: Option<serde_json::Value>,
+    pending_identity_chaining_replay: Option<(String, String, u64)>,
 }
 
 impl AdvancedSubject {
@@ -55,21 +58,31 @@ impl AdvancedSubject {
             inherited_acr: None,
             inherited_amr: Vec::new(),
             actor_claim: None,
+            pending_identity_chaining_replay: None,
         }
     }
 }
 
-pub(super) fn validate_advanced_requested_token_type(req: &TokenRequest) -> QidResult<()> {
-    if req
-        .requested_token_type
-        .as_deref()
-        .is_some_and(|token_type| token_type != "urn:ietf:params:oauth:token-type:access_token")
-    {
-        return Err(QidError::BadRequest {
-            message: "only access_token requested_token_type is supported".to_string(),
-        });
+pub(super) fn validate_advanced_requested_token_type(
+    req: &TokenRequest,
+    grant_name: &str,
+    identity_chaining_available: bool,
+) -> QidResult<()> {
+    let Some(token_type) = req.requested_token_type.as_deref() else {
+        return Ok(());
+    };
+    if token_type == "urn:ietf:params:oauth:token-type:access_token" {
+        return Ok(());
     }
-    Ok(())
+    if grant_name == "token-exchange"
+        && identity_chaining_available
+        && token_type == "urn:ietf:params:oauth:token-type:jwt"
+    {
+        return Ok(());
+    }
+    Err(QidError::BadRequest {
+        message: "requested_token_type is not supported for this grant".to_string(),
+    })
 }
 
 pub(super) fn advanced_subject_material<'a>(
@@ -340,6 +353,7 @@ pub(super) fn resolve_jwt_bearer_subject<R: Repository>(
     client: &Client,
     grant_realm: &AdvancedGrantRealm<'_>,
     subject_material: &str,
+    proof: ExchangeProof<'_>,
     subject: &mut AdvancedSubject,
 ) -> QidResult<()> {
     let realm = grant_realm.realm;
@@ -352,6 +366,39 @@ pub(super) fn resolve_jwt_bearer_subject<R: Repository>(
             message: "only jwt subject_token_type is supported for jwt bearer".to_string(),
         });
     }
+    let (_, unverified_claims) = parse_jwt_unverified(subject_material)?;
+    let unverified_issuer = json_string_claim(&unverified_claims, "iss");
+    if let Some(trusted) = unverified_issuer.as_deref().and_then(|issuer| {
+        grant_realm
+            .config
+            .protocols
+            .oauth
+            .identity_chaining
+            .trusted_issuers
+            .iter()
+            .find(|trusted| trusted.issuer == issuer)
+    }) {
+        if trusted.issuer == client.client_id
+            || !trusted
+                .requester_client_ids
+                .iter()
+                .any(|id| id == &client.client_id)
+        {
+            return Err(QidError::Unauthorized {
+                message: "JWT authorization grant issuer does not authorize this client"
+                    .to_string(),
+            });
+        }
+        return resolve_identity_chaining_grant(
+            state,
+            grant_realm,
+            subject_material,
+            trusted,
+            proof,
+            subject,
+        );
+    }
+
     let token_url = token_endpoint_url_for_realm(state, &realm.id);
     let allowed_audiences = [realm.issuer.as_str(), token_url.as_str()];
     let assertion = validate_jwt_bearer_assertion(
@@ -373,6 +420,158 @@ pub(super) fn resolve_jwt_bearer_subject<R: Repository>(
     };
     subject.inherited_cnf = assertion.cnf;
     Ok(())
+}
+
+fn resolve_identity_chaining_grant<R: Repository>(
+    state: &SharedState<R>,
+    grant_realm: &AdvancedGrantRealm<'_>,
+    grant: &str,
+    trusted: &qid_core::config::TrustedJwtAuthorizationGrantIssuer,
+    proof: ExchangeProof<'_>,
+    subject: &mut AdvancedSubject,
+) -> QidResult<()> {
+    let (header, claims) = parse_jwt_unverified(grant)?;
+    verify_registered_jwk_signature(grant, &header, &trusted.jwks, "identity chaining grant")?;
+    let realm = grant_realm.realm;
+    let issuer = json_string_claim(&claims, "iss").ok_or_else(|| QidError::Unauthorized {
+        message: "identity chaining grant missing iss claim".to_string(),
+    })?;
+    if issuer != trusted.issuer {
+        return Err(QidError::Unauthorized {
+            message: "identity chaining grant issuer mismatch".to_string(),
+        });
+    }
+    if claims
+        .get(IDENTITY_CHAINING_PROFILE_CLAIM)
+        .and_then(serde_json::Value::as_str)
+        != Some("v1")
+    {
+        return Err(QidError::Unauthorized {
+            message: "identity chaining grant profile marker is missing or unsupported".to_string(),
+        });
+    }
+    let token_url = token_endpoint_url_for_realm(state, &realm.id);
+    if !json_audience_is_exact(
+        claims.get("aud"),
+        &[realm.issuer.as_str(), token_url.as_str()],
+    ) {
+        return Err(QidError::Unauthorized {
+            message: "identity chaining grant audience mismatch".to_string(),
+        });
+    }
+    let now = qid_core::util::now_seconds();
+    let expires_at = claims
+        .get("exp")
+        .and_then(serde_json::Value::as_u64)
+        .filter(|expires_at| *expires_at > now)
+        .ok_or_else(|| QidError::Unauthorized {
+            message: "identity chaining grant missing or expired exp claim".to_string(),
+        })?;
+    let issued_at = claims
+        .get("iat")
+        .and_then(serde_json::Value::as_u64)
+        .filter(|issued_at| *issued_at <= now.saturating_add(60) && *issued_at < expires_at)
+        .ok_or_else(|| QidError::Unauthorized {
+            message: "identity chaining grant missing or invalid iat claim".to_string(),
+        })?;
+    if expires_at - issued_at
+        > grant_realm
+            .config
+            .protocols
+            .oauth
+            .identity_chaining
+            .grant_ttl_seconds
+    {
+        return Err(QidError::Unauthorized {
+            message: "identity chaining grant lifetime exceeds configured maximum".to_string(),
+        });
+    }
+    if claims.get("nbf").is_some() {
+        let not_before = claims
+            .get("nbf")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| QidError::Unauthorized {
+                message: "identity chaining grant has invalid nbf claim".to_string(),
+            })?;
+        if not_before > now.saturating_add(60) || not_before >= expires_at {
+            return Err(QidError::Unauthorized {
+                message: "identity chaining grant has an invalid validity window".to_string(),
+            });
+        }
+    }
+    let external_subject = json_string_claim(&claims, "sub")
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| QidError::Unauthorized {
+            message: "identity chaining grant missing sub claim".to_string(),
+        })?;
+    let scopes = parse_identity_chaining_scope(&claims)?;
+    let jti = json_string_claim(&claims, "jti")
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| QidError::Unauthorized {
+            message: "identity chaining grant missing jti claim".to_string(),
+        })?;
+    let cnf = claims.get("cnf").cloned();
+    validate_exchange_sender_constraint(cnf.as_ref(), proof)?;
+    let actor_claim = claims.get("act").cloned();
+    if actor_claim.as_ref().is_some_and(|actor| !actor.is_object()) {
+        return Err(QidError::Unauthorized {
+            message: "identity chaining grant act claim must be a JSON object".to_string(),
+        });
+    }
+    subject.user = User {
+        id: format!(
+            "oauth-identity-chain:v1:{}",
+            qid_core::util::sha256_base64url(format!(
+                "{}\0{}\0{}",
+                realm.id, issuer, external_subject
+            ))
+        ),
+        realm_id: realm.id.clone(),
+        email: None,
+        email_verified: false,
+        display_name: Some(format!("identity chaining subject from {issuer}")),
+        failed_login_attempts: 0,
+        locked_until: None,
+        org: None,
+    };
+    subject.token_scopes = Some(scopes);
+    subject.pending_identity_chaining_replay = Some((issuer, jti, expires_at));
+    subject.inherited_cnf = cnf;
+    subject.actor_claim = actor_claim;
+    Ok(())
+}
+
+fn json_audience_is_exact(aud: Option<&serde_json::Value>, expected: &[&str]) -> bool {
+    match aud {
+        Some(serde_json::Value::String(value)) => expected.contains(&value.as_str()),
+        Some(serde_json::Value::Array(values)) if values.len() == 1 => values[0]
+            .as_str()
+            .is_some_and(|value| expected.contains(&value)),
+        _ => false,
+    }
+}
+
+fn parse_identity_chaining_scope(claims: &serde_json::Value) -> QidResult<Vec<String>> {
+    let scope = json_string_claim(claims, "scope")
+        .filter(|scope| !scope.is_empty())
+        .ok_or_else(|| QidError::Unauthorized {
+            message: "identity chaining grant missing scope claim".to_string(),
+        })?;
+    let scopes = scope.split(' ').map(ToOwned::to_owned).collect::<Vec<_>>();
+    let mut seen = std::collections::HashSet::new();
+    for item in &scopes {
+        if item.is_empty()
+            || !item
+                .bytes()
+                .all(|byte| matches!(byte, 0x21 | 0x23..=0x5b | 0x5d..=0x7e))
+            || !seen.insert(item)
+        {
+            return Err(QidError::Unauthorized {
+                message: "identity chaining grant has invalid scope claim".to_string(),
+            });
+        }
+    }
+    Ok(scopes)
 }
 
 pub(super) fn resolve_saml2_bearer_subject<R: Repository>(
@@ -565,6 +764,174 @@ pub(super) fn advanced_subject_response(
     }
 }
 
+fn identity_chaining_destination<'a>(
+    req: &TokenRequest,
+    client: &Client,
+    grant_realm: &'a AdvancedGrantRealm<'_>,
+    subject: &AdvancedSubject,
+) -> QidResult<(
+    &'a qid_core::config::IdentityChainingDestination,
+    Vec<String>,
+)> {
+    if !grant_realm.config.protocols.oauth.identity_chaining.enabled {
+        return Err(QidError::BadRequest {
+            message: "identity chaining is disabled for the realm".to_string(),
+        });
+    }
+    if subject.audience_ceiling.is_none() {
+        return Err(QidError::BadRequest {
+            message: "identity chaining requires a qid access_token subject".to_string(),
+        });
+    }
+    if req.resource.is_some() || req.authorization_details.is_some() {
+        return Err(QidError::BadRequest {
+            message: "identity chaining supports only an audience and scope request".to_string(),
+        });
+    }
+    let requested_audience = req
+        .audience
+        .as_deref()
+        .ok_or_else(|| QidError::BadRequest {
+            message: "identity chaining requires one destination audience".to_string(),
+        })?;
+    let destination = grant_realm
+        .config
+        .protocols
+        .oauth
+        .identity_chaining
+        .destinations
+        .iter()
+        .find(|destination| destination.issuer == requested_audience)
+        .ok_or_else(|| QidError::Unauthorized {
+            message: "identity chaining destination is not configured".to_string(),
+        })?;
+    if !destination
+        .requester_client_ids
+        .iter()
+        .any(|client_id| client_id == &client.client_id)
+    {
+        return Err(QidError::Unauthorized {
+            message: "client is not authorized for identity chaining destination".to_string(),
+        });
+    }
+    let raw_scope = req
+        .scope
+        .as_deref()
+        .filter(|scope| !scope.is_empty())
+        .ok_or_else(|| QidError::BadRequest {
+            message: "identity chaining requires an explicit scope".to_string(),
+        })?;
+    let requested_scopes = raw_scope
+        .split(' ')
+        .map(ToOwned::to_owned)
+        .collect::<Vec<_>>();
+    let subject_scopes = subject
+        .token_scopes
+        .as_deref()
+        .ok_or_else(|| QidError::BadRequest {
+            message: "identity chaining requires a qid access_token subject".to_string(),
+        })?;
+    let mut seen = std::collections::HashSet::new();
+    for scope in &requested_scopes {
+        if scope.is_empty()
+            || !scope
+                .bytes()
+                .all(|byte| matches!(byte, 0x21 | 0x23..=0x5b | 0x5d..=0x7e))
+            || !seen.insert(scope)
+            || !subject_scopes.contains(scope)
+            || !destination.scopes.contains(scope)
+        {
+            return Err(QidError::BadRequest {
+                message: "identity chaining scope must be unique and within both source and destination policy".to_string(),
+            });
+        }
+    }
+    Ok((destination, requested_scopes))
+}
+
+fn issue_identity_chaining_grant<R: Repository>(
+    state: &SharedState<R>,
+    grant_realm: &AdvancedGrantRealm<'_>,
+    destination: &qid_core::config::IdentityChainingDestination,
+    subject: &AdvancedSubject,
+    scopes: &[String],
+    cnf: Option<&serde_json::Value>,
+) -> QidResult<TokenResponse> {
+    let secret = grant_realm
+        .config
+        .pairwise_subject_secret
+        .as_ref()
+        .ok_or_else(|| QidError::PublicConfig {
+            message: format!(
+                "realm {} pairwise_subject_secret is required for identity chaining",
+                grant_realm.realm.id
+            ),
+        })?;
+    let now = qid_core::util::now_seconds();
+    let expires_at = now
+        .checked_add(
+            grant_realm
+                .config
+                .protocols
+                .oauth
+                .identity_chaining
+                .grant_ttl_seconds,
+        )
+        .filter(|expiry| i64::try_from(*expiry).is_ok())
+        .ok_or_else(|| QidError::Internal {
+            message: "identity chaining grant expiry is out of range".to_string(),
+        })?;
+    let subject_id = qid_core::util::compute_pairwise_identifier(
+        &subject.user.id,
+        &destination.issuer,
+        &grant_realm.realm.issuer,
+        secret.as_bytes(),
+        b"qid-identity-chaining-v1:",
+    );
+    let mut extra = std::collections::HashMap::new();
+    extra.insert(
+        IDENTITY_CHAINING_PROFILE_CLAIM.to_string(),
+        serde_json::Value::String("v1".to_string()),
+    );
+    extra.insert(
+        "scope".to_string(),
+        serde_json::Value::String(scopes.join(" ")),
+    );
+    if let Some(act) = subject.actor_claim.as_ref() {
+        extra.insert("act".to_string(), act.clone());
+    }
+    if let Some(cnf) = cnf {
+        extra.insert("cnf".to_string(), cnf.clone());
+    }
+    let claims = qid_crypto::JwtClaims {
+        iss: Some(grant_realm.realm.issuer.clone()),
+        sub: Some(subject_id),
+        aud: qid_crypto::Audience::from_values(vec![destination.issuer.clone()]),
+        exp: Some(expires_at as usize),
+        nbf: Some(now as usize),
+        iat: Some(now as usize),
+        jti: Some(crate::endpoints::generate_jti()),
+        extra,
+    };
+    let token = state
+        .signer
+        .sign_with_typ(&claims, "JWT")
+        .map_err(|error| QidError::Crypto {
+            message: format!("failed to sign identity chaining grant: {error}"),
+        })?;
+    Ok(TokenResponse {
+        access_token: token,
+        token_type: "N_A".to_string(),
+        expires_in: expires_at.saturating_sub(now),
+        refresh_token: None,
+        refresh_token_timeout: None,
+        authorization_expires_in: None,
+        id_token: None,
+        scope: Some(scopes.join(" ")),
+        issued_token_type: Some("urn:ietf:params:oauth:token-type:jwt".to_string()),
+    })
+}
+
 pub(super) async fn advanced_subject_grant<R: Repository>(
     state: &SharedState<R>,
     req: &TokenRequest,
@@ -573,9 +940,20 @@ pub(super) async fn advanced_subject_grant<R: Repository>(
     cnf: Option<&serde_json::Value>,
     proof: ExchangeProof<'_>,
 ) -> QidResult<TokenResponse> {
-    validate_advanced_requested_token_type(req)?;
-    let subject_material = advanced_subject_material(req, grant_name)?;
     let grant_realm = advanced_grant_realm(state, client)?;
+    validate_advanced_requested_token_type(
+        req,
+        grant_name,
+        grant_realm.config.protocols.oauth.identity_chaining.enabled
+            && !grant_realm
+                .config
+                .protocols
+                .oauth
+                .identity_chaining
+                .destinations
+                .is_empty(),
+    )?;
+    let subject_material = advanced_subject_material(req, grant_name)?;
     let mut subject = AdvancedSubject::new(grant_name, subject_material, client);
     if grant_name == "token-exchange" {
         resolve_token_exchange_subject(
@@ -596,11 +974,25 @@ pub(super) async fn advanced_subject_grant<R: Repository>(
             client,
             &grant_realm,
             subject_material,
+            proof,
             &mut subject,
         )?;
     }
     if grant_name == "saml2-bearer" {
         resolve_saml2_bearer_subject(state, req, &grant_realm, subject_material, &mut subject)?;
+    }
+    if req.requested_token_type.as_deref() == Some("urn:ietf:params:oauth:token-type:jwt") {
+        let (destination, scopes) =
+            identity_chaining_destination(req, client, &grant_realm, &subject)?;
+        let token_cnf = cnf.or(subject.inherited_cnf.as_ref());
+        return issue_identity_chaining_grant(
+            state,
+            &grant_realm,
+            destination,
+            &subject,
+            &scopes,
+            token_cnf,
+        );
     }
     let scopes = advanced_subject_scopes(req, &grant_realm, &subject)?;
     let resources = req.resource.iter().cloned().collect::<Vec<_>>();
@@ -617,6 +1009,16 @@ pub(super) async fn advanced_subject_grant<R: Repository>(
         token_cnf,
     )?;
     validate_subject_audience_ceiling(subject.audience_ceiling.as_deref(), &audiences)?;
+    if let Some((issuer, jti, expires_at)) = subject.pending_identity_chaining_replay.as_ref() {
+        state.assertion_replay_cache.record_assertion_jti(
+            qid_core::cache::ASSERTION_SCOPE_OAUTH_IDENTITY_CHAINING,
+            issuer,
+            jti,
+            *expires_at,
+            qid_core::util::now_seconds(),
+            "identity chaining grant jti already used (replay detected)",
+        )?;
+    }
     let pairwise_subject = advanced_pairwise_subject(&grant_realm, client, &subject)?;
     let claims = advanced_token_claims(req, &subject, &audiences, &resources, token_cnf);
     let (access_token, access_expires_at) = issue_advanced_subject_token(

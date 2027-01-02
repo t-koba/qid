@@ -3,6 +3,22 @@ use super::super::*;
 impl RealmConfig {
     pub(super) fn validate_oauth(&self) -> QidResult<()> {
         self.protocols.oauth.validate(&self.id)?;
+        if self.protocols.oauth.identity_chaining.enabled
+            && !self
+                .protocols
+                .oauth
+                .identity_chaining
+                .destinations
+                .is_empty()
+            && self.pairwise_subject_secret.is_none()
+        {
+            return Err(QidError::Config {
+                message: format!(
+                    "realm {} protocols.oauth.identity_chaining destinations require pairwise_subject_secret",
+                    self.id
+                ),
+            });
+        }
         // Audiences and resource indicators share one identifier space:
         // discovery resolves a bare identifier against both, so an
         // identifier claimed as one server's resource and another's

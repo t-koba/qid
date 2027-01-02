@@ -770,8 +770,9 @@ mod session;
 #[cfg(test)]
 use session::assertion_replay_key;
 pub use session::{
-    ASSERTION_SCOPE_OAUTH_JWT_BEARER, ASSERTION_SCOPE_OAUTH_PRIVATE_KEY_JWT,
-    ASSERTION_SCOPE_PAR_PRIVATE_KEY_JWT, DecisionCacheEntry, DpopState,
+    ASSERTION_SCOPE_OAUTH_IDENTITY_CHAINING, ASSERTION_SCOPE_OAUTH_JWT_BEARER,
+    ASSERTION_SCOPE_OAUTH_PRIVATE_KEY_JWT, ASSERTION_SCOPE_PAR_PRIVATE_KEY_JWT, DecisionCacheEntry,
+    DpopState,
 };
 
 #[cfg(test)]

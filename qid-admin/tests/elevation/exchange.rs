@@ -4,7 +4,7 @@ use super::*;
 async fn exchange_stores_only_server_provenance_and_bounded_assurance() {
     for sqlite in [false, true] {
         let mut config = test_config();
-        config.realms[0].sessions.browser.cookie_name = "admin-browser".into();
+        config.realms[0].sessions.browser.cookie_name = "__Host-admin-browser".into();
         config.admin.security.max_elevation_seconds = 120;
         let f = Fixture::new(sqlite, config, Some("tenant")).await;
         // Default cookie name and elevation headers alone cannot authenticate.

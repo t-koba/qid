@@ -31,11 +31,11 @@ fn browser_session_cookie_settings_accept_defaults_and_valid_tokens() {
         .expect("the default browser cookie settings are valid");
 
     let mut config = minimal_config();
-    config.realms[0].sessions.browser.cookie_name = "qid_session+v1.0~prod".to_string();
+    config.realms[0].sessions.browser.cookie_name = "__Host-qid_session+v1.0~prod".to_string();
     config.realms[0].sessions.browser.same_site = "None".to_string();
     config
         .validate()
-        .expect("a token cookie name and a supported SameSite value are valid");
+        .expect("a host-prefixed token cookie name and a supported SameSite value are valid");
 }
 #[test]
 fn browser_session_same_site_cannot_carry_more_cookie_attributes() {
@@ -50,13 +50,20 @@ fn browser_session_same_site_cannot_carry_more_cookie_attributes() {
     );
 }
 #[test]
-fn browser_session_cookie_name_must_be_a_single_token() {
-    for name in ["qid; Domain=evil.test", "qid=other", "qid with space", ""] {
+fn browser_session_cookie_name_must_be_host_prefixed_and_a_single_token() {
+    for name in [
+        "qid",
+        "__host-qid",
+        "qid; Domain=evil.test",
+        "qid=other",
+        "qid with space",
+        "",
+    ] {
         let mut config = minimal_config();
         config.realms[0].sessions.browser.cookie_name = name.to_string();
         let err = config
             .validate()
-            .expect_err("a non-token cookie name is rejected");
+            .expect_err("an unprefixed or non-token cookie name is rejected");
         assert!(
             err.message().contains("cookie_name") && err.message().contains("corp"),
             "the error names the key and the realm: {err}"

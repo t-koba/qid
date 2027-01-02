@@ -6,7 +6,7 @@ qid is fail-closed by default because it sits on identity, token, policy, and PE
 
 | Boundary | qid requirement |
 | --- | --- |
-| Browser/client to qid | exact issuer, redirect, state/nonce, PKCE, CSRF, secure session cookie, WebAuthn origin/RP ID validation. |
+| Browser/client to qid | exact issuer, redirect, state/nonce, PKCE, CSRF, host-only `__Host-` secure session cookie, WebAuthn origin/RP ID validation. |
 | Service/client to qid | client authentication, audience/resource validation, sender constraint where required, replay protection. |
 | IdP/federation to qid | signature, issuer, audience, destination/recipient, conditions, replay, and metadata trust validation. |
 | PEP to qid | credential-bound registration, audience, replay, capability, schema, and fail-closed validation. |

@@ -16,7 +16,7 @@ const OTHER: &str = "other";
 const AGENT: &str = "aauth:alice@example.com";
 const AGENT_TWO: &str = "aauth:bob@example.com";
 const RESOURCE: &str = "https://api.example.com";
-const COOKIE_NAME: &str = "qid-pt-session";
+const COOKIE_NAME: &str = "__Host-qid-pt-session";
 const OWNER_SESSION: &str = "sid-owner";
 const OTHER_SESSION: &str = "sid-other";
 

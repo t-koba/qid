@@ -153,7 +153,7 @@ pub fn decode_basic_credential_component(component: &str) -> Option<String> {
     decode_form_component(component)
 }
 
-/// Whether a string is an RFC 6265 cookie-name token. Names outside this
+/// Whether a string is an RFC 10025 cookie-name token. Names outside this
 /// alphabet are never issued by qid; accepting them in a Cookie header would
 /// let a non-prefixed name normalize to a protected `__Host-` name.
 pub fn is_cookie_name_token(value: &str) -> bool {

@@ -54,10 +54,12 @@ impl BrowserSessionConfig {
     /// each must be one token: an embedded separator could add cookie
     /// attributes the operator never configured.
     pub(crate) fn validate(&self, realm_id: &str) -> QidResult<()> {
-        if !crate::util::is_cookie_name_token(&self.cookie_name) {
+        if !self.cookie_name.starts_with("__Host-")
+            || !crate::util::is_cookie_name_token(&self.cookie_name)
+        {
             return Err(QidError::Config {
                 message: format!(
-                    "realm {realm_id} sessions.browser.cookie_name must be a nonempty RFC 6265 cookie-name token"
+                    "realm {realm_id} sessions.browser.cookie_name must be an RFC 10025 cookie-name token with the case-sensitive __Host- prefix"
                 ),
             });
         }

@@ -125,9 +125,9 @@ pub async fn password_auth<R: Repository>(
 /// Create a browser session for an authenticated password login and render
 /// the `Set-Cookie` issuance the JSON and form logins share.
 ///
-/// The cookie stays host-only (`__Host-` prefix, no `Domain`, `Secure`,
-/// `HttpOnly`, `Path=/`); both login surfaces call this one function so the
-/// attributes cannot drift.
+/// Configuration requires the `__Host-` prefix, and this function sets the
+/// required host-only attributes (`Secure`, no `Domain`, `Path=/`, `HttpOnly`)
+/// for both login surfaces.
 pub async fn establish_session<R: Repository>(
     state: &Arc<SharedState<R>>,
     realm: &str,

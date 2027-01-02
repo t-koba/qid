@@ -40,6 +40,15 @@ fn decode_signature_only_pins_expiry_and_audience_contract() {
     };
     let expired_token = signer.sign(&expired).expect("signing failed");
     assert!(signer.decode_signature_only(&expired_token).is_err());
+    assert!(
+        signer
+            .decode_signature_allow_expired(&expired_token)
+            .is_ok()
+    );
+    let mut forged = expired_token.clone();
+    let signature_start = forged.rfind('.').unwrap() + 1;
+    forged.replace_range(signature_start.., "AAAA");
+    assert!(signer.decode_signature_allow_expired(&forged).is_err());
 
     let missing_exp = JwtClaims {
         exp: None,
@@ -47,6 +56,11 @@ fn decode_signature_only_pins_expiry_and_audience_contract() {
     };
     let missing_token = signer.sign(&missing_exp).expect("signing failed");
     assert!(signer.decode_signature_only(&missing_token).is_err());
+    assert!(
+        signer
+            .decode_signature_allow_expired(&missing_token)
+            .is_err()
+    );
 
     let future_nbf = JwtClaims {
         exp: Some(2_000_000_000),
@@ -106,6 +120,15 @@ fn remote_decode_signature_only_pins_expiry_and_audience_contract() {
     };
     let expired_token = signer.sign(&expired).expect("signing failed");
     assert!(signer.decode_signature_only(&expired_token).is_err());
+    assert!(
+        signer
+            .decode_signature_allow_expired(&expired_token)
+            .is_ok()
+    );
+    let mut forged = expired_token.clone();
+    let signature_start = forged.rfind('.').unwrap() + 1;
+    forged.replace_range(signature_start.., "AAAA");
+    assert!(signer.decode_signature_allow_expired(&forged).is_err());
 
     let missing_exp = JwtClaims {
         exp: None,
@@ -113,6 +136,11 @@ fn remote_decode_signature_only_pins_expiry_and_audience_contract() {
     };
     let missing_token = signer.sign(&missing_exp).expect("signing failed");
     assert!(signer.decode_signature_only(&missing_token).is_err());
+    assert!(
+        signer
+            .decode_signature_allow_expired(&missing_token)
+            .is_err()
+    );
 
     let future_nbf = JwtClaims {
         exp: Some(2_000_000_000),

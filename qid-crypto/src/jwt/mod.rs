@@ -205,6 +205,18 @@ impl LocalSigner {
     }
 }
 
+fn decode_signed_claims_ignoring_expiration(
+    token: &str,
+    algorithm: Algorithm,
+    decoding_key: &DecodingKey,
+) -> anyhow::Result<TokenData<JwtClaims>> {
+    let mut validation = Validation::new(algorithm);
+    validation.validate_aud = false;
+    validation.validate_exp = false;
+    validation.set_required_spec_claims(&["exp"]);
+    Ok(decode(token, decoding_key, &validation)?)
+}
+
 impl Signer for LocalSigner {
     fn sign(&self, claims: &JwtClaims) -> anyhow::Result<String> {
         self.sign_with_typ(claims, "JWT")
@@ -240,6 +252,10 @@ impl Signer for LocalSigner {
         let mut validation = Validation::new(self.algorithm);
         validation.validate_aud = false;
         Ok(decode(token, &self.decoding_key, &validation)?)
+    }
+
+    fn decode_signature_allow_expired(&self, token: &str) -> anyhow::Result<TokenData<JwtClaims>> {
+        decode_signed_claims_ignoring_expiration(token, self.algorithm, &self.decoding_key)
     }
 
     fn decode_with_aud(
@@ -395,6 +411,10 @@ impl<T: RemoteSignerTransport + Send + Sync> Signer for RemoteJwtSigner<T> {
         let mut validation = Validation::new(self.algorithm);
         validation.validate_aud = false;
         Ok(decode(token, &self.decoding_key, &validation)?)
+    }
+
+    fn decode_signature_allow_expired(&self, token: &str) -> anyhow::Result<TokenData<JwtClaims>> {
+        decode_signed_claims_ignoring_expiration(token, self.algorithm, &self.decoding_key)
     }
 
     fn decode_with_aud(

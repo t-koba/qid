@@ -73,27 +73,146 @@ async fn logout_get_redirects_with_hint_audience_and_encoded_state() {
     let (app, state) = setup().await;
     let sid = "logout-get";
     create_browser_session(&state, sid).await;
-    let realm = state.realm("test").unwrap();
-    let cookie = format!("{}={sid}", realm.browser_session.cookie_name);
-    let now = util::now_seconds() as usize;
-    let hint = state
-        .signer
-        .sign(&JwtClaims {
-            iss: Some(realm.issuer.clone()),
-            sub: Some("par-user".into()),
-            aud: Some(Audience::single("par-client")),
-            exp: Some(now + 300),
-            iat: Some(now),
-            nbf: None,
-            jti: None,
-            extra: HashMap::from([("sid".into(), serde_json::json!(sid))]),
-        })
-        .unwrap();
+    let cookie = session_cookie(&state, "test", sid);
+    let hint = signed_logout_hint(
+        &state,
+        Audience::single("par-client"),
+        util::now_seconds() as usize + 300,
+        Some(sid),
+    );
     let response = get_uri(app, format!("{}?id_token_hint={hint}&post_logout_redirect_uri=https%3A%2F%2Fapp.example.com%2Fcallback&state=a%26b%2Bc", state.paths.logout), Some(&cookie)).await;
     assert_eq!(response.status(), StatusCode::FOUND);
     assert_eq!(
         redirect_location(&response),
         "https://app.example.com/callback?state=a%26b%2Bc"
+    );
+    assert!(state.repo.get_session(sid).await.unwrap().unwrap().revoked);
+}
+
+#[tokio::test]
+async fn logout_post_hint_without_sid_requires_signed_confirmation() {
+    let (app, state) = setup().await;
+    let sid = "logout-hint-no-sid";
+    create_browser_session(&state, sid).await;
+    let cookie = session_cookie(&state, "test", sid);
+    let ambiguous_hint = signed_logout_hint(
+        &state,
+        Audience::Multiple(vec!["par-client".into(), "other-client".into()]),
+        util::now_seconds() as usize + 300,
+        None,
+    );
+    let response = post_logout(
+        app.clone(),
+        state.paths.logout.clone(),
+        &cookie,
+        &format!("id_token_hint={ambiguous_hint}"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(!state.repo.get_session(sid).await.unwrap().unwrap().revoked);
+
+    let hint = signed_logout_hint(
+        &state,
+        Audience::single("par-client"),
+        util::now_seconds() as usize + 300,
+        None,
+    );
+
+    let response = post_logout(
+        app.clone(),
+        state.paths.logout.clone(),
+        &cookie,
+        &format!(
+            "id_token_hint={hint}&post_logout_redirect_uri=https%3A%2F%2Fapp.example.com%2Fcallback"
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let token = confirmation_token(&response_html(response).await);
+    assert!(!state.repo.get_session(sid).await.unwrap().unwrap().revoked);
+
+    let response = post_logout(
+        app,
+        state.paths.logout.clone(),
+        &cookie,
+        &format!("confirm_token={token}"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(
+        redirect_location(&response),
+        "https://app.example.com/callback"
+    );
+    assert!(state.repo.get_session(sid).await.unwrap().unwrap().revoked);
+}
+
+#[tokio::test]
+async fn logout_get_rejects_hint_for_another_session() {
+    let (app, state) = setup().await;
+    let sid = "logout-hint-current";
+    create_browser_session(&state, sid).await;
+    let cookie = session_cookie(&state, "test", sid);
+    let hint = signed_logout_hint(
+        &state,
+        Audience::single("par-client"),
+        util::now_seconds() as usize + 300,
+        Some("logout-hint-other"),
+    );
+
+    let response = get_uri(
+        app,
+        format!("{}?id_token_hint={hint}", state.paths.logout),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(!state.repo.get_session(sid).await.unwrap().unwrap().revoked);
+}
+
+#[tokio::test]
+async fn logout_accepts_expired_hint_only_for_the_current_session() {
+    let (app, state) = setup().await;
+    let sid = "logout-hint-expired";
+    create_browser_session(&state, sid).await;
+    let cookie = session_cookie(&state, "test", sid);
+    let expired_at = util::now_seconds() as usize - 120;
+    let unbound = signed_logout_hint(&state, Audience::single("par-client"), expired_at, None);
+    let response = get_uri(
+        app.clone(),
+        format!("{}?id_token_hint={unbound}", state.paths.logout),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    let response = get_uri(
+        app.clone(),
+        format!("{}?id_token_hint={unbound}", state.paths.logout),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(!state.repo.get_session(sid).await.unwrap().unwrap().revoked);
+
+    let matching = signed_logout_hint(
+        &state,
+        Audience::single("par-client"),
+        expired_at,
+        Some(sid),
+    );
+    let response = get_uri(
+        app,
+        format!(
+            "{}?id_token_hint={matching}&post_logout_redirect_uri=https%3A%2F%2Fapp.example.com%2Fcallback",
+            state.paths.logout
+        ),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(
+        redirect_location(&response),
+        "https://app.example.com/callback"
     );
     assert!(state.repo.get_session(sid).await.unwrap().unwrap().revoked);
 }

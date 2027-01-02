@@ -451,9 +451,14 @@ update. It never changes the absolute deadline.
 RP-Initiated Logout accepts `GET` and `POST` and selects its realm from the
 validated hint/client, not from the cookie. Without `id_token_hint`, a
 resolvable `client_id` is required and both methods show the signed confirmation
-page; the confirmed request is bound to the same live realm session (or to no
-session on both requests), and uses only its signed parameters. A foreign
-session supplies neither user identity nor `sid` for notifications, is not
+page; an unbound hint also requires confirmation or fails closed when no
+client can be resolved; only a hint whose `sid` matches the active browser
+session bypasses confirmation, and an expired hint is accepted only when its
+`sid` matches the current browser cookie (an inactive session still needs
+confirmation). The confirmed request
+is bound to the same live realm session (or to no session on both requests), and
+uses only its signed parameters. A foreign session supplies neither user
+identity nor `sid` for notifications, is not
 revoked, is not used as a notification recipient, and its shared cookie is
 preserved. Same-realm logout revokes the session and clears the cookie.
 Front-channel iframe notifications are emitted only when

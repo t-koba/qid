@@ -59,7 +59,7 @@ pub(super) async fn logout<R: Repository>(
     } else {
         let mut form = post.request;
         form.id_token_hint = form.id_token_hint.filter(|hint| !hint.is_empty());
-        let round_trip = form.id_token_hint.is_none().then_some(LogoutState {
+        let round_trip = Some(LogoutState {
             state: None,
             confirmation: None,
         });
@@ -80,7 +80,7 @@ pub(super) async fn logout_with_sessions<
 ) -> Response {
     let cookie_header = qid_http::combined_cookie_header(&headers);
 
-    let (logout_realm_id, logout_issuer) = match validate_logout_hint(
+    let hint = match validate_logout_hint(
         state,
         &mut form,
         round_trip.as_ref(),
@@ -91,8 +91,8 @@ pub(super) async fn logout_with_sessions<
     };
     let (logout_realm_id, logout_issuer) = match logout_realm_from_client(
         state,
-        logout_realm_id,
-        logout_issuer,
+        hint.realm_id,
+        hint.issuer,
         form.client_id.as_deref(),
     )
     .await
@@ -125,6 +125,7 @@ pub(super) async fn logout_with_sessions<
         &form,
         round_trip.as_ref(),
         logout_issuer.as_deref(),
+        hint.session_id.as_deref(),
         &mut session,
     ) {
         return response;

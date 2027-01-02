@@ -18,6 +18,13 @@ pub(super) struct LogoutBinding {
     pub(super) session_id_hash: Option<String>,
 }
 
+#[derive(Default)]
+pub(super) struct ValidatedLogoutHint {
+    pub(super) realm_id: Option<String>,
+    pub(super) issuer: Option<String>,
+    pub(super) session_id: Option<String>,
+}
+
 /// SHA-256 of the session id, base64url-encoded without padding.
 ///
 /// The confirmation token binds to this hash so it never carries the raw
@@ -110,23 +117,29 @@ pub(super) fn confirmed_logout<R: Repository>(
 }
 
 /// Binds the logout prompt and its answer to the same live session, not a stale
-/// cookie. Renders the confirmation page when no answer is bound yet.
+/// cookie. Only a hint with the active session's `sid` bypasses the prompt.
 pub(super) fn bind_logout_confirmation<R: Repository>(
     state: &SharedState<R>,
     form: &LogoutRequest,
     round_trip: Option<&LogoutState>,
     logout_issuer: Option<&str>,
+    hint_session_id: Option<&str>,
     session: &mut Option<Session>,
 ) -> Option<Response> {
-    if form.id_token_hint.is_some() {
+    *session = session.take().filter(|s| s.is_active(util::now_seconds()));
+    if hint_session_id.is_some_and(|sid| session.as_ref().is_some_and(|s| s.id == sid)) {
         return None;
     }
-    let (Some(query), Some(client_id), Some(issuer)) =
-        (round_trip, form.client_id.as_deref(), logout_issuer)
-    else {
+    let (Some(query), Some(issuer)) = (round_trip, logout_issuer) else {
         return None;
     };
-    *session = session.take().filter(|s| s.is_active(util::now_seconds()));
+    let Some(client_id) = form.client_id.as_deref() else {
+        return form.id_token_hint.as_ref().map(|_| {
+            qid_http::error_response(bad_request(
+                "client_id is required to confirm an unbound logout hint",
+            ))
+        });
+    };
     let current_hash = session.as_ref().map(|s| session_id_hash(&s.id));
     let Some(bound) = query.confirmation.as_ref() else {
         return Some(logout_confirmation(
@@ -146,74 +159,84 @@ pub(super) fn bind_logout_confirmation<R: Repository>(
     None
 }
 
-/// RP-Initiated Logout 1.0 §2.4: validates `id_token_hint` when present and
-/// resolves the realm and issuer it names. An unambiguous audience becomes the
-/// `client_id` when the confirmation round trip needs one.
+/// RP-Initiated Logout 1.0 §2.4: validates `id_token_hint` and resolves its
+/// realm. An expired hint is accepted only when its `sid` matches the browser
+/// session; only an unambiguous audience can supply a missing `client_id`.
 pub(super) fn validate_logout_hint<R: Repository>(
     state: &SharedState<R>,
     form: &mut LogoutRequest,
     round_trip: Option<&LogoutState>,
     cookie_header: Option<&str>,
-) -> Result<(Option<String>, Option<String>), qid_core::error::QidError> {
-    let mut logout_realm_id = None;
-    let mut logout_issuer = None;
+) -> Result<ValidatedLogoutHint, qid_core::error::QidError> {
     let Some(hint) = form.id_token_hint.as_deref() else {
-        return Ok((logout_realm_id, logout_issuer));
+        return Ok(ValidatedLogoutHint::default());
     };
-    match state.signer.decode_signature_only(hint) {
-        Ok(data) => {
-            let claims = &data.claims;
-            let Some(realm) = claims
-                .iss
-                .as_deref()
-                .and_then(|iss| realm_by_issuer(state, iss))
-            else {
-                return Err(bad_request(
-                    "id_token_hint iss does not match a configured realm issuer",
-                ));
-            };
-            logout_realm_id = Some(realm.id.clone());
-            logout_issuer = Some(realm.issuer.clone());
-            // Validate sub is present
-            if claims.sub.is_none() {
-                return Err(bad_request("id_token_hint missing sub"));
+    let (data, expired) = match state.signer.decode_signature_only(hint) {
+        Ok(data) => (data, false),
+        Err(error) => match state.signer.decode_signature_allow_expired(hint) {
+            Ok(data) => (data, true),
+            Err(_) => {
+                return Err(bad_request(format!(
+                    "id_token_hint signature validation failed: {error}"
+                )));
             }
-            // Validate aud if client_id is provided
-            if let Some(ref client_id) = form.client_id
-                && !claims.aud_contains(client_id)
-            {
-                return Err(bad_request("id_token_hint aud does not match client_id"));
-            }
-            // Only an unambiguous audience identifies the redirect client.
-            if round_trip.is_some() && form.client_id.is_none() {
-                form.client_id = match claims.aud.as_ref() {
-                    Some(Audience::Single(id)) => Some(id.clone()),
-                    Some(Audience::Multiple(ids)) if ids.len() == 1 => ids.first().cloned(),
-                    _ => None,
-                };
-            }
-            // RP-Initiated Logout 1.0 §2.5: if id_token_hint contains a sid claim,
-            // validate it matches the current browser session.
-            if let Some(claims_sid) = claims.extra.get("sid").and_then(|v| v.as_str()) {
-                let current_sid = state.realm(&realm.id).and_then(|runtime_realm| {
-                    cookie_header.and_then(|cookie| {
-                        qid_http::parse_cookie(cookie, &runtime_realm.browser_session.cookie_name)
-                    })
-                });
-                if let Some(current_sid) = current_sid
-                    && claims_sid != current_sid.as_str()
-                {
-                    return Err(bad_request(
-                        "id_token_hint sid does not match current session",
-                    ));
-                }
-            }
-        }
-        Err(e) => {
-            return Err(bad_request(format!(
-                "id_token_hint signature validation failed: {e}"
-            )));
-        }
+        },
+    };
+    let claims = &data.claims;
+    let Some(realm) = claims
+        .iss
+        .as_deref()
+        .and_then(|iss| realm_by_issuer(state, iss))
+    else {
+        return Err(bad_request(
+            "id_token_hint iss does not match a configured realm issuer",
+        ));
+    };
+    if claims.sub.is_none() {
+        return Err(bad_request("id_token_hint missing sub"));
     }
-    Ok((logout_realm_id, logout_issuer))
+    if let Some(ref client_id) = form.client_id
+        && !claims.aud_contains(client_id)
+    {
+        return Err(bad_request("id_token_hint aud does not match client_id"));
+    }
+    if round_trip.is_some() && form.client_id.is_none() {
+        form.client_id = match claims.aud.as_ref() {
+            Some(Audience::Single(id)) => Some(id.clone()),
+            Some(Audience::Multiple(ids)) if ids.len() == 1 => ids.first().cloned(),
+            _ => None,
+        };
+    }
+    let hint_session_id = match claims.extra.get("sid") {
+        Some(serde_json::Value::String(sid)) => Some(sid.clone()),
+        Some(_) => return Err(bad_request("id_token_hint sid must be a string")),
+        None => None,
+    };
+    let current_sid = state.realm(&realm.id).and_then(|runtime_realm| {
+        cookie_header.and_then(|cookie| {
+            qid_http::parse_cookie(cookie, &runtime_realm.browser_session.cookie_name)
+        })
+    });
+    if let (Some(hint_sid), Some(current_sid)) =
+        (hint_session_id.as_deref(), current_sid.as_deref())
+        && hint_sid != current_sid
+    {
+        return Err(bad_request(
+            "id_token_hint sid does not match current session",
+        ));
+    }
+    let matching_session = matches!(
+        (hint_session_id.as_deref(), current_sid.as_deref()),
+        (Some(hint_sid), Some(current_sid)) if hint_sid == current_sid
+    );
+    if expired && !matching_session {
+        return Err(bad_request(
+            "expired id_token_hint must match the current session",
+        ));
+    }
+    Ok(ValidatedLogoutHint {
+        realm_id: Some(realm.id.clone()),
+        issuer: Some(realm.issuer.clone()),
+        session_id: hint_session_id,
+    })
 }

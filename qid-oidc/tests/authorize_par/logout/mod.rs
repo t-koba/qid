@@ -97,6 +97,32 @@ fn logout_body(client_id: &str) -> String {
     )
 }
 
+fn signed_logout_hint(
+    state: &Arc<SharedState<SqlRepository>>,
+    audience: Audience,
+    expires_at: usize,
+    session_id: Option<&str>,
+) -> String {
+    let realm = state.realm("test").unwrap();
+    let mut extra = HashMap::new();
+    if let Some(session_id) = session_id {
+        extra.insert("sid".into(), serde_json::json!(session_id));
+    }
+    state
+        .signer
+        .sign(&JwtClaims {
+            iss: Some(realm.issuer.clone()),
+            sub: Some("par-user".into()),
+            aud: Some(audience),
+            exp: Some(expires_at),
+            iat: Some(util::now_seconds() as usize - 300),
+            nbf: None,
+            jti: None,
+            extra,
+        })
+        .unwrap()
+}
+
 async fn response_html(response: axum::response::Response) -> String {
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     String::from_utf8(bytes.to_vec()).unwrap()

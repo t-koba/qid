@@ -298,6 +298,14 @@ pub trait Signer: Send + Sync {
     /// enforced by default.
     fn decode_signature_only(&self, token: &str) -> anyhow::Result<TokenData<JwtClaims>>;
 
+    /// Verify the signature and algorithm and require `exp`, without applying
+    /// expiry validation. Callers must independently bind an expired token to
+    /// the protocol state that makes it acceptable; production token validation
+    /// must continue to use an expiry-enforcing method.
+    fn decode_signature_allow_expired(&self, _token: &str) -> anyhow::Result<TokenData<JwtClaims>> {
+        anyhow::bail!("this signer does not support expiry-independent verification")
+    }
+
     /// Verify the signature and enforce audience binding. The token's `aud` claim
     /// (string or array form) must be present and contain `expected_audience`.
     /// This is the preferred entry point for production token validation.

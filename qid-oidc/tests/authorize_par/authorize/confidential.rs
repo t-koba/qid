@@ -131,11 +131,6 @@ async fn bff_server_side_contracts_for_confidential_code_flow() {
     }
     let first_refresh = tokens["refresh_token"].as_str().unwrap().to_string();
 
-    // Single consumption: the code cannot be redeemed twice.
-    let replay = exchange(Some(CLIENT_SECRET), &code).await;
-    assert_eq!(replay.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(json_body(replay).await["error"], "invalid_grant");
-
     // Server-side refresh rotates; replaying the spent token then fails and
     // revokes the family, so the rotated token fails too.
     let refresh = |refresh_token: &str| {
@@ -183,4 +178,10 @@ async fn bff_server_side_contracts_for_confidential_code_flow() {
     let after_revocation = refresh(&second_refresh).await;
     assert_eq!(after_revocation.status(), StatusCode::BAD_REQUEST);
     assert_eq!(json_body(after_revocation).await["error"], "invalid_grant");
+
+    // The code remains single-use after the refresh-family contract checks.
+    // Replaying it here cannot invalidate a family before refresh rotation.
+    let replay = exchange(Some(CLIENT_SECRET), &code).await;
+    assert_eq!(replay.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(json_body(replay).await["error"], "invalid_grant");
 }

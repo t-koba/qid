@@ -26,8 +26,8 @@ pub(super) struct BackchannelLogoutRequest {
 // Only authoritative local termination is fallible here. RP notifications remain
 // a separate, best-effort phase after these operations succeed.
 
-// Direct POST retains its original form and redirect semantics. Confirmation
-// resumes the GET flow, using only the signed round-trip parameters.
+// Direct POST requests that need confirmation resume through signed
+// round-trip parameters, so the browser cannot change the client or redirect.
 #[derive(Deserialize)]
 pub(super) struct LogoutPost {
     confirm_token: Option<String>,
@@ -57,7 +57,13 @@ pub(super) async fn logout<R: Repository>(
         };
         (form, Some(bound))
     } else {
-        (post.request, None)
+        let mut form = post.request;
+        form.id_token_hint = form.id_token_hint.filter(|hint| !hint.is_empty());
+        let round_trip = form.id_token_hint.is_none().then_some(LogoutState {
+            state: None,
+            confirmation: None,
+        });
+        (form, round_trip)
     };
     logout_with_sessions(&state, state.repo.as_ref(), headers, form, round_trip).await
 }

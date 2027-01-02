@@ -11,7 +11,7 @@ async fn logout_redirect_with_frontchannel_renders_completion_page() {
     state.repo.create_client(&client).await.unwrap();
     create_participating_session(&state, "sid-logout-front", "notify-front").await;
 
-    let response = post_logout(
+    let response = post_logout_confirmed(
         app,
         state.paths.logout.clone(),
         &session_cookie(&state, "test", "sid-logout-front"),
@@ -54,14 +54,14 @@ async fn disabled_frontchannel_suppresses_iframes_but_keeps_backchannel_delivery
     state.repo.create_client(&client).await.unwrap();
     create_participating_session(&state, "sid-channel-policy", "notify-channel-policy").await;
 
-    let response = post_logout(
+    let response = post_logout_confirmed(
         app,
         state.paths.logout.clone(),
         &session_cookie(&state, "test", "sid-channel-policy"),
         &logout_body("notify-channel-policy"),
     )
     .await;
-    assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(response.status(), StatusCode::FOUND);
     assert_eq!(response.headers()["location"], redirect);
     assert!(response.headers().contains_key("set-cookie"));
     assert!(
@@ -98,7 +98,7 @@ async fn logout_does_not_reflect_unvalidated_cookie_in_frontchannel() {
     client.frontchannel_logout_uri = Some("https://rp.example.com/frontchannel".to_string());
     state.repo.create_client(&client).await.unwrap();
     // No active session means the untrusted cookie is not an RP recipient.
-    let response = post_logout(
+    let response = post_logout_confirmed(
         app,
         state.paths.logout.clone(),
         r#"__Host-qid="></script><script>alert(1)</script>"#,
@@ -183,7 +183,7 @@ async fn rp_logout_ignores_foreign_session_identity_sid_and_shared_cookie() {
     );
 
     // A foreign shared cookie is neither revoked nor notified.
-    let response = post_logout(
+    let response = post_logout_confirmed(
         app.clone(),
         state.paths.logout.clone(),
         &session_cookie(&state, "test", &foreign.id),
@@ -218,7 +218,7 @@ async fn rp_logout_ignores_foreign_session_identity_sid_and_shared_cookie() {
 
     // The same route still revokes and notifies for its own realm's session.
     let worker = qid_oidc::start_logout_delivery_worker(state.clone()).unwrap();
-    let response = post_logout(
+    let response = post_logout_confirmed(
         app.clone(),
         state.paths.logout.clone(),
         &session_cookie(&state, "test", &same.id),
@@ -349,7 +349,7 @@ async fn logout_denies_destination_without_breaking_completion() {
         .unwrap();
     let response = tokio::time::timeout(
         Duration::from_secs(2),
-        post_logout(
+        post_logout_confirmed(
             app,
             state.paths.logout.clone(),
             &session_cookie(&state, "test", "sid-denied-callback"),
@@ -358,7 +358,7 @@ async fn logout_denies_destination_without_breaking_completion() {
     )
     .await
     .expect("denied destinations must not wait for callback admission");
-    assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(response.status(), StatusCode::FOUND);
     assert_eq!(
         response.headers().get("location").unwrap(),
         "https://app.example.com/callback"
@@ -403,7 +403,7 @@ async fn logout_capacity_overflow_revokes_locally_and_warns_without_queuing_call
 
     // Fill the single pending-delivery slot with a real logout.
     create_participating_session(&state, "sid-logout-filler", "notify-capacity").await;
-    let filler = post_logout(
+    let filler = post_logout_confirmed(
         app.clone(),
         state.paths.logout.clone(),
         &session_cookie(&state, "test", "sid-logout-filler"),
@@ -416,7 +416,7 @@ async fn logout_capacity_overflow_revokes_locally_and_warns_without_queuing_call
     assert_eq!(filler.status(), StatusCode::OK);
 
     create_participating_session(&state, "sid-logout-capacity", "notify-capacity").await;
-    let response = post_logout(
+    let response = post_logout_confirmed(
         app.clone(),
         state.paths.logout.clone(),
         &session_cookie(&state, "test", "sid-logout-capacity"),
@@ -463,7 +463,7 @@ async fn logout_capacity_overflow_revokes_locally_and_warns_without_queuing_call
 
     // Without a redirect URI the warning page offers no Continue link.
     create_participating_session(&state, "sid-logout-capacity-noredirect", "notify-capacity").await;
-    let response = post_logout(
+    let response = post_logout_confirmed(
         app,
         state.paths.logout.clone(),
         &session_cookie(&state, "test", "sid-logout-capacity-noredirect"),

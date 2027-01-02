@@ -142,7 +142,7 @@ async fn logout_sends_caep_only_to_active_session_revoked_streams() {
         }
     });
     let publisher = qid_oidc::shared_signals::install_caep_session_revoked_publisher(state.clone());
-    let response = post_logout(
+    let response = post_logout_confirmed(
         app,
         state.paths.logout.clone(),
         "__Host-qid=caep-session",

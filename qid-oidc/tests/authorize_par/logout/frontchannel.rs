@@ -30,7 +30,7 @@ async fn logout_notifies_only_participating_pairwise_client_with_issued_subject(
     )
     .await;
     let worker = qid_oidc::start_logout_delivery_worker(state.clone()).unwrap();
-    let response = post_logout(
+    let response = post_logout_confirmed(
         app,
         state.paths.logout.clone(),
         &session_cookie(&state, "test", session_id),
@@ -102,18 +102,58 @@ async fn logout_get_redirects_with_hint_audience_and_encoded_state() {
 async fn logout_redirect_uri_must_be_registered() {
     let (app, state) = setup().await;
     let registered = post_form(app.clone(), &state.paths.logout, &logout_body("par-client")).await;
-    assert_eq!(registered.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(registered.status(), StatusCode::OK);
+    let token = confirmation_token(&response_html(registered).await);
+    let registered = post_form(
+        app.clone(),
+        &state.paths.logout,
+        &format!("confirm_token={token}"),
+    )
+    .await;
+    assert_eq!(registered.status(), StatusCode::FOUND);
     assert_eq!(
         registered.headers().get("location").unwrap(),
         "https://app.example.com/callback"
     );
+
     let unregistered = post_form(
-        app,
+        app.clone(),
         &state.paths.logout,
         "client_id=par-client&post_logout_redirect_uri=https%3A%2F%2Fevil.example.com%2Fcallback",
     )
     .await;
+    assert_eq!(unregistered.status(), StatusCode::OK);
+    let token = confirmation_token(&response_html(unregistered).await);
+    let unregistered = post_form(app, &state.paths.logout, &format!("confirm_token={token}")).await;
     assert_eq!(unregistered.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn logout_post_without_hint_requires_signed_confirmation() {
+    let (app, state) = setup().await;
+    let path = state.paths.logout.clone();
+    let sid = "logout-post-confirm";
+    create_browser_session(&state, sid).await;
+    let cookie = session_cookie(&state, "test", sid);
+
+    let response = post_logout(
+        app.clone(),
+        path.clone(),
+        &cookie,
+        "client_id=par-client&post_logout_redirect_uri=https%3A%2F%2Fapp.example.com%2Fcallback",
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let token = confirmation_token(&response_html(response).await);
+    assert!(!state.repo.get_session(sid).await.unwrap().unwrap().revoked);
+
+    let response = post_logout(app, path, &cookie, &format!("confirm_token={token}")).await;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(
+        redirect_location(&response),
+        "https://app.example.com/callback"
+    );
+    assert!(state.repo.get_session(sid).await.unwrap().unwrap().revoked);
 }
 
 #[tokio::test]
@@ -186,14 +226,7 @@ async fn logout_get_without_hint_requires_signed_confirmation() {
         );
         let page = response_html(response).await;
         assert!(page.contains(&format!(r#"<form method="POST" action="{path}">"#)));
-        token = page
-            .split_once(r#"name="confirm_token" value=""#)
-            .unwrap()
-            .1
-            .split_once('"')
-            .unwrap()
-            .0
-            .to_owned();
+        token = confirmation_token(&page);
         last_page = page;
         assert!(!state.repo.get_session(sid).await.unwrap().unwrap().revoked);
         assert_eq!(captured_count(&captured), 0);
@@ -309,17 +342,22 @@ async fn logout_get_without_hint_requires_signed_confirmation() {
         .await;
     callback_server.abort();
 
-    // POST behaviour is unchanged: with client_id it still terminates the
-    // browser session before checking the redirect URI.
-    let sid = "logout-post-still-revokes";
+    // A direct POST without a hint also waits for signed confirmation before
+    // revoking the browser session, even when its requested redirect is invalid.
+    let sid = "logout-post-still-requires-confirmation";
     create_browser_session(&state, sid).await;
+    let cookie = session_cookie(&state, "test", sid);
     let response = post_logout(
-        app,
-        path,
-        &session_cookie(&state, "test", sid),
+        app.clone(),
+        path.clone(),
+        &cookie,
         "client_id=par-client&post_logout_redirect_uri=https%3A%2F%2Fapp.example.com%2Fcallback%2F",
     )
     .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let token = confirmation_token(&response_html(response).await);
+    assert!(!state.repo.get_session(sid).await.unwrap().unwrap().revoked);
+    let response = post_logout(app, path, &cookie, &format!("confirm_token={token}")).await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     assert!(state.repo.get_session(sid).await.unwrap().unwrap().revoked);
 }
@@ -382,7 +420,7 @@ async fn logout_completes_while_callbacks_wait_for_capacity() {
         .unwrap();
     let response = tokio::time::timeout(
         Duration::from_secs(1),
-        post_logout(
+        post_logout_confirmed(
             app,
             state.paths.logout.clone(),
             &session_cookie(&state, "test", "sid-logout-notify"),
@@ -391,7 +429,7 @@ async fn logout_completes_while_callbacks_wait_for_capacity() {
     )
     .await
     .expect("local logout must complete while callback slots are saturated");
-    assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(response.status(), StatusCode::FOUND);
     assert!(response.headers().contains_key("set-cookie"));
     assert!(
         state
@@ -490,14 +528,14 @@ async fn logout_retries_transient_callback_with_the_same_token_id() {
     create_participating_session(&state, "sid-logout-retry", "par-client").await;
     let worker = qid_oidc::start_logout_delivery_worker(state.clone()).unwrap();
 
-    let response = post_logout(
+    let response = post_logout_confirmed(
         app,
         state.paths.logout.clone(),
         &session_cookie(&state, "test", "sid-logout-retry"),
         &logout_body("par-client"),
     )
     .await;
-    assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(response.status(), StatusCode::FOUND);
     wait_for_callback_count(2, || bodies.lock().unwrap().len()).await;
     worker
         .shutdown_until(tokio::time::Instant::now() + std::time::Duration::from_secs(5))
@@ -554,7 +592,7 @@ async fn logout_backchannel_does_not_follow_redirect() {
     create_participating_session(&state, "sid-logout-redirect", "par-client").await;
     let worker = qid_oidc::start_logout_delivery_worker(state.clone()).unwrap();
 
-    let response = post_logout(
+    let response = post_logout_confirmed(
         app,
         state.paths.logout.clone(),
         &session_cookie(&state, "test", "sid-logout-redirect"),
@@ -562,7 +600,7 @@ async fn logout_backchannel_does_not_follow_redirect() {
     )
     .await;
     // Logout still completes when backchannel delivery fails (including 3xx).
-    assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(response.status(), StatusCode::FOUND);
     wait_for_callback_count(1, || captured.lock().unwrap().len()).await;
     assert!(captured.lock().unwrap()[0].contains("logout_token="));
     assert_eq!(target_requests.load(std::sync::atomic::Ordering::SeqCst), 0);

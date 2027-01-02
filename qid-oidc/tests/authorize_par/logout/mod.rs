@@ -102,6 +102,32 @@ async fn response_html(response: axum::response::Response) -> String {
     String::from_utf8(bytes.to_vec()).unwrap()
 }
 
+fn confirmation_token(page: &str) -> String {
+    page.split_once(r#"name="confirm_token" value=""#)
+        .unwrap()
+        .1
+        .split_once('"')
+        .unwrap()
+        .0
+        .to_owned()
+}
+
+/// Simulate the user's submission of the signed confirmation form for a direct
+/// logout POST that omits `id_token_hint`.
+async fn post_logout_confirmed(
+    app: Router,
+    uri: String,
+    cookie: &str,
+    body: &str,
+) -> axum::response::Response {
+    let response = super::post_logout(app.clone(), uri.clone(), cookie, body).await;
+    if response.status() != StatusCode::OK {
+        return response;
+    }
+    let token = confirmation_token(&response_html(response).await);
+    super::post_logout(app, uri, cookie, &format!("confirm_token={token}")).await
+}
+
 fn captured_count(calls: &CapturedCalls) -> usize {
     calls.lock().unwrap().len()
 }
@@ -136,14 +162,14 @@ pub(super) async fn post_logout_for_worker(
     session_id: &str,
 ) {
     create_participating_session(state, session_id, "par-client").await;
-    let response = post_logout(
+    let response = post_logout_confirmed(
         app,
         state.paths.logout.clone(),
         &session_cookie(state, "test", session_id),
         &logout_body("par-client"),
     )
     .await;
-    assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(response.status(), StatusCode::FOUND);
 }
 
 pub(super) async fn run_worker_and_assert_no_delivery(

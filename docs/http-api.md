@@ -448,10 +448,15 @@ and revoke require a session in the path realm: missing or foreign sessions
 return `401`, without clearing the cookie.
 Refresh checks realm, revocation and both deadlines atomically with the idle
 update. It never changes the absolute deadline.
-RP logout selects its realm from the validated hint/client, not from the cookie;
-a foreign session supplies neither user identity nor `sid` for notifications,
-is not revoked, is not used as a notification recipient, and its shared
-cookie is preserved. Same-realm logout revokes the session and clears the cookie. Front-channel iframe notifications are emitted only when
+RP-Initiated Logout accepts `GET` and `POST` and selects its realm from the
+validated hint/client, not from the cookie. Without `id_token_hint`, a
+resolvable `client_id` is required and both methods show the signed confirmation
+page; the confirmed request is bound to the same live realm session (or to no
+session on both requests), and uses only its signed parameters. A foreign
+session supplies neither user identity nor `sid` for notifications, is not
+revoked, is not used as a notification recipient, and its shared cookie is
+preserved. Same-realm logout revokes the session and clears the cookie.
+Front-channel iframe notifications are emitted only when
 the selected realm's `protocols.oidc.logout.frontchannel` switch is enabled;
 back-channel callbacks are independently controlled by
 `protocols.oidc.logout.backchannel` and require a same-realm session identity. If

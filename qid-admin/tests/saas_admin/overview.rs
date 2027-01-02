@@ -239,7 +239,12 @@ async fn send(
 
 #[tokio::test]
 async fn overview_page_takes_a_fresh_browser_through_sign_in_and_step_up() {
+    const PAGE_ORIGIN: &str = "http://localhost:8080";
+    const RP_ID: &str = "localhost";
     let mut config = test_helpers::test_config();
+    config.server.public_base_url = PAGE_ORIGIN.to_string();
+    config.realms[0].authentication.passkeys.rp_id = Some(RP_ID.to_string());
+    config.realms[0].authentication.passkeys.rp_origin = Some(PAGE_ORIGIN.to_string());
     config.server.paths.auth_password = PASSWORD_PATH.to_string();
     config.server.paths.auth_webauthn_auth_start = WEBAUTHN_AUTH_START_PATH.to_string();
     config.server.paths.auth_webauthn_auth_finish = WEBAUTHN_AUTH_FINISH_PATH.to_string();
@@ -253,6 +258,15 @@ async fn overview_page_takes_a_fresh_browser_through_sign_in_and_step_up() {
         .argon2id
         .parallelism = 1;
     let (_admin_app, state, db) = setup_with_config_and_admins(config, &[]).await;
+    let authenticator = super::webauthn_login::WebAuthnTestConfig {
+        origin: state.plan.public_base_url.clone(),
+        rp_id: state.config.realms[0]
+            .authentication
+            .passkeys
+            .rp_id
+            .clone()
+            .expect("page journey needs the configured WebAuthn RP ID"),
+    };
     let app = Router::new()
         .merge(qid_admin::admin_routes(&state.paths))
         .merge(qid_session::auth_routes(&state.paths))
@@ -330,7 +344,7 @@ async fn overview_page_takes_a_fresh_browser_through_sign_in_and_step_up() {
     let enrollment_cookie = enrollment_jar
         .header()
         .expect("enrollment login must set a session cookie");
-    super::webauthn_login::register(&app, &enrollment_cookie).await;
+    super::webauthn_login::register(&app, &enrollment_cookie, &authenticator).await;
 
     // A fresh browser receives only the data-free shell.
     let mut jar = CookieJar::default();
@@ -353,6 +367,7 @@ async fn overview_page_takes_a_fresh_browser_through_sign_in_and_step_up() {
             journey_app,
             runtime,
             &ui,
+            authenticator,
             REALM,
             ADMIN_EMAIL,
             ADMIN_PASSWORD,

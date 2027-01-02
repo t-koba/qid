@@ -76,7 +76,11 @@ curl -fsS http://127.0.0.1:8443/realms/dev/.well-known/openid-configuration
 scripts/check-config-samples.sh
 ```
 
-Start with `config/usecases/01-getting-started/`. For immediate local inspection, use `config/usecases/01-getting-started/local-dev.yaml`.
+Start with `config/usecases/01-getting-started/`. For immediate local inspection, use
+`config/usecases/01-getting-started/local-dev.yaml`; it serves qid and the built-in
+`/admin/ui` at `http://localhost:8080`, with passkey origin verification set to the
+same origin. If passkeys are used from a separate frontend, set `passkeys.rp_origin`
+to that frontend's exact origin and serve the passkey page there.
 
 ## Development Commands
 

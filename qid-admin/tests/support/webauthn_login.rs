@@ -24,6 +24,12 @@ use tower::ServiceExt;
 
 const RP_ID: &str = "id.example.com";
 const ORIGIN: &str = "https://id.example.com";
+
+#[derive(Clone)]
+pub(crate) struct WebAuthnTestConfig {
+    pub(crate) rp_id: String,
+    pub(crate) origin: String,
+}
 const USER: &str = "operator";
 const EMAIL: &str = "operator@example.com";
 
@@ -96,7 +102,7 @@ pub(crate) async fn password_login(router: &Router, password: &str) -> (String, 
 
 /// Real WebAuthn registration through qid-session's start/finish routes, using
 /// the password session solely as the enrollment session the routes require.
-pub(crate) async fn register(router: &Router, cookie: &str) {
+pub(crate) async fn register(router: &Router, cookie: &str, authenticator: &WebAuthnTestConfig) {
     let (status, _, challenge) = post(
         router,
         "/api/v1/test/auth/webauthn/start",
@@ -115,7 +121,7 @@ pub(crate) async fn register(router: &Router, cookie: &str) {
         ((-2).into(), CborValue::Bytes(point[1..33].to_vec())),
         ((-3).into(), CborValue::Bytes(point[33..65].to_vec())),
     ]);
-    let mut auth_data = Sha256::digest(RP_ID.as_bytes()).to_vec();
+    let mut auth_data = Sha256::digest(authenticator.rp_id.as_bytes()).to_vec();
     auth_data.push(0x41); // UP + attested credential data.
     auth_data.extend_from_slice(&0u32.to_be_bytes());
     auth_data.extend_from_slice(&[0x11; 16]); // AAGUID.
@@ -131,7 +137,7 @@ pub(crate) async fn register(router: &Router, cookie: &str) {
         json!({
             "type": "webauthn.create",
             "challenge": challenge["challenge"]["challenge"],
-            "origin": ORIGIN,
+            "origin": authenticator.origin,
             "crossOrigin": false,
         })
         .to_string(),
@@ -176,7 +182,12 @@ pub(crate) async fn webauthn_login(router: &Router) -> (String, String) {
 /// the delivered page's own challenge/credential conversion is what feeds
 /// the signature. `allow_credential_id_b64u`, when non-empty, must name the
 /// enrolled credential.
-pub(crate) fn synthetic_assertion(challenge_b64u: &str, allow_credential_id_b64u: &str) -> Value {
+pub(crate) fn synthetic_assertion(
+    challenge_b64u: &str,
+    allow_credential_id_b64u: &str,
+    rp_id: &str,
+    origin: &str,
+) -> Value {
     if !allow_credential_id_b64u.is_empty() {
         let allow_id = URL_SAFE_NO_PAD
             .decode(allow_credential_id_b64u)
@@ -189,11 +200,11 @@ pub(crate) fn synthetic_assertion(challenge_b64u: &str, allow_credential_id_b64u
     let client_data = serde_json::to_vec(&json!({
         "type": "webauthn.get",
         "challenge": challenge_b64u,
-        "origin": ORIGIN,
+        "origin": origin,
         "crossOrigin": false,
     }))
     .unwrap();
-    let mut auth_data = Sha256::digest(RP_ID.as_bytes()).to_vec();
+    let mut auth_data = Sha256::digest(rp_id.as_bytes()).to_vec();
     auth_data.push(0x01); // User present, same as enrollment.
     auth_data.extend_from_slice(&1u32.to_be_bytes());
     let mut signed = auth_data.clone();
@@ -224,7 +235,12 @@ pub(crate) async fn webauthn_login_at(
     let (status, _, challenge) = post(router, start_path, json!({"email": email}), cookie).await;
     assert_eq!(status, StatusCode::OK, "authentication start: {challenge}");
 
-    let fields = synthetic_assertion(challenge["challenge"]["challenge"].as_str().unwrap(), "");
+    let fields = synthetic_assertion(
+        challenge["challenge"]["challenge"].as_str().unwrap(),
+        "",
+        RP_ID,
+        ORIGIN,
+    );
     let (status, headers, body) = post(
         router,
         finish_path,

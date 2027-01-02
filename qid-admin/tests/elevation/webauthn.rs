@@ -5,6 +5,9 @@ async fn real_webauthn_login_can_obtain_elevation_but_weaker_login_cannot() {
     for sqlite in [false, true] {
         let mut config = test_config();
         config.realms[0].authentication.passkeys.enabled = true;
+        config.realms[0].authentication.passkeys.rp_id = Some("id.example.com".to_string());
+        config.realms[0].authentication.passkeys.rp_origin =
+            Some("https://id.example.com".to_string());
         // Keep synthetic credential creation fast without changing production defaults.
         config.realms[0].authentication.password.argon2id.memory_kib = 8;
         config.realms[0].authentication.password.argon2id.time_cost = 1;
@@ -48,7 +51,21 @@ async fn real_webauthn_login_can_obtain_elevation_but_weaker_login_cannot() {
         let weak = f.state.repo.get_session(&weak_id).await.unwrap().unwrap();
         assert_eq!(weak.acr.as_deref(), Some("urn:qid:acr:password"));
         assert_eq!(weak.amr, ["pwd"]);
-        webauthn_login::register(&auth, &weak_cookie).await;
+        let authenticator = webauthn_login::WebAuthnTestConfig {
+            rp_id: f.state.config.realms[0]
+                .authentication
+                .passkeys
+                .rp_id
+                .clone()
+                .expect("test config sets a WebAuthn RP ID"),
+            origin: f.state.config.realms[0]
+                .authentication
+                .passkeys
+                .rp_origin
+                .clone()
+                .expect("test config sets a WebAuthn RP origin"),
+        };
+        webauthn_login::register(&auth, &weak_cookie, &authenticator).await;
         let (strong_cookie, strong_id) = webauthn_login::webauthn_login(&auth).await;
         drop(auth);
         let strong = f.state.repo.get_session(&strong_id).await.unwrap().unwrap();

@@ -554,6 +554,14 @@ admin assurance still fails elevation with the server's step-up message. On succ
 the page calls `GET /admin/api/v1/:realm/overview` with the returned
 `admin_session_id`. Server data is rendered as text only.
 
+Passkey origin verification remains strict: the browser origin for the passkey
+page must exactly match the realm's `passkeys.rp_origin`. The built-in page's
+origin is the origin of qid's `server.public_base_url`, so passkey step-up on
+`/admin/ui` works when those origins match; the local-development sample uses
+`http://localhost:8080` for both. If a separate frontend keeps its own RP origin,
+passkey ceremonies from `/admin/ui` at the qid origin will fail until the page is
+served at that configured origin. Do not widen origin checks to cover both pages.
+
 `GET /admin/api/v1/:realm/overview` is read-only. It validates the admin elevation and
 realm binding, then returns `realm_id` with each available section governed by the same
 read permission as its corresponding admin surface: `issuer` (`null` when absent)

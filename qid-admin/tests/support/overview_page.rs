@@ -16,6 +16,8 @@ use http_body_util::BodyExt;
 use rquickjs::{Context, Ctx, Error as JsError, Function, Runtime, Value};
 use serde::Deserialize;
 use std::time::{Duration, Instant};
+
+use super::webauthn_login::WebAuthnTestConfig;
 use tokio::runtime::Handle;
 use tower::ServiceExt;
 
@@ -189,6 +191,7 @@ pub(crate) fn run_page_journey(
     router: Router,
     runtime: Handle,
     html: &str,
+    authenticator: WebAuthnTestConfig,
     realm: &str,
     email: &str,
     password: &str,
@@ -199,8 +202,12 @@ pub(crate) fn run_page_journey(
     let context = Context::full(&js_runtime).map_err(|e| format!("{e:?}"))?;
     let request_router = router;
     let request_runtime = runtime;
+    let assertion_rp_id = authenticator.rp_id.clone();
     context.with(|ctx| {
         let globals = ctx.globals();
+        globals
+            .set("__pageOrigin", authenticator.origin.clone())
+            .map_err(|e| js_err(&ctx, e))?;
         globals
             .set(
                 "__http",
@@ -225,9 +232,14 @@ pub(crate) fn run_page_journey(
                 "__signAssertion",
                 Function::new(
                     ctx.clone(),
-                    |challenge: String, allow_id: String| -> String {
-                        super::webauthn_login::synthetic_assertion(&challenge, &allow_id)
-                            .to_string()
+                    move |challenge: String, allow_id: String, origin: String| -> String {
+                        super::webauthn_login::synthetic_assertion(
+                            &challenge,
+                            &allow_id,
+                            &assertion_rp_id,
+                            &origin,
+                        )
+                        .to_string()
                     },
                 )
                 .map_err(|e| js_err(&ctx, e))?,

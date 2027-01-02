@@ -2,7 +2,7 @@
 //
 // The Rust driver (overview_page.rs) provides three host functions:
 //   __http(method, path, headersJson, body) -> JSON response string
-//   __signAssertion(challengeB64u, allowIdB64u) -> JSON assertion fields
+//   __signAssertion(challengeB64u, allowIdB64u, pageOrigin) -> JSON assertion fields
 //   atob / btoa
 // This file builds the smallest DOM the page script touches, a cookie-aware
 // fetch, and a navigator.credentials.get backed by the host authenticator.
@@ -159,6 +159,7 @@ globalThis.document = {
   createTextNode: function (text) { return new __TextNode(text); }
 };
 globalThis.window = globalThis;
+globalThis.location = { origin: String(__pageOrigin) };
 globalThis.PublicKeyCredential = function PublicKeyCredential() {};
 globalThis.navigator = {
   credentials: {
@@ -169,7 +170,11 @@ globalThis.navigator = {
         allowId = __bufferToBase64Url(publicKey.allowCredentials[0].id);
       }
       var fields = JSON.parse(
-        __signAssertion(__bufferToBase64Url(publicKey.challenge), allowId)
+        __signAssertion(
+          __bufferToBase64Url(publicKey.challenge),
+          allowId,
+          String(globalThis.location.origin)
+        )
       );
       return {
         id: fields.id,

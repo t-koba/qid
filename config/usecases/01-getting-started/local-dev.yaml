@@ -42,7 +42,7 @@ realms:
       passkeys:
         enabled: true
         rp_id: "localhost"
-        rp_origin: "http://localhost:5173"
+        rp_origin: "http://localhost:8080" # origin of qid and its built-in /admin/ui
         rp_name: "qid local"
       password:
         enabled: true

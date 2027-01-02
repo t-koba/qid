@@ -184,9 +184,8 @@ fn http_exchange(
 }
 
 /// Run the delivered page through a fresh-browser journey: fill the
-/// sign-in form, submit it (the page's own handler), then click the
-/// passkey button (the page's own handler) once the page reports the
-/// step-up requirement, and wait for the rendered overview.
+/// sign-in form, submit it, enroll the first passkey through the page's
+/// session-bound handlers, sign in with it, and wait for the rendered overview.
 pub(crate) fn run_page_journey(
     router: Router,
     runtime: Handle,
@@ -203,6 +202,7 @@ pub(crate) fn run_page_journey(
     let request_router = router;
     let request_runtime = runtime;
     let assertion_rp_id = authenticator.rp_id.clone();
+    let registration_rp_id = authenticator.rp_id.clone();
     context.with(|ctx| {
         let globals = ctx.globals();
         globals
@@ -247,6 +247,23 @@ pub(crate) fn run_page_journey(
             .map_err(|e| js_err(&ctx, e))?;
         globals
             .set(
+                "__createRegistration",
+                Function::new(
+                    ctx.clone(),
+                    move |challenge: String, origin: String| -> String {
+                        super::webauthn_login::synthetic_registration_response(
+                            &challenge,
+                            &registration_rp_id,
+                            &origin,
+                        )
+                        .to_string()
+                    },
+                )
+                .map_err(|e| js_err(&ctx, e))?,
+            )
+            .map_err(|e| js_err(&ctx, e))?;
+        globals
+            .set(
                 "atob",
                 Function::new(ctx.clone(), host_atob).map_err(|e| js_err(&ctx, e))?,
             )
@@ -281,6 +298,13 @@ pub(crate) fn run_page_journey(
         )?;
         eval_run(&ctx, "__dispatch('password-form', 'submit')")?;
         wait_for_text(&ctx, "__text('status')", "step-up", "step-up status")?;
+        eval_run(&ctx, "__dispatch('passkey-enroll', 'click')")?;
+        wait_for_text(
+            &ctx,
+            "__text('status')",
+            "Passkey enrolled",
+            "passkey enrollment",
+        )?;
         eval_run(&ctx, "__dispatch('passkey-signin', 'click')")?;
         let overview_text =
             wait_for_text(&ctx, "__text('overview')", "Realm: ", "rendered overview")?;

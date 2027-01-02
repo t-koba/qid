@@ -112,6 +112,29 @@ pub(crate) async fn register(router: &Router, cookie: &str, authenticator: &WebA
     .await;
     assert_eq!(status, StatusCode::OK, "registration start: {challenge}");
 
+    let response = synthetic_registration_response(
+        challenge["challenge"]["challenge"].as_str().unwrap(),
+        &authenticator.rp_id,
+        &authenticator.origin,
+    );
+    let (status, _, body) = post(
+        router,
+        "/api/v1/test/auth/webauthn/finish",
+        json!({"user_id": USER, "response": response}),
+        Some(cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "registration finish: {body}");
+}
+
+/// Build one synthetic registration credential for the browser page harness
+/// and direct route tests. Registration, verification and storage still run
+/// in qid-session's production handlers.
+pub(crate) fn synthetic_registration_response(
+    challenge_b64u: &str,
+    rp_id: &str,
+    origin: &str,
+) -> Value {
     let point = signing_key().verifying_key().to_sec1_point(false);
     let point = point.as_bytes();
     let cose = CborValue::Map(vec![
@@ -121,7 +144,7 @@ pub(crate) async fn register(router: &Router, cookie: &str, authenticator: &WebA
         ((-2).into(), CborValue::Bytes(point[1..33].to_vec())),
         ((-3).into(), CborValue::Bytes(point[33..65].to_vec())),
     ]);
-    let mut auth_data = Sha256::digest(authenticator.rp_id.as_bytes()).to_vec();
+    let mut auth_data = Sha256::digest(rp_id.as_bytes()).to_vec();
     auth_data.push(0x41); // UP + attested credential data.
     auth_data.extend_from_slice(&0u32.to_be_bytes());
     auth_data.extend_from_slice(&[0x11; 16]); // AAGUID.
@@ -136,31 +159,21 @@ pub(crate) async fn register(router: &Router, cookie: &str, authenticator: &WebA
     let client_data = URL_SAFE_NO_PAD.encode(
         json!({
             "type": "webauthn.create",
-            "challenge": challenge["challenge"]["challenge"],
-            "origin": authenticator.origin,
+            "challenge": challenge_b64u,
+            "origin": origin,
             "crossOrigin": false,
         })
         .to_string(),
     );
-    let (status, _, body) = post(
-        router,
-        "/api/v1/test/auth/webauthn/finish",
-        json!({
-            "user_id": USER,
-            "response": {
-                "id": URL_SAFE_NO_PAD.encode(b"cred"),
-                "rawId": URL_SAFE_NO_PAD.encode(b"cred"),
-                "type": "public-key",
-                "response": {
-                    "clientDataJSON": client_data,
-                    "attestationObject": URL_SAFE_NO_PAD.encode(attestation),
-                },
-            },
-        }),
-        Some(cookie),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "registration finish: {body}");
+    json!({
+        "id": URL_SAFE_NO_PAD.encode(b"cred"),
+        "rawId": URL_SAFE_NO_PAD.encode(b"cred"),
+        "type": "public-key",
+        "response": {
+            "clientDataJSON": client_data,
+            "attestationObject": URL_SAFE_NO_PAD.encode(attestation),
+        },
+    })
 }
 
 /// Real WebAuthn authentication: the assertion is verified by qid-session and

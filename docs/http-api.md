@@ -430,8 +430,8 @@ At the token, PAR, and device authorization endpoints, set `aud` to the exact is
 | `POST` | `<auth_password>/recovery/sms/redeem` | `{"user_id":"...","challenge_id":"...","code":"..."}` plus the binding cookie; no extra fields. Durable one-use with bounded attempts, server-time expiry, and cross-owner, wrong-browser and foreign-purpose rejection. Success sets the configured session cookie with recovery assurance and returns `{"status":"recovered"}`; failures return uniform `401 {"status":"recovery_failed"}`. Provider acceptance never counts as approval. |
 | `POST` | configurable `auth_session_refresh`, default `/api/v1/:realm/auth/session/refresh` | Refresh browser session. |
 | `POST` | configurable `auth_session_revoke`, default `/api/v1/:realm/auth/session/revoke` | Revoke browser session. |
-| `POST` | configurable `auth_webauthn_start`, default `/api/v1/:realm/auth/webauthn/start` | WebAuthn registration start. |
-| `POST` | configurable `auth_webauthn_finish`, default `/api/v1/:realm/auth/webauthn/finish` | WebAuthn registration finish. |
+| `POST` | configurable `auth_webauthn_start`, default `/api/v1/:realm/auth/webauthn/start` | WebAuthn registration start; requires a live browser session whose user matches the email in the request and belongs to the path realm. |
+| `POST` | configurable `auth_webauthn_finish`, default `/api/v1/:realm/auth/webauthn/finish` | WebAuthn registration finish; requires the same browser session and its user ID in the request. Registration does not grant admin roles or elevation. |
 | `POST` | configurable `auth_webauthn_auth_start`, default `/api/v1/:realm/auth/webauthn/auth/start` | WebAuthn auth start. |
 | `POST` | configurable `auth_webauthn_auth_finish`, default `/api/v1/:realm/auth/webauthn/auth/finish` | WebAuthn auth finish. |
 | `POST` | configurable `auth_webauthn_discoverable_start`, default `/api/v1/:realm/auth/webauthn/discoverable/start` | Discoverable credential auth start. |

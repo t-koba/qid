@@ -3,9 +3,10 @@
 // The Rust driver (overview_page.rs) provides three host functions:
 //   __http(method, path, headersJson, body) -> JSON response string
 //   __signAssertion(challengeB64u, allowIdB64u, pageOrigin) -> JSON assertion fields
+//   __createRegistration(challengeB64u, pageOrigin) -> JSON registration fields
 //   atob / btoa
 // This file builds the smallest DOM the page script touches, a cookie-aware
-// fetch, and a navigator.credentials.get backed by the host authenticator.
+// fetch, and navigator.credentials methods backed by the host authenticator.
 // The page script itself runs unmodified against this environment.
 'use strict';
 
@@ -163,6 +164,28 @@ globalThis.location = { origin: String(__pageOrigin) };
 globalThis.PublicKeyCredential = function PublicKeyCredential() {};
 globalThis.navigator = {
   credentials: {
+    create: async function (argument) {
+      var publicKey = argument.publicKey;
+      if (!publicKey.challenge || typeof publicKey.challenge.byteLength !== 'number'
+          || !publicKey.user || typeof publicKey.user.id.byteLength !== 'number') {
+        throw new Error('passkey creation options must use browser buffers');
+      }
+      var fields = JSON.parse(
+        __createRegistration(
+          __bufferToBase64Url(publicKey.challenge),
+          String(globalThis.location.origin)
+        )
+      );
+      return {
+        id: fields.id,
+        rawId: __bufferFromBase64Url(fields.rawId),
+        type: 'public-key',
+        response: {
+          clientDataJSON: __bufferFromBase64Url(fields.response.clientDataJSON),
+          attestationObject: __bufferFromBase64Url(fields.response.attestationObject)
+        }
+      };
+    },
     get: async function (argument) {
       var publicKey = argument.publicKey;
       var allowId = '';

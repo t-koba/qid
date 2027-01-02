@@ -137,6 +137,9 @@ async fn elevate(app: &Router, cookie_name: &str, source_session_id: &str) -> St
 const ADMIN_EMAIL: &str = "operator@example.com";
 const ADMIN_PASSWORD: &str = "correct horse battery staple";
 const PASSWORD_PATH: &str = "/admin-overview-sign-in/:realm/password";
+const WEBAUTHN_REGISTER_START_PATH: &str = "/admin-overview-sign-in/:realm/passkey/register/start";
+const WEBAUTHN_REGISTER_FINISH_PATH: &str =
+    "/admin-overview-sign-in/:realm/passkey/register/finish";
 const WEBAUTHN_AUTH_START_PATH: &str = "/admin-overview-sign-in/:realm/passkey/start";
 const WEBAUTHN_AUTH_FINISH_PATH: &str = "/admin-overview-sign-in/:realm/passkey/finish";
 
@@ -192,7 +195,6 @@ impl CookieJar {
 struct TestResponse {
     status: StatusCode,
     headers: HeaderMap,
-    body: serde_json::Value,
     text: String,
 }
 
@@ -228,11 +230,9 @@ async fn send(
     jar.capture(&headers);
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     let text = String::from_utf8(bytes.to_vec()).unwrap();
-    let body = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
     TestResponse {
         status,
         headers,
-        body,
         text,
     }
 }
@@ -246,6 +246,8 @@ async fn overview_page_takes_a_fresh_browser_through_sign_in_and_step_up() {
     config.realms[0].authentication.passkeys.rp_id = Some(RP_ID.to_string());
     config.realms[0].authentication.passkeys.rp_origin = Some(PAGE_ORIGIN.to_string());
     config.server.paths.auth_password = PASSWORD_PATH.to_string();
+    config.server.paths.auth_webauthn_start = WEBAUTHN_REGISTER_START_PATH.to_string();
+    config.server.paths.auth_webauthn_finish = WEBAUTHN_REGISTER_FINISH_PATH.to_string();
     config.server.paths.auth_webauthn_auth_start = WEBAUTHN_AUTH_START_PATH.to_string();
     config.server.paths.auth_webauthn_auth_finish = WEBAUTHN_AUTH_FINISH_PATH.to_string();
     config.realms[0].authentication.passkeys.enabled = true;
@@ -323,30 +325,8 @@ async fn overview_page_takes_a_fresh_browser_through_sign_in_and_step_up() {
         .unwrap();
     seed_extra_records(&state).await;
 
-    // Enrollment is prerequisite setup through the production registration
-    // routes. The browser journey below starts signed out, with no cookie.
-    let mut enrollment_jar = CookieJar::default();
-    let enrollment_login = send(
-        &app,
-        &mut enrollment_jar,
-        Method::POST,
-        &format!("/admin-overview-sign-in/{REALM}/password"),
-        Some(json!({"email": ADMIN_EMAIL, "password": ADMIN_PASSWORD})),
-        &[],
-    )
-    .await;
-    assert_eq!(
-        enrollment_login.status,
-        StatusCode::OK,
-        "enrollment login: {}",
-        enrollment_login.body
-    );
-    let enrollment_cookie = enrollment_jar
-        .header()
-        .expect("enrollment login must set a session cookie");
-    super::webauthn_login::register(&app, &enrollment_cookie, &authenticator).await;
-
-    // A fresh browser receives only the data-free shell.
+    // A fresh browser receives only the data-free shell and has no enrolled
+    // passkey; the page itself must take the administrator through enrollment.
     let mut jar = CookieJar::default();
     let page = send(&app, &mut jar, Method::GET, "/admin/ui", None, &[]).await;
     assert_eq!(page.status, StatusCode::OK);
@@ -356,10 +336,8 @@ async fn overview_page_takes_a_fresh_browser_through_sign_in_and_step_up() {
 
     // Execute the delivered page script against the combined router. Its
     // fetch calls enter that same router through HTTP `oneshot`; the page's
-    // own handlers sign in with the form
-    // password, surface the missing step-up, run the passkey ceremony,
-    // elevate, and render the overview; the harness fetch carries cookies
-    // only as the page's responses set them.
+    // own handlers sign in with the password, enroll a passkey in the same
+    // session, authenticate with it, elevate, and render the overview.
     let runtime = tokio::runtime::Handle::current();
     let journey_app = app.clone();
     let outcome = tokio::task::spawn_blocking(move || {
@@ -392,6 +370,16 @@ async fn overview_page_takes_a_fresh_browser_through_sign_in_and_step_up() {
                 200
             ),
             recorded("POST", format!("/admin/api/v1/{REALM}/elevation"), 401),
+            recorded(
+                "POST",
+                format!("/admin-overview-sign-in/{REALM}/passkey/register/start"),
+                200
+            ),
+            recorded(
+                "POST",
+                format!("/admin-overview-sign-in/{REALM}/passkey/register/finish"),
+                201
+            ),
             recorded(
                 "POST",
                 format!("/admin-overview-sign-in/{REALM}/passkey/start"),
@@ -427,6 +415,16 @@ async fn overview_page_takes_a_fresh_browser_through_sign_in_and_step_up() {
         );
     }
     assert_eq!(outcome.status_text, "");
+    assert_eq!(
+        state
+            .repo
+            .get_webauthn_credentials("operator")
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "the page must enroll exactly one credential through the production route"
+    );
 
     // The session the page's passkey finish created carries phr/webauthn.
     let mut stepped_up = false;

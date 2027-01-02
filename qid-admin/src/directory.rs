@@ -218,6 +218,10 @@ const ADMIN_UI_HTML: &str = r##"<!doctype html>
     <button type="submit">Sign in with password</button>
     <button type="button" id="passkey-signin">Sign in with passkey</button>
   </form>
+  <div id="passkey-enroll-step" hidden>
+    <p id="passkey-enroll-status" role="status"></p>
+    <button type="button" id="passkey-enroll">Enroll a passkey</button>
+  </div>
   <div id="push-step" hidden>
     <p id="push-status" role="status"></p>
     <button type="button" id="push-complete">Complete push sign-in</button>
@@ -243,12 +247,16 @@ const ADMIN_UI_HTML: &str = r##"<!doctype html>
   var emailInput = document.getElementById('email');
   var passwordInput = document.getElementById('password');
   var passkeyButton = document.getElementById('passkey-signin');
+  var passkeyEnrollStep = document.getElementById('passkey-enroll-step');
+  var passkeyEnrollStatus = document.getElementById('passkey-enroll-status');
+  var passkeyEnrollButton = document.getElementById('passkey-enroll');
   var pushStep = document.getElementById('push-step');
   var pushStatus = document.getElementById('push-status');
   var pushCompleteButton = document.getElementById('push-complete');
   var totpForm = document.getElementById('totp-form');
   var totpCodeInput = document.getElementById('totp-code');
   var currentUserId = null;
+  var currentUserEmail = null;
   var pendingPush = null;
 
   function clear(node) {
@@ -285,7 +293,10 @@ const ADMIN_UI_HTML: &str = r##"<!doctype html>
 
   function resetSignInState() {
     currentUserId = null;
+    currentUserEmail = null;
     pendingPush = null;
+    passkeyEnrollStep.hidden = true;
+    passkeyEnrollStatus.textContent = '';
     pushStep.hidden = true;
     pushStatus.textContent = '';
     totpForm.hidden = true;
@@ -325,6 +336,8 @@ const ADMIN_UI_HTML: &str = r##"<!doctype html>
 
   async function loadOverview(realm) {
     clear(overviewEl);
+    passkeyEnrollStep.hidden = true;
+    passkeyEnrollStatus.textContent = '';
     statusEl.textContent = 'Loading...';
     try {
       var elevationResponse = await fetch(
@@ -382,6 +395,11 @@ const ADMIN_UI_HTML: &str = r##"<!doctype html>
         } else {
           message += ' Complete step-up with a passkey below.';
         }
+        if (currentUserId && currentUserEmail) {
+          passkeyEnrollStep.hidden = false;
+          passkeyEnrollStatus.textContent =
+            'If this account has no passkey, enroll one here, then sign in with it.';
+        }
       } else if (error && error.status === 401) {
         message += ' Sign in below, then load the overview again.';
       }
@@ -392,6 +410,7 @@ const ADMIN_UI_HTML: &str = r##"<!doctype html>
   function recordSignedInUser(data) {
     if (data && data.user && data.user.id) {
       currentUserId = data.user.id;
+      currentUserEmail = data.user.email || emailInput.value.trim();
     }
   }
 
@@ -505,9 +524,63 @@ const ADMIN_UI_HTML: &str = r##"<!doctype html>
     };
   }
 
+  function serializeRegistrationCredential(credential) {
+    return {
+      id: typeof credential.id === 'string' && credential.id
+        ? credential.id
+        : bufferToBase64Url(credential.rawId),
+      rawId: bufferField(credential.rawId, 'rawId'),
+      type: credential.type,
+      response: {
+        clientDataJSON: bufferField(credential.response.clientDataJSON, 'clientDataJSON'),
+        attestationObject: bufferField(credential.response.attestationObject, 'attestationObject')
+      }
+    };
+  }
+
+  async function enrollPasskey() {
+    var realm = requireRealm();
+    if (!currentUserId || !currentUserEmail) {
+      throw new Error('Sign in with this account’s password before enrolling a passkey.');
+    }
+    if (!window.PublicKeyCredential || !navigator.credentials || typeof navigator.credentials.create !== 'function') {
+      throw new Error('This browser does not support passkey enrollment.');
+    }
+    passkeyEnrollStatus.textContent = 'Waiting for passkey enrollment...';
+    var start = await postJson(pathFor(ROUTES.webauthnRegisterStart, realm), {
+      email: currentUserEmail
+    });
+    if (!start || !start.challenge || typeof start.challenge !== 'object') {
+      throw new Error('passkey enrollment did not return a challenge');
+    }
+    var options = start.challenge;
+    if (typeof options.challenge !== 'string' || !options.user || typeof options.user.id !== 'string') {
+      throw new Error('passkey enrollment did not return valid creation options');
+    }
+    options.challenge = base64UrlToBuffer(options.challenge);
+    options.user.id = base64UrlToBuffer(options.user.id);
+    (options.excludeCredentials || []).forEach(function (credential) {
+      if (typeof credential.id === 'string') {
+        credential.id = base64UrlToBuffer(credential.id);
+      }
+    });
+    var credential = await navigator.credentials.create({ publicKey: options });
+    if (!credential || !credential.response) {
+      throw new Error('Passkey enrollment was cancelled or unavailable.');
+    }
+    await postJson(pathFor(ROUTES.webauthnRegisterFinish, realm), {
+      user_id: currentUserId,
+      response: serializeRegistrationCredential(credential)
+    });
+    passkeyEnrollStep.hidden = true;
+    passkeyEnrollStatus.textContent = '';
+    emailInput.value = currentUserEmail;
+    statusEl.textContent = 'Passkey enrolled. Sign in with it to complete the configured elevation requirement.';
+  }
+
   async function signInWithPasskey() {
     var realm = requireRealm();
-    var email = emailInput.value.trim();
+    var email = (currentUserEmail || emailInput.value).trim();
     if (!email) {
       throw new Error('Enter your email, then sign in with your passkey.');
     }
@@ -577,6 +650,9 @@ const ADMIN_UI_HTML: &str = r##"<!doctype html>
   passkeyButton.addEventListener('click', function () {
     signInWithPasskey().catch(showError);
   });
+  passkeyEnrollButton.addEventListener('click', function () {
+    enrollPasskey().catch(showError);
+  });
   pushCompleteButton.addEventListener('click', function () {
     completePushSignIn().catch(showError);
   });
@@ -601,6 +677,8 @@ pub(crate) async fn admin_ui<R: Repository>(
         "elevation": "/admin/api/v1/:realm/elevation",
         "overview": "/admin/api/v1/:realm/overview",
         "password": state.paths.auth_password,
+        "webauthnRegisterStart": state.paths.auth_webauthn_start,
+        "webauthnRegisterFinish": state.paths.auth_webauthn_finish,
         "webauthnAuthStart": state.paths.auth_webauthn_auth_start,
         "webauthnAuthFinish": state.paths.auth_webauthn_auth_finish,
         "totpAuthenticate": "/api/v1/:realm/auth/totp/authenticate",

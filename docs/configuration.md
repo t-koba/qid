@@ -1626,8 +1626,11 @@ per-request filesystem work; the active service borrows the realm policy.
 Enrollment uses the existing cookie-authenticated
 `POST /api/v1/:realm/auth/webauthn/start` (`{"email":"..."}`) and
 `POST /api/v1/:realm/auth/webauthn/finish` (`{"user_id":"...","response":...}`)
-routes. Both the browser session and user must belong to the request realm;
-there is no extra trusted-enrollment endpoint or hosted enrollment UI.
+routes. Both the browser session and user must belong to the request realm.
+The built-in admin overview can use these same routes after password sign-in to
+enroll a passkey before the existing elevation step; registration itself does
+not grant a role or admin elevation. There is no separate trusted-enrollment
+endpoint.
 
 ### Password policy
 

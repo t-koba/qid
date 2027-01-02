@@ -58,7 +58,9 @@ async fn logout_notifies_only_participating_pairwise_client_with_issued_subject(
             .expect("callback contains a logout token"),
     )
     .unwrap();
-    let claims = state.signer.decode_signature_only(&token).unwrap().claims;
+    let token_data = state.signer.decode_signature_only(&token).unwrap();
+    assert_eq!(token_data.header.typ.as_deref(), Some("logout+jwt"));
+    let claims = token_data.claims;
     assert_eq!(claims.sub.as_deref(), Some("pairwise-issued-subject"));
     assert_ne!(claims.sub.as_deref(), Some("par-user"));
     assert_eq!(claims.aud, Some(Audience::single("pairwise-client")));

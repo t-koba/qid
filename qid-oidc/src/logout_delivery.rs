@@ -335,7 +335,7 @@ async fn sign_logout_token<R: Repository>(
             extra
         },
     };
-    let token = match state.signer.sign(&claims) {
+    let token = match state.signer.sign_with_typ(&claims, "logout+jwt") {
         Ok(token) => token,
         Err(_) => {
             retry_or_delete(state, delivery, lease_token, "token_signing_failed").await;

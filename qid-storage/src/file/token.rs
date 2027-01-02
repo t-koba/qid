@@ -399,7 +399,12 @@ impl TokenRepository for FileRepository {
             let (used, redemption, before) =
                 (stored.used, stored.redemption.clone(), stored.clone());
             let (result, undo) = if !used {
-                let stored = store.authorization_codes.get_mut(&code.code_hash).unwrap();
+                let stored = store
+                    .authorization_codes
+                    .get_mut(&code.code_hash)
+                    .ok_or_else(|| QidError::Storage {
+                        message: "authorization code disappeared during claim".into(),
+                    })?;
                 stored.used = true;
                 stored.id_token_verified_claims = None;
                 stored.userinfo_verified_claims = None;
@@ -418,8 +423,15 @@ impl TokenRepository for FileRepository {
                     Some(AuthorizationCodeRedemption::Pending {
                         replay_seen: false,
                     }) => {
-                        store.authorization_codes.get_mut(&code.code_hash).unwrap().redemption =
-                            Some(AuthorizationCodeRedemption::Pending { replay_seen: true });
+                        store
+                            .authorization_codes
+                            .get_mut(&code.code_hash)
+                            .ok_or_else(|| QidError::Storage {
+                                message: "authorization code disappeared during replay claim".into(),
+                            })?
+                            .redemption = Some(AuthorizationCodeRedemption::Pending {
+                            replay_seen: true,
+                        });
                         (
                             AuthorizationCodeClaimResult::Replayed,
                             Some(AuthorizationCodeClaimUndo::Code {
@@ -466,20 +478,25 @@ impl TokenRepository for FileRepository {
                         if !family_changed && !access_changed {
                             (AuthorizationCodeClaimResult::Replayed, None)
                         } else {
-                            let family_row = store.token_families.get_mut(&id).unwrap();
+                            let family_row = store.token_families.get_mut(&id).ok_or_else(|| {
+                                QidError::Storage {
+                                    message: "authorization code family disappeared during replay".into(),
+                                }
+                            })?;
                             family_row.revoked = true;
                             store.selectors.clear_family(family_row);
-                            let revoked_access: Vec<_> = access_before
-                                .into_iter()
-                                .filter_map(|(jti, token)| {
-                                    if token.revoked {
-                                        None
-                                    } else {
-                                        store.access_tokens.get_mut(&jti).unwrap().revoked = true;
-                                        Some((jti, token))
-                                    }
-                                })
-                                .collect();
+                            let mut revoked_access = Vec::new();
+                            for (jti, token) in access_before {
+                                if !token.revoked {
+                                    let stored = store.access_tokens.get_mut(&jti).ok_or_else(|| {
+                                        QidError::Storage {
+                                            message: "authorization code family access token disappeared during replay".into(),
+                                        }
+                                    })?;
+                                    stored.revoked = true;
+                                    revoked_access.push((jti, token));
+                                }
+                            }
                             (
                                 AuthorizationCodeClaimResult::Replayed,
                                 Some(AuthorizationCodeClaimUndo::Family {
@@ -507,7 +524,13 @@ impl TokenRepository for FileRepository {
                         if token.revoked {
                             (AuthorizationCodeClaimResult::Replayed, None)
                         } else {
-                            store.access_tokens.get_mut(&jti).unwrap().revoked = true;
+                            store
+                                .access_tokens
+                                .get_mut(&jti)
+                                .ok_or_else(|| QidError::Storage {
+                                    message: "authorization code access token disappeared during replay".into(),
+                                })?
+                                .revoked = true;
                             (
                                 AuthorizationCodeClaimResult::Replayed,
                                 Some(AuthorizationCodeClaimUndo::AccessToken { jti, token }),
@@ -593,7 +616,9 @@ impl TokenRepository for FileRepository {
             store
                 .authorization_codes
                 .get_mut(&code_hash)
-                .unwrap()
+                .ok_or_else(|| QidError::Storage {
+                    message: "authorization code disappeared during family issuance".into(),
+                })?
                 .redemption = Some(AuthorizationCodeRedemption::TokenFamily {
                 id: family_id.clone(),
             });
@@ -653,7 +678,9 @@ impl TokenRepository for FileRepository {
             store
                 .authorization_codes
                 .get_mut(&code_hash)
-                .unwrap()
+                .ok_or_else(|| QidError::Storage {
+                    message: "authorization code disappeared during access-token issuance".into(),
+                })?
                 .redemption = Some(AuthorizationCodeRedemption::AccessToken {
                 jti: access_jti.clone(),
             });

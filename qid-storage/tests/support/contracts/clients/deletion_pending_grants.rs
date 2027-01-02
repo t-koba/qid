@@ -86,6 +86,7 @@ where
             authorization_details: None,
             expires_at: 9_999_999_999,
             used: false,
+            redemption: None,
             created_at: 100,
             session_id: None,
             dpop_jkt: None,
